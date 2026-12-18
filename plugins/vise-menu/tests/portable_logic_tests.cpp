@@ -1,4 +1,6 @@
 #include "addon_index.hpp"
+#include "addon_removal.hpp"
+#include "addon_removal_fixture.hpp"
 #include "carry_spawner_logic.hpp"
 #include "explosion_catalog.hpp"
 #include "first_person_controller.hpp"
@@ -55,6 +57,79 @@ struct ScopedTempDir {
         std::filesystem::remove_all(path, ec);
     }
 };
+
+void test_addon_removal() {
+    using namespace vise_menu;
+    using Result = TrackedAddon::Result;
+    tests::RemovalHost host;
+    TrackedAddon addon{host.vehicle, host.model};
+    const auto tracked = [&] {
+        return addon.handle.lo == host.vehicle.lo && addon.handle.hi == host.vehicle.hi &&
+               addon.model == host.model;
+    };
+
+    CHECK(TrackedAddon{}.request(host.inv, 0, false) == Result::NoMatch);
+    CHECK(addon.request(host.inv, 0, true) == Result::Busy);
+    host.present = false;
+    CHECK(addon.request(host.inv, 0, false) == Result::NoMatch);
+    host.present = true;
+    host.actual_model ^= 1;
+    CHECK(addon.request(host.inv, 0, false) == Result::NoMatch);
+    host.actual_model = host.model;
+    host.owned = false;
+    CHECK(addon.request(host.inv, 0, false) == Result::NotOwned);
+    host.owned = true;
+    for (int seat = -1; seat <= 14; ++seat) {
+        host.occupied_seat = seat;
+        CHECK(addon.request(host.inv, 0, false) == Result::Occupied);
+    }
+    host.occupied_seat = -2;
+    host.fail_call = natives::hash::DOES_ENTITY_EXIST;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = natives::hash::GET_ENTITY_MODEL;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = host.belongs_to_script;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = natives::hash::GET_PED_IN_VEHICLE_SEAT;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = 0;
+    host.short_reply = natives::hash::GET_PED_IN_VEHICLE_SEAT;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.short_reply = 0;
+    CHECK(tracked() && !addon.pending() && host.deletes == 0 && host.unexpected == 0);
+
+    host.fail_call = natives::hash::DELETE_ENTITY;
+    CHECK(addon.request(host.inv, 1, false) == Result::Unavailable);
+    CHECK(tracked() && !addon.pending() && host.deletes == 1);
+    host.fail_call = 0;
+    CHECK(addon.request(host.inv, 2, false) == Result::Requested);
+    CHECK(addon.request(host.inv, 3, false) == Result::Busy);
+    CHECK(addon.poll(host.inv, 4) == Result::Pending);
+    host.fail_call = natives::hash::DOES_ENTITY_EXIST;
+    CHECK(addon.poll(host.inv, 5) == Result::Pending);
+    host.fail_call = 0;
+    host.short_reply = natives::hash::DOES_ENTITY_EXIST;
+    CHECK(addon.poll(host.inv, 6.99) == Result::Pending);
+    host.short_reply = 0;
+    CHECK(tracked() && addon.pending() && host.deletes == 2);
+    CHECK(addon.poll(host.inv, 7) == Result::TimedOut);
+    CHECK(tracked() && !addon.pending());
+
+    // A retry must check the current occupant and owner again.
+    host.occupied_seat = 14;
+    CHECK(addon.request(host.inv, 8, false) == Result::Occupied);
+    host.occupied_seat = -2;
+    host.owned = false;
+    CHECK(addon.request(host.inv, 9, false) == Result::NotOwned);
+    CHECK(tracked() && host.deletes == 2);
+    host.owned = true;
+    CHECK(addon.request(host.inv, 10, false) == Result::Requested);
+    host.present = false;
+    CHECK(addon.poll(host.inv, 15) == Result::Confirmed);
+    CHECK(!addon.pending() && !addon.handle.valid() && addon.model == 0);
+    CHECK(host.deletes == 3 && host.unexpected == 0);
+    CHECK(host.takeovers == 0 && host.deferred == 0);
+}
 
 void test_input_nav() {
     using namespace vise_menu;
@@ -1431,6 +1506,7 @@ void test_addon_index() {
 
 int main() {
     test_addon_index();
+    test_addon_removal();
     test_input_nav();
     test_menu_settings();
     test_vehicle_favorites();
@@ -1452,6 +1528,6 @@ int main() {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
     }
-    std::printf("vise_menu_portable_tests: PASS (17/17 suites)\n");
+    std::printf("vise_menu_portable_tests: PASS (18/18 suites)\n");
     return EXIT_SUCCESS;
 }

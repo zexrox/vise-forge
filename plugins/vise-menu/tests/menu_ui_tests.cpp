@@ -1,4 +1,5 @@
 #include "../src/addon_index.hpp"
+#include "addon_removal_fixture.hpp"
 #include "../src/explosion_catalog.hpp"
 #include "../src/input_nav.hpp"
 #include "../src/leonida_landmarks.hpp"
@@ -17,7 +18,10 @@
 
 #include <imgui.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <iomanip>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -7537,6 +7541,139 @@ struct TrainerTestAccess {
         return trainer.build_vehicle_spawner_page(index);
     }
 
+    static void test_addon_removal_menu() {
+        tests::RemovalHost host;
+        Trainer trainer;
+        trainer.inv_.bind(&host.api);
+        std::vector<std::string> messages;
+        trainer.set_toast_sink([&](std::string msg) { messages.push_back(std::move(msg)); });
+        trainer.addon_ = {host.vehicle, host.model};
+        trainer.vehicle_.tag_spawned_vehicles_blip = true;
+        trainer.spawned_vehicle_blips_ = {{host.vehicle, 17}};
+        const auto page = trainer.build_vehicle_spawner_page();
+        const auto row = std::find_if(page.rows.begin(), page.rows.end(), [](const MenuRow& r) {
+            return r.label == "Delete last add-on";
+        });
+        CHECK(row != page.rows.end() && row->on_activate);
+        if (row == page.rows.end() || !row->on_activate) return;
+
+        // The player is unavailable for this entire test. The vehicle still exists.
+        row->on_activate();
+        CHECK(host.deletes == 0);
+        trainer.on_script_tick(0.25);
+        CHECK(host.deletes == 1 && trainer.addon_.pending());
+        CHECK(messages.size() == 1 && messages.back() == "Removal requested");
+        host.fail_call = natives::hash::DOES_ENTITY_EXIST;
+        trainer.on_script_tick(0.25);
+        trainer.apply_blips_tick();
+        host.fail_call = 0;
+        host.short_reply = natives::hash::DOES_ENTITY_EXIST;
+        trainer.apply_blips_tick();
+        host.short_reply = 0;
+        CHECK(trainer.addon_.pending() && messages.size() == 1);
+        CHECK(host.removed_blip == 0 && trainer.spawned_vehicle_blips_.size() == 1);
+        host.present = false;
+        trainer.on_script_tick(0.25);
+        CHECK(messages.size() == 2 && messages.back() == "Add-on removal confirmed");
+        CHECK(!trainer.addon_.handle.valid() && host.removed_blip == 17);
+
+        // A second request times out. A new add-on must not replace the original.
+        host.present = true;
+        trainer.addon_ = {host.vehicle, host.model};
+        row->on_activate();
+        trainer.on_script_tick(0.25);
+        CHECK(!trainer.can_start_vehicle_spawn(true));
+        for (int i = 0; i < 20; ++i) trainer.on_script_tick(0.25);
+        CHECK(!messages.empty() && messages.back().starts_with("Deletion not confirmed"));
+        CHECK(!trainer.addon_.pending() && trainer.addon_.unresolved());
+        CHECK(trainer.can_start_vehicle_spawn(false));
+        CHECK(!trainer.can_start_vehicle_spawn(true));
+        host.fail_call = natives::hash::DOES_ENTITY_EXIST;
+        CHECK(!trainer.can_start_vehicle_spawn(true));
+        host.fail_call = 0;
+        CHECK(trainer.addon_.handle.lo == host.vehicle.lo && trainer.addon_.handle.hi == host.vehicle.hi);
+        host.present = false;
+        CHECK(trainer.can_start_vehicle_spawn(true));
+        CHECK(!trainer.addon_.handle.valid() && !trainer.addon_.unresolved());
+        CHECK(!messages.empty() && messages.back() == "Add-on removal confirmed");
+        CHECK(host.deletes == 2 && host.unexpected == 0);
+    }
+
+    static void test_previous_spawn_cleanup() {
+        tests::RemovalHost host;
+        Trainer trainer;
+        trainer.inv_.bind(&host.api);
+        const vise::NativeHandle found{1, 2};
+        trainer.last_spawned_veh_ = host.vehicle;
+        trainer.addon_ = {host.vehicle, host.model};
+        CHECK(trainer.can_start_vehicle_spawn(true)); // No removal has been requested.
+        host.occupied_seat = 14;
+        trainer.delete_previous_spawn(found, {});
+        host.occupied_seat = -2;
+        host.owned = false;
+        trainer.delete_previous_spawn(found, {});
+        CHECK(host.takeovers == 0 && host.deferred == 0 && host.deletes == 0);
+
+        // A distinct previous stock vehicle can still be retired, even if its low word matches.
+        trainer.addon_ = {{host.vehicle.lo, host.vehicle.hi + 1}, host.model};
+        host.owned = true;
+        trainer.delete_previous_spawn(found, host.vehicle);
+        trainer.delete_previous_spawn(host.vehicle, {});
+        CHECK(host.takeovers == 0 && host.deferred == 0);
+        trainer.delete_previous_spawn(found, {});
+        CHECK(host.takeovers == 1 && host.deferred == 1 && host.unexpected == 0);
+    }
+
+    static void test_addon_removal_feedback() {
+        tests::RemovalHost host;
+        Trainer trainer;
+        trainer.inv_.bind(&host.api);
+        std::vector<std::string> messages;
+        trainer.set_toast_sink([&](std::string msg) { messages.push_back(std::move(msg)); });
+        // The unrelated vehicle shares the low half of the handle.
+        const vise::NativeHandle other{host.vehicle.lo, host.vehicle.hi + 1};
+        trainer.addon_ = {host.vehicle, host.model};
+        trainer.last_spawned_veh_ = host.vehicle;
+        trainer.last_veh_handle_ = other;
+        trainer.spawned_vehicle_blips_ = {{host.vehicle, 17}, {other, 18}};
+
+        trainer.update_addon_removal(true);
+        CHECK(messages.size() == 1 && messages.back() == "Removal requested");
+        trainer.uptime_seconds_ = 4.99;
+        trainer.update_addon_removal(false);
+        CHECK(messages.size() == 1 && host.removed_blip == 0);
+
+        trainer.uptime_seconds_ = 5.0;
+        trainer.update_addon_removal(false);
+        CHECK(messages.size() == 2 && messages.back().starts_with("Deletion not confirmed"));
+        CHECK(host.removed_blip == 0 && trainer.spawned_vehicle_blips_.size() == 2);
+        CHECK(trainer.last_spawned_veh_.valid() && trainer.addon_.handle.valid());
+
+        // The original request completed late. Verify it without deleting again.
+        host.present = false;
+        trainer.update_addon_removal(true);
+        CHECK(messages.size() == 3 && messages.back() == "Add-on removal confirmed");
+        CHECK(host.deletes == 1 && host.unexpected == 0 && host.removed_blip == 17);
+        CHECK(!trainer.last_spawned_veh_.valid() && !trainer.addon_.handle.valid());
+        CHECK(trainer.last_veh_handle_.lo == other.lo && trainer.last_veh_handle_.hi == other.hi);
+        CHECK(trainer.spawned_vehicle_blips_.size() == 1 &&
+              trainer.spawned_vehicle_blips_.front().blip == 18);
+
+        // Normal confirmation during polling must also leave unrelated references alone.
+        host.present = true;
+        trainer.addon_ = {host.vehicle, host.model};
+        trainer.last_spawned_veh_ = other;
+        trainer.last_veh_handle_ = host.vehicle;
+        trainer.update_addon_removal(true);
+        host.present = false;
+        trainer.uptime_seconds_ += 0.25;
+        trainer.update_addon_removal(false);
+        CHECK(messages.size() == 5 && messages.back() == "Add-on removal confirmed");
+        CHECK(!trainer.last_veh_handle_.valid() && !trainer.addon_.handle.valid());
+        CHECK(trainer.last_spawned_veh_.lo == other.lo && trainer.last_spawned_veh_.hi == other.hi);
+        CHECK(host.deletes == 2 && host.unexpected == 0);
+    }
+
     static void seed_morphed_state(Trainer& trainer,
                                    vise::NativeHandle orig_ped,
                                    uint64_t orig_model_hash,
@@ -11181,7 +11318,29 @@ void test_fast_run_scripted_multiplier() {
     trainer.detach_host();
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // Vehicle Spawner caches its index on first use. Give this test its own process and profile.
+    if (argc == 2 && std::string_view(argv[1]) == "--addon-removal") {
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() /
+            ("vise_removal_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        if (!fs::create_directory(root)) return 1;
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+        } cleanup{root};
+        if (_wputenv_s(L"LOCALAPPDATA", root.c_str()) != 0) return 1;
+        fs::create_directory(root / "VehicleForge");
+        std::ofstream file(root / "VehicleForge" / "addons.tsv");
+        file << "test_car\t" << std::hex << std::setfill('0') << std::setw(16)
+             << vise_menu::natives::model_hash64("test_car") << "\tTest car\n";
+        file.close();
+        if (!file) return 1;
+        vise_menu::TrainerTestAccess::test_addon_removal_menu();
+        vise_menu::TrainerTestAccess::test_previous_spawn_cleanup();
+        return g_failures == 0 ? 0 : 1;
+    }
+
     test_open_close_and_settings();
     test_navigation_wraparound_and_section_headers();
     test_submenu_push_pop_and_memory();
@@ -11221,6 +11380,7 @@ int main() {
     test_wave12_wardrobe_lucia_strip_and_retry();
     test_milestone15_persistence_io_and_longarm_sync();
     test_vehicle_cannon_spawn_and_abi();
+    vise_menu::TrainerTestAccess::test_addon_removal_feedback();
     test_fast_run_scripted_multiplier();
 
     if (g_failures != 0) {

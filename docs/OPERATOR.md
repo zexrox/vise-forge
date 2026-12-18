@@ -31,6 +31,10 @@ The menu compares model IDs only when it reads the complete list without errors 
 
 **Delete last add-on** applies to the most recently tracked add-on. Exit the vehicle and ensure it is empty. The menu rejects deletion if the current script does not own it. A native request may be deferred. Wait for disappearance to be confirmed against the original handle before counting the entity as removed.
 
+If confirmation times out after five seconds, the menu keeps tracking the original vehicle. Select **Delete last add-on** again to retry. If the vehicle is gone, the menu confirms removal without sending another request. If it still exists, the menu checks the model, every seat and script ownership again before retrying.
+
+After a timeout, spawning another add-on first checks that the original vehicle has disappeared. If it is still present or the check fails, the menu keeps the original handle and blocks the new add-on. Spawning a stock vehicle leaves the tracked add-on alone, even with **Delete Previous Spawned Vehicle** enabled.
+
 ## Evidence
 
 Report only runner family, version pair, ABI result, action, sanitized error category and reproduction with a synthetic project. Keep raw logs, memory dumps and user paths private. For a profile failure follow [resource setup](RESOURCES.md). For a dispatcher failure follow the [startup API](API.md).

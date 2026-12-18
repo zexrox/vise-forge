@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 
@@ -841,13 +842,25 @@ inline void delete_vehicle_safe(const Invoker& inv, vise::NativeHandle vehicle_h
     inv.call<void>(hash::DELETE_VEHICLE, &aligned);
 }
 
+// Invoker::call<bool> also returns false on failure. Only a successful lookup
+// with an explicit false result can confirm that a vehicle has disappeared.
+inline std::optional<bool> query_entity_bool(const Invoker& inv, uint64_t hash,
+                                             vise::NativeHandle handle) noexcept {
+    vise::NativeCall call{};
+    call.push_handle(handle);
+    if (!inv.call_raw(hash, call) || !call.ctx.return_count) return std::nullopt;
+    return call.return_bool();
+}
+
 // ENTITY::DELETE_ENTITY (1 cell, zeroes 16 bytes via vmovups — always pass alignas(16) AlignedHandle*).
-inline void delete_entity_safe(const Invoker& inv, vise::NativeHandle entity_handle) noexcept {
+inline bool delete_entity_safe(const Invoker& inv, vise::NativeHandle entity_handle) noexcept {
     if (!entity_handle.valid()) {
-        return;
+        return false;
     }
     AlignedHandle aligned(entity_handle);
-    inv.call<void>(hash::DELETE_ENTITY, &aligned);
+    vise::NativeCall call{};
+    Invoker::push_arg(call, &aligned);
+    return inv.call_raw(hash::DELETE_ENTITY, call); // Dispatch only. Destruction may be deferred.
 }
 
 // ENTITY::ATTACH_ENTITY_TO_ENTITY (14 cells, 0 padding, rot_offset_rad in RADIANS!).

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "addon_removal.hpp"
 #include "explosion_catalog.hpp"
 #include "input_nav.hpp"
 #include "loadout_presets.hpp"
@@ -1127,6 +1128,9 @@ private:
     void prune_invalid_bodyguards();
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
+    void update_addon_removal(bool request);
+    bool can_start_vehicle_spawn(bool is_addon);
+    void delete_previous_spawn(vise::NativeHandle found, vise::NativeHandle active);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
     void advance_teleport(vise::NativeHandle ped, double dt);
@@ -1443,9 +1447,7 @@ private:
     std::atomic<std::size_t> bodyguard_count_cached_{0u};
 
     AsyncVehicleSpawn pending_spawn_{};
-    vise::NativeHandle addon_handle_{};
-    uint64_t addon_hash_{};
-    double addon_delete_until_{};
+    TrackedAddon addon_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
     std::string pending_kit_name_;

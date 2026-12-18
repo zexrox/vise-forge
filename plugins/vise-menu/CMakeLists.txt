@@ -137,6 +137,11 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         COMMAND vise_menu_ui_tests
     )
 
+    add_test(
+        NAME vise.offline.menu_addon_removal
+        COMMAND vise_menu_ui_tests --addon-removal
+    )
+
     add_executable(vise_menu_render_preview
         tests/render_preview.cpp
         src/menu_ui.cpp
