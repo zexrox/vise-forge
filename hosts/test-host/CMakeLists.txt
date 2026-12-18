@@ -7,6 +7,10 @@ function(vise_offline_warnings target)
 endfunction()
 
 if(BUILD_TESTING)
+    if(WIN32)
+        add_subdirectory("${PROJECT_SOURCE_DIR}/adapters/startup" startup)
+    endif()
+
     add_executable(vise_offline_core_tests core_tests.cpp)
     target_link_libraries(vise_offline_core_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_offline_core_tests)

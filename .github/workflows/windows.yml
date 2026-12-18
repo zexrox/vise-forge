@@ -10,6 +10,17 @@ jobs:
         with:
           persist-credentials: false
       - run: ./tools/Test-Profiles.ps1
+      - name: Test synthetic startup dispatcher
+        shell: pwsh
+        run: |
+          cmake -S adapters/startup -B build/startup -A x64
+          if ($LASTEXITCODE) { throw 'Dispatcher configure failed' }
+          foreach ($config in 'Debug', 'Release') {
+            cmake --build build/startup --config $config
+            if ($LASTEXITCODE) { throw "$config dispatcher build failed" }
+            ctest --test-dir build/startup -C $config --no-tests=error --output-on-failure
+            if ($LASTEXITCODE) { throw "$config dispatcher test failed" }
+          }
       - name: Check patch whitespace and tracked inputs
         shell: pwsh
         run: |
