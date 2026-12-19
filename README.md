@@ -19,6 +19,12 @@ The default `vise-forge` branch contains this implementation. Build it locally u
 
 Prepare the [five local native inputs](docs/EXTERNAL_NATIVE_INPUTS.md) before running CMake. The source repository keeps those headers external.
 
+## Vehicle lighting preview
+
+Hazards now address both native indicator groups in one script tick. For verified Vehicle Forge sessions on title 1.0.2.1, the menu suppresses donor light sprites on registered imports while retaining projected beams. This requires the updated menu. No diagnostic runner or global rendering filter is needed.
+
+[Update the paired components](docs/LIGHTING.md) before testing. Brake-responsive imported surfaces and full model unloading remain unverified. Repeated stock spawns can time out or fault ([#13](https://github.com/zexrox/vise-forge/issues/13)).
+
 ## Build the offline host
 
 Open a Windows x64 developer shell with CMake and an MSVC C++20 toolchain. Run the following from the repository root.
