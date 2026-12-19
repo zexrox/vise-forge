@@ -1478,6 +1478,11 @@ void test_addon_index() {
                              << "orphan.zft\t" << hex(model_hash64("orphan"), 16) << "\n";
     check_status(Status::ready, 1);
 
+    // Menu fallback is allowed for malformed manifests, native edits are not.
+    bool verified = true;
+    const auto session = forge_index::load(fixture.path, resources);
+    CHECK(!forge_index::startup_differs(resources, session.packages, &verified));
+    CHECK(!verified);
     std::ofstream(resources) << manifest("demo_car") << manifest("demo_car_vehicleinfostr");
     check_status(Status::ready, 1);
 
@@ -1494,6 +1499,13 @@ void test_addon_index() {
     std::ofstream(current) << car;
     check_status(Status::mismatch, 1);
 
+    CHECK(forge_index::startup_differs(resources, session.packages, &verified));
+    CHECK(!verified);
+    std::ofstream(resources) << manifest("demo_car");
+    CHECK(!forge_index::startup_differs(resources, session.packages, &verified));
+    CHECK(verified);
+    CHECK(!forge_index::startup_differs({}, session.packages, &verified));
+    CHECK(!verified);
     // Preserve the existing cap and duplicate policy without comparing a partial set.
     std::ofstream many(current);
     for (int i = 0; i < 257; ++i) many << car;

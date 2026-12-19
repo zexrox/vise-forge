@@ -4280,11 +4280,22 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
         mock.calls.clear();
         hazard_row->on_toggle(true);
         trainer.on_script_tick(0.016);
-        {
-            const auto* c_haz = find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON);
-            CHECK(c_haz != nullptr && c_haz->arg_count == 3u &&
-                  c_haz->args[0] == mock.veh.lo && c_haz->args[1] == mock.veh.hi && c_haz->args[2] == 1u);
-        }
+        // The global all-lights switch cannot represent the two indicator groups.
+        const auto check_indicators = [&](uint64_t native, bool enabled) {
+            CHECK(find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON) == nullptr);
+            for (const auto group : {scarlett::kLightGroupIndicatorLeft, scarlett::kLightGroupIndicatorRight}) {
+                int matches = 0;
+                for (const auto& c : mock.calls) {
+                    if (c.hash == native && c.arg_count == 6u &&
+                        c.args[0] == mock.veh.lo && c.args[1] == mock.veh.hi &&
+                        static_cast<uint32_t>(c.args[2]) == group &&
+                        c.args[3] == static_cast<uint64_t>(enabled) &&
+                        c.args[4] == 0u && c.args[5] == 0u) ++matches;
+                }
+                CHECK(matches == 1);
+            }
+        };
+        check_indicators(natives::hash::SET_LIGHTS_STATE, true);
 
         // Toggle verified light groups (Headlights, Brake Lights, Left Indicator, Interior Cabin) via _SET_LIGHTS_STATE.
         const MenuRow* lg_head = find_row(extras, "Light Group: Headlights");
@@ -4354,9 +4365,8 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
         mock.calls.clear();
         trainer.shutdown_restore();
         {
-            const auto* c_haz_off = find_last(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON);
-            CHECK(c_haz_off != nullptr && c_haz_off->arg_count == 3u &&
-                  c_haz_off->args[0] == mock.veh.lo && c_haz_off->args[1] == mock.veh.hi && c_haz_off->args[2] == 0u);
+            check_indicators(natives::hash::SET_LIGHTS_STATE, false);
+            check_indicators(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, false);
 
             const auto* c_brk_off = find_last(natives::hash::SET_LIGHTS_STATE);
             CHECK(c_brk_off != nullptr && c_brk_off->arg_count == 6u &&

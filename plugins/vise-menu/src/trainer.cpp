@@ -164,6 +164,24 @@ void apply_vehicle_godmode_flags(const natives::Invoker& inv, vise::NativeHandle
 
 // Binary-verified 1.0.2.1 SET_VEHICLE_LIGHTS only accepts 1 (Off) or 2 (On);
 // rejects mode >= 3 and ignores mode == 0.
+bool is_indicator_group(uint32_t hash) noexcept {
+    return hash == scarlett::kLightGroupIndicatorLeft || hash == scarlett::kLightGroupIndicatorRight;
+}
+
+// Apply both overrides on one script tick. Sequential turn-signal commands
+// cancel the opposite side even on stock vehicles.
+void apply_hazards(const natives::Invoker& inv, vise::NativeHandle veh, bool enabled,
+                   uint32_t retained = 0u) noexcept {
+    for (size_t i = 0; i < scarlett::kVerifiedLightGroups.size(); ++i) {
+        const auto hash = scarlett::kVerifiedLightGroups[i].hash;
+        if (!is_indicator_group(hash) || (!enabled && (retained & (1u << i)))) continue;
+        inv.call<void>(natives::hash::SET_LIGHTS_STATE, veh, hash, enabled, int32_t{0}, int32_t{0});
+        if (!enabled) {
+            inv.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, hash, false, int32_t{0}, int32_t{0});
+        }
+    }
+}
+
 void apply_vehicle_headlights_mode(const natives::Invoker& inv, vise::NativeHandle veh, int mode) noexcept {
     if (mode == 1) {
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(1));
@@ -1052,6 +1070,38 @@ vise::NativeHandle Trainer::get_move_target(vise::NativeHandle ped) const noexce
     return veh.valid() ? veh : ped;
 }
 
+static const forge_index::Snapshot& session_addons() {
+    static const auto index = [] {
+        const auto environment_path = [](const wchar_t* key) -> std::filesystem::path {
+            wchar_t value[32768]{};
+            const auto size = GetEnvironmentVariableW(key, value, 32768);
+            if (!size || size >= 32768) return {};
+            return value;
+        };
+        return forge_index::load(environment_path(L"LOCALAPPDATA"),
+                                 environment_path(L"VISE_STARTUP_RESOURCES"));
+    }();
+    return index;
+}
+
+static const std::vector<uint64_t>& corona_models() {
+    static const auto hashes = [] {
+        std::vector<uint64_t> result;
+        const auto& index = session_addons();
+        if (index.status != forge_index::Status::ready ||
+            index.source != forge_index::Source::current) return result;
+        wchar_t path[32768]{};
+        const auto n = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
+        bool verified = false;
+        if (!n || n >= 32768 || forge_index::startup_differs(path, index.packages, &verified) ||
+            !verified) return result;
+        for (const auto& pkg : index.packages)
+            if (pkg.hash && !find_catalog_vehicle_by_hash(pkg.hash)) result.push_back(pkg.hash);
+        return result;
+    }();
+    return hashes;
+}
+
 void Trainer::on_script_tick(double dt_seconds) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
@@ -1159,6 +1209,13 @@ void Trainer::on_script_tick(double dt_seconds) {
 
     advance_teleport(ped, dt);
     advance_vehicle_spawn(ped, dt);
+    // Several script contexts run per frame. Bound sweeps to the runner's
+    // nominal 30 Hz and start the cooldown after completing the sweep.
+    static ULONGLONG next_corona_sweep = 0;
+    if (GetTickCount64() >= next_corona_sweep) {
+        scarlett::suppress_addon_coronas(corona_models());
+        next_corona_sweep = GetTickCount64() + 32;
+    }
     advance_weapon_acquire(ped, dt);
     advance_object_spawn(ped, dt);
     advance_ped_morph(ped, dt);
@@ -6315,7 +6372,7 @@ void Trainer::shutdown_restore() {
         inv_.call<void>(natives::hash::SET_VEHICLE_BURNOUT, ext.burnout_veh, false);
     }
     if (ext.hazards_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
-        inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, ext.hazards_veh, false);
+        apply_hazards(inv_, ext.hazards_veh, false);
     }
     if (ext.light_override_veh.valid() && ext.light_override_mask != 0u &&
         inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.light_override_veh)) {
@@ -6413,7 +6470,7 @@ void Trainer::shutdown_restore() {
             restore_lights = vehicle_.light_group_overrides;
         }
         if (restore_hazards && !handles_equal(v, ext.hazards_veh)) {
-            inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, v, false);
+            apply_hazards(inv_, v, false);
         }
         if (!handles_equal(v, ext.light_override_veh)) {
             for (size_t i = 0u; i < scarlett::kVerifiedLightGroups.size(); ++i) {
@@ -8370,7 +8427,7 @@ MenuPage Trainer::build_vehicle_page() {
         }));
 
     p.rows.push_back(make_toggle("Hazard Lights",
-        "Toggles both left & right hazard indicators via _SET_VEHICLE_ALL_LIGHTS_ON (0x330984446DA4D737).",
+        "Flashes both native indicator groups together.",
         vst.hazards,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = v; }
@@ -8378,7 +8435,12 @@ MenuPage Trainer::build_vehicle_page() {
                 auto& ext = runtime_ext(this);
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, v);
+                if (ext.hazards_veh.valid() && !handles_equal(ext.hazards_veh, veh) &&
+                    inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
+                    apply_hazards(inv_, ext.hazards_veh, false,
+                        handles_equal(ext.light_override_veh, ext.hazards_veh) ? ext.light_override_mask : 0u);
+                }
+                apply_hazards(inv_, veh, v, handles_equal(ext.light_override_veh, veh) ? ext.light_override_mask : 0u);
                 ext.hazards_veh = v ? veh : vise::NativeHandle{};
             });
         }));
@@ -8841,7 +8903,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
         }));
 
     p.rows.push_back(make_toggle("Hazard Lights",
-        "Toggles both left (0xE91D4563) & right (0xF9C8D7FC) hazard indicators via _SET_VEHICLE_ALL_LIGHTS_ON.",
+        "Flashes both native indicator groups together.",
         vst.hazards,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = v; }
@@ -8849,7 +8911,12 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 auto& ext = runtime_ext(this);
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, v);
+                if (ext.hazards_veh.valid() && !handles_equal(ext.hazards_veh, veh) &&
+                    inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
+                    apply_hazards(inv_, ext.hazards_veh, false,
+                        handles_equal(ext.light_override_veh, ext.hazards_veh) ? ext.light_override_mask : 0u);
+                }
+                apply_hazards(inv_, veh, v, handles_equal(ext.light_override_veh, veh) ? ext.light_override_mask : 0u);
                 ext.hazards_veh = v ? veh : vise::NativeHandle{};
             });
         }));
@@ -8925,9 +8992,10 @@ MenuPage Trainer::build_vehicle_extras_page() {
                     auto& ext = runtime_ext(this);
                     const auto veh = get_player_vehicle(get_player_ped());
                     if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                    inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, v,
+                    const bool held = handles_equal(ext.hazards_veh, veh) && is_indicator_group(ghash);
+                    if (!held) inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, v,
                                     static_cast<int32_t>(0), static_cast<int32_t>(0));
-                    if (!v) {
+                    if (!v && !held) {
                         inv_.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, ghash, false,
                                         static_cast<int32_t>(0), static_cast<int32_t>(0));
                     }
@@ -8957,6 +9025,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 for (const auto& grp : scarlett::kVerifiedLightGroups) {
+                    if (handles_equal(ext.hazards_veh, veh) && is_indicator_group(grp.hash)) continue;
                     inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, grp.hash, false,
                                     static_cast<int32_t>(0), static_cast<int32_t>(0));
                     inv_.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, grp.hash, false,
@@ -9188,16 +9257,7 @@ MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::str
 
 MenuPage Trainer::build_vehicle_spawner_page() {
     // A session snapshot. Never query game state from the menu renderer.
-    static const auto index = [] {
-        const auto environment_path = [](const wchar_t* key) -> std::filesystem::path {
-            wchar_t value[32768]{};
-            const auto size = GetEnvironmentVariableW(key, value, 32768);
-            if (!size || size >= 32768) return {};
-            return value;
-        };
-        return forge_index::load(environment_path(L"LOCALAPPDATA"),
-                                 environment_path(L"VISE_STARTUP_RESOURCES"));
-    }();
+    const auto& index = session_addons();
     return build_vehicle_spawner_page(index);
 }
 
