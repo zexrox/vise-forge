@@ -68,7 +68,8 @@ inline bool matches_hash(std::string_view text, size_t digits, uint64_t expected
 
 // Vehicle Forge supplies VISE_STARTUP_RESOURCES for the staged session.
 // Only compare complete, recognizable sets. File age and legacy paths prove nothing.
-inline bool startup_differs(const std::filesystem::path& path, const std::vector<Package>& packages) {
+inline bool startup_differs(const std::filesystem::path& path, const std::vector<Package>& packages, bool* verified = nullptr) {
+    if (verified) *verified = false;
     namespace fs = std::filesystem;
     std::error_code ec;
     // At most five resources per model, each under 100 bytes in the writer's format.
@@ -113,6 +114,7 @@ inline bool startup_differs(const std::filesystem::path& path, const std::vector
         if (!valid_id(package.id)) return false; // Legacy-only IDs have no current startup equivalent.
         listed.insert(package.id);
     }
+    if (verified) *verified = listed == models;
     return listed != models;
 }
 

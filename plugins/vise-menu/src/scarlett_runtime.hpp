@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace vise_menu::scarlett {
+void suppress_addon_coronas(const std::vector<uint64_t>& models) noexcept;
 
 // Locates the mapped GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) image
 // in the current process address space by validating its PE64 signature, image

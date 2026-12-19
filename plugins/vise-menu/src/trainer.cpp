@@ -1070,6 +1070,38 @@ vise::NativeHandle Trainer::get_move_target(vise::NativeHandle ped) const noexce
     return veh.valid() ? veh : ped;
 }
 
+static const forge_index::Snapshot& session_addons() {
+    static const auto index = [] {
+        const auto environment_path = [](const wchar_t* key) -> std::filesystem::path {
+            wchar_t value[32768]{};
+            const auto size = GetEnvironmentVariableW(key, value, 32768);
+            if (!size || size >= 32768) return {};
+            return value;
+        };
+        return forge_index::load(environment_path(L"LOCALAPPDATA"),
+                                 environment_path(L"VISE_STARTUP_RESOURCES"));
+    }();
+    return index;
+}
+
+static const std::vector<uint64_t>& corona_models() {
+    static const auto hashes = [] {
+        std::vector<uint64_t> result;
+        const auto& index = session_addons();
+        if (index.status != forge_index::Status::ready ||
+            index.source != forge_index::Source::current) return result;
+        wchar_t path[32768]{};
+        const auto n = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
+        bool verified = false;
+        if (!n || n >= 32768 || forge_index::startup_differs(path, index.packages, &verified) ||
+            !verified) return result;
+        for (const auto& pkg : index.packages)
+            if (pkg.hash && !find_catalog_vehicle_by_hash(pkg.hash)) result.push_back(pkg.hash);
+        return result;
+    }();
+    return hashes;
+}
+
 void Trainer::on_script_tick(double dt_seconds) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
@@ -1177,6 +1209,13 @@ void Trainer::on_script_tick(double dt_seconds) {
 
     advance_teleport(ped, dt);
     advance_vehicle_spawn(ped, dt);
+    // Several script contexts run per frame. Bound sweeps to the runner's
+    // nominal 30 Hz and start the cooldown after completing the sweep.
+    static ULONGLONG next_corona_sweep = 0;
+    if (GetTickCount64() >= next_corona_sweep) {
+        scarlett::suppress_addon_coronas(corona_models());
+        next_corona_sweep = GetTickCount64() + 32;
+    }
     advance_weapon_acquire(ped, dt);
     advance_object_spawn(ped, dt);
     advance_ped_morph(ped, dt);
@@ -9218,16 +9257,7 @@ MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::str
 
 MenuPage Trainer::build_vehicle_spawner_page() {
     // A session snapshot. Never query game state from the menu renderer.
-    static const auto index = [] {
-        const auto environment_path = [](const wchar_t* key) -> std::filesystem::path {
-            wchar_t value[32768]{};
-            const auto size = GetEnvironmentVariableW(key, value, 32768);
-            if (!size || size >= 32768) return {};
-            return value;
-        };
-        return forge_index::load(environment_path(L"LOCALAPPDATA"),
-                                 environment_path(L"VISE_STARTUP_RESOURCES"));
-    }();
+    const auto& index = session_addons();
     return build_vehicle_spawner_page(index);
 }
 
