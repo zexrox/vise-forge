@@ -1,7 +1,37 @@
 param([string]$Source = "", [string]$RunnerRoot = "", [switch]$Optional, [switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 $cache = Join-Path $env:LOCALAPPDATA 'ViseForge/profiles'
-$shared = Join-Path $env:LOCALAPPDATA 'VehicleForge/GameData/profiles-v1.json'
+$forgeHome = Join-Path $env:LOCALAPPDATA 'VehicleForge'
+$workspace = $forgeHome
+$selection = Join-Path $forgeHome 'workspace-v1.json'
+if (!$Source -and (Test-Path -LiteralPath $selection)) {
+    $settings = Get-Content -LiteralPath $selection -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($settings.schema -ne 1 -or $settings.active -isnot [string] -or !$settings.locations) {
+        throw 'Invalid Vehicle Forge workspace settings. Restore the workspace in Studio or select -Source.'
+    }
+    if ($settings.active) {
+        $key = $settings.active
+        $workspace = $settings.locations.PSObject.Properties[$key].Value
+        if ($key -cnotmatch '^[0-9a-f]{32}$' -or $workspace -isnot [string] -or
+            $workspace.Replace('\','/') -notmatch '^[a-zA-Z]:/' -or ($workspace.Replace('\','/') -split '/') -contains '..' -or
+            $workspace -eq $forgeHome) {
+            throw 'Invalid Vehicle Forge workspace path. Restore the workspace in Studio or select -Source.'
+        }
+        foreach ($folder in @($workspace, [IO.Path]::Combine($workspace, 'Projects'), [IO.Path]::Combine($workspace, "Builds/.vf-installed-$key"))) {
+            try {
+                $dir = Get-Item -LiteralPath $folder -ErrorAction Stop
+                if (!$dir.PSIsContainer) { throw 'Expected a directory' }
+                while ($dir) {
+                    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked workspace directory' }
+                    $dir = $dir.Parent
+                }
+            } catch {
+                throw 'Vehicle Forge workspace unavailable. Reconnect its drive, restore the workspace in Studio or select -Source.'
+            }
+        }
+    }
+}
+$shared = Join-Path $workspace 'GameData/profiles-v1.json'
 if (!$Source -and (Test-Path -LiteralPath $shared)) {
     $data = Get-Content -LiteralPath $shared -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($data.schema -ne 1) {throw 'Unsupported Vehicle Forge resource schema'}

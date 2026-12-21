@@ -19,6 +19,25 @@ try {
         ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path
     try { & $tool; throw 'Accepted mismatched profile' }
     catch { if ($_.Exception.Message -notlike '*Incompatible input*') {throw} }
+    # Current Vehicle Forge stores resource profiles inside its selected workspace.
+    # A stale default index must never shadow the active selection.
+    '{"schema":2}' | Set-Content -LiteralPath $path
+    $key = '0123456789abcdef0123456789abcdef'
+    $workspace = Join-Path $tmp 'other workspace'
+    $selection = Join-Path $tmp 'VehicleForge/workspace-v1.json'
+    @{schema=1;active=$key;locations=@{$key=$workspace}} |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $selection -Encoding UTF8
+    try { & $tool -CheckOnly; throw 'Accepted unavailable workspace' }
+    catch { if ($_.Exception.Message -notlike '*workspace unavailable*') { throw } }
+    try { & $tool -Source $bad.FullName -CheckOnly; throw 'Accepted mismatched explicit source' }
+    catch { if ($_.Exception.Message -notlike '*Incompatible input*') { throw } }
+    foreach ($folder in 'Projects',"Builds/.vf-installed-$key",'GameData') {
+        [IO.Directory]::CreateDirectory((Join-Path $workspace $folder)) | Out-Null
+    }
+    @{schema=1;active='sample';profiles=@{sample=@{build='1.0.2.1';vise=$bad.FullName}}} |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $workspace 'GameData/profiles-v1.json') -Encoding UTF8
+    try { & $tool -Optional -CheckOnly; throw 'Accepted mismatched workspace profile' }
+    catch { if ($_.Exception.Message -notlike '*Incompatible input*') { throw } }
     if (Test-Path -LiteralPath (Join-Path $tmp 'ViseForge/profiles')) { throw 'Partial cache' }
     New-Item -ItemType Directory -Path (Join-Path $tmp '.git') | Out-Null
     try { & $tool -Source $bad.FullName; throw 'Accepted checkout' }

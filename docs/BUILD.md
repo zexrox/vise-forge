@@ -17,7 +17,7 @@ Use the second command for a specific local profile directory. Both commands rep
 | Portable build and tests | Build tools and all five [verified external headers](EXTERNAL_NATIVE_INPUTS.md). The standalone startup dispatcher has its own CMake project and can run without those headers. |
 | Full offline suite | Portable inputs plus both verified 1.0.2.1 profile files. A passing build gives no gameplay or runner compatibility guarantee. |
 
-Profile selection uses `-Source`, then the active Vehicle Forge resource profile, then the Vise Forge cache. Relative source paths in this command start at the repository root. With no configured profiles the portable subset runs. Fix incomplete or conflicting profiles before building. The checker leaves existing files in place. Redact local paths before sharing diagnostics.
+Profile selection uses `-Source`, then the active Vehicle Forge resource profile in its selected workspace, then the Vise Forge cache. If a custom workspace is unavailable, reconnect it or explicitly select the verified profile directory with `-Source`. Relative source paths in this command start at the repository root. With no configured profiles the portable subset runs. Fix incomplete or conflicting profiles before building. The checker leaves existing files in place. Redact local paths before sharing diagnostics.
 
 The checker works offline. A first CMake configure can still need access to the pinned ImGui dependency.
 
