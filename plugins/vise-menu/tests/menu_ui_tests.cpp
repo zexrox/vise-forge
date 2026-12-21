@@ -1,4 +1,5 @@
 #include "../src/addon_index.hpp"
+#include "addon_benchmark.hpp"
 #include "addon_removal_fixture.hpp"
 #include "../src/explosion_catalog.hpp"
 #include "../src/input_nav.hpp"
@@ -11329,6 +11330,9 @@ void test_fast_run_scripted_multiplier() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--benchmark-addons")
+        return vise_menu::tests::benchmark_addons(argv[2]);
+
     // Vehicle Spawner caches its index on first use. Give this test its own process and profile.
     if (argc == 2 && std::string_view(argv[1]) == "--addon-removal") {
         namespace fs = std::filesystem;
