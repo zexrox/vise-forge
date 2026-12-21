@@ -10,6 +10,7 @@ jobs:
         with:
           persist-credentials: false
       - run: ./tools/Test-Profiles.ps1
+      - run: ./tools/Test-BuildInputs.ps1
       - name: Test synthetic startup dispatcher
         shell: pwsh
         run: |
