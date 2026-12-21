@@ -1,7 +1,9 @@
-param([string]$Source = "", [string]$Build = "build")
+param([string]$Source = "", [string]$Build = "build", [switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot)
 try {
+    & ./tools/Check-BuildInputs.ps1 -Source $Source
+    if ($CheckOnly) { return }
     $profileDir = & ./tools/Prepare-Profiles.ps1 -Source $Source -Optional
     $hasProfiles = [bool]$profileDir
     if (!$profileDir) { $profileDir = Join-Path $env:LOCALAPPDATA 'ViseForge/profiles' }

@@ -1,6 +1,27 @@
 # Windows build
 
-Use CMake, Visual Studio with MSVC C++20 and the Windows SDK on x64. Run from the repository root.
+Use CMake and CTest 3.24 or later, Visual Studio with MSVC C++20 and the Windows SDK on x64. Run from the repository root.
+
+## Check the inputs first
+
+~~~powershell
+./tools/Build.ps1 -CheckOnly
+./tools/Build.ps1 -CheckOnly -Source $ProfileDirectory
+~~~
+
+Use the second command for a specific local profile directory. Both commands report setup problems together and exit before configuring CMake or populating the profile cache. A normal build runs the same checks automatically. The tool checks look for the CMake and CTest versions, an installed x64 compiler and Windows SDK files. CMake still selects and tests the actual toolchain.
+
+| Scope | Inputs |
+|---|---|
+| Public setup checks | Run `./tools/Test-Profiles.ps1` and `./tools/Test-BuildInputs.ps1` with PowerShell on Windows. They use temporary fixtures and need no external headers or profiles. |
+| Portable build and tests | Build tools and all five [verified external headers](EXTERNAL_NATIVE_INPUTS.md). The standalone startup dispatcher has its own CMake project and can run without those headers. |
+| Full offline suite | Portable inputs plus both verified 1.0.2.1 profile files. A passing build gives no gameplay or runner compatibility guarantee. |
+
+Profile selection uses `-Source`, then the active Vehicle Forge resource profile, then the Vise Forge cache. Relative source paths in this command start at the repository root. With no configured profiles the portable subset runs. Fix incomplete or conflicting profiles before building. The checker leaves existing files in place. Redact local paths before sharing diagnostics.
+
+The checker works offline. A first CMake configure can still need access to the pinned ImGui dependency.
+
+## Build and test
 
 ~~~powershell
 ./tools/Build.ps1
@@ -28,7 +49,7 @@ python tools/import_profiles.py $LocalViseCheckout
 
 The importer reads the two Git blobs, normalizes Windows line endings and verifies both pinned SHA-256 digests before copying. The checkout needs no runner, game exports or previous Forge installation. Keep these files local. Reproduction does not authorize redistribution.
 
-The build profile supplies code locations and version-specific bindings. The natives file supplies script native mappings. Without them the 40 portable tests omit vise.core.reliability, vise.offline.core.profiles, vise.offline.core.natives, vise.offline.core.native_abi_regression and vise.offline.core.code_locator. The full offline suite still requires separate gameplay validation.
+The build profile supplies code locations and version-specific bindings. The natives file supplies script native mappings. Without them the portable subset omits vise.core.reliability, vise.offline.core.profiles, vise.offline.core.natives, vise.offline.core.native_abi_regression and vise.offline.core.code_locator. The full offline suite still requires separate gameplay validation.
 
 ## Companion Cargo build on Windows
 
