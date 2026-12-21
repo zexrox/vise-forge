@@ -1,6 +1,7 @@
 #pragma once
 
 #include "natives.hpp"
+#include "vehicle_spawn.hpp"
 #include "object_ped_catalog.hpp"
 
 #include <array>
@@ -69,15 +70,6 @@ enum class CashBucket : int {
 // ---------------------------------------------------------------------------
 // Vehicle Spawner & Pool Inspection (GTA VI 1.0.2.1 async Scarlett spawner)
 // ---------------------------------------------------------------------------
-struct VehiclePoolSnapshot {
-    uintptr_t storage = 0;
-    uint32_t stride = 0;
-    uint32_t capacity = 0;
-    uintptr_t slots = 0;
-    uint32_t mask = 0;
-    std::vector<uint32_t> states;
-};
-
 [[nodiscard]] bool vehicle_spawner_ready() noexcept;
 [[nodiscard]] bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept;
 
@@ -92,10 +84,11 @@ struct VehiclePoolSnapshot {
 // Compares current vehicle pool against `before` and returns:
 //   -1 if pool moved/invalid, 0 if still pending, 1 if unique match found, 2 if ambiguous.
 [[nodiscard]] int find_spawned_vehicle(const natives::Invoker& inv,
-                                       const VehiclePoolSnapshot& before,
+                                       VehiclePoolSnapshot& before,
                                        uint64_t model_hash,
                                        vise::Vec3 target_pos,
-                                       vise::NativeHandle& out_vehicle) noexcept;
+                                       vise::NativeHandle& out_vehicle,
+                                       bool addon_area_clear = false) noexcept;
 
 // Finds the closest empty vehicle within max_distance meters of player_pos.
 [[nodiscard]] bool find_nearest_empty_vehicle(const natives::Invoker& inv,

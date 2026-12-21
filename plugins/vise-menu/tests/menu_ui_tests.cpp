@@ -7552,6 +7552,41 @@ struct TrainerTestAccess {
         return trainer.build_vehicle_spawner_page(index);
     }
 
+    static void test_vehicle_spawn_timeout() {
+        tests::RemovalHost host;
+        std::vector<uint64_t> released;
+        host.api.ctx = &released;
+        host.api.invoke_native = [](void* ctx, uint64_t op, vise_native_ctx_v1* args) -> vise_status_t {
+            if (op != natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED || args->arg_count != 1) {
+                CHECK(false);
+                return VISE_ERR_INVALID_ARG;
+            }
+            static_cast<std::vector<uint64_t>*>(ctx)->push_back(args->args[0]);
+            return VISE_OK;
+        };
+        Trainer trainer;
+        trainer.inv_.bind(&host.api);
+        trainer.addon_ = {host.vehicle, host.model};
+        trainer.last_spawned_veh_ = host.vehicle;
+        const vise::NativeHandle ped{10, 11};
+        // A previous timeout must not leak slot history into the next model.
+        for (const auto model : {101u, 202u}) {
+            CHECK(trainer.can_start_vehicle_spawn(false));
+            auto& pending = trainer.pending_spawn_;
+            CHECK(pending.pool_before.phases.empty());
+            pending.owner_ped = ped;
+            pending.phase = Trainer::SpawnPhase::WaitingPoolResult;
+            pending.model_hash = model;
+            pending.pool_before.phases = {scarlett::VehiclePoolSnapshot::Phase::Observed};
+            pending.elapsed_sec = 19.99;
+            trainer.advance_vehicle_spawn(ped, 0.2);
+            CHECK(pending.phase == Trainer::SpawnPhase::Idle && !pending.result_vehicle.valid());
+            CHECK(trainer.addon_.handle.hi == host.vehicle.hi && trainer.addon_.handle.lo == host.vehicle.lo);
+            CHECK(trainer.last_spawned_veh_.hi == host.vehicle.hi && trainer.last_spawned_veh_.lo == host.vehicle.lo);
+        }
+        CHECK(released.size() == 2 && released[0] == 101 && released[1] == 202);
+    }
+
     static void test_addon_removal_menu() {
         tests::RemovalHost host;
         Trainer trainer;
@@ -11352,6 +11387,7 @@ int main(int argc, char** argv) {
         if (!file) return 1;
         vise_menu::TrainerTestAccess::test_addon_removal_menu();
         vise_menu::TrainerTestAccess::test_previous_spawn_cleanup();
+        vise_menu::TrainerTestAccess::test_vehicle_spawn_timeout();
         return g_failures == 0 ? 0 : 1;
     }
 
