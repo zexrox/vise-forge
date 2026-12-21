@@ -4,6 +4,25 @@
 
 Build the core, proxy, plugins and tests from [source](BUILD.md). Keep the original runner intact. For integration use only a reviewed runtime and host pair on an authorized offline copy. A standalone user can prepare Vise profiles without the editor. Vehicle compilation belongs in the companion application. Keep local resource folders separate from code.
 
+## Check native startup
+
+In Vehicle Forge, open **Settings → Runner profiles and compatibility** and select **Rescan**. Read the [runner diagnostics](https://github.com/zexrox/vehicle-forge/blob/main/docs/RUNNER_PROFILES.md#select-an-existing-installation) for the selected profile. The [validated reference](RELEASE.md) is Vodka 0.7.2 with Startup ABI 1 on title build 1.0.2.1. LARP City and Vodka 0.7.7 development remain experimental.
+
+| What you see | What to do |
+| --- | --- |
+| **Unknown executable** or startup capability **Unknown** | Select the reviewed host or the exact path approved for your local build. A filename or version alone cannot identify the host. |
+| **ABI 0** on a recognized stock runner | The host lacks the synchronous startup callback. Use **Prepare runner** to select or build an adapter-enabled host. Installing plugins alone cannot add this callback. |
+| **Unsupported startup adapter version** | The host and adapter must agree on ABI 1. Restore the matched pair or follow the [ABI-1 build and pairing guide](https://github.com/zexrox/vehicle-forge/blob/main/docs/BUILD.md#build-a-local-abi-1-reference-runner). |
+| **Detected game title build** shows **Unsupported fingerprint** | Select the authorized 1.0.2.1 game executable in the isolated profile. If the title is **Not configured**, finish game setup first. |
+| **Missing or incompatible components** or a component fingerprint mismatch | Stop the runner. Use **Install / repair Vise Forge** with the complete approved set for this host. A new local build needs its own pairing review. Keep fingerprint checks enabled. |
+| **ABI 1** and **Verified exact component set** | Check the title and runtime dependencies too. Once **Native add-on readiness** says **Ready**, launch and check registration in Vehicle Spawner. |
+
+If the host reports a [dispatcher result](../adapters/startup/dispatcher.hpp), check what happened at startup.
+
+- `unavailable` means the core or its `vise_core_notify_phase2_v1` export was missing. Check the loaded core against the approved set.
+- Report `wrong_thread`, `duplicate` or `declined` to the adapter maintainer. The host must notify once on the title owner thread [before changeset jobs](ARCHITECTURE.md). Never retry a missed notification in the same session.
+- `notified` confirms only that the core accepted the callback. Check resource mounting and vehicle registration separately.
+
 ## Trace a missing vehicle
 
 1. Confirm the selected host, edition, title fingerprint and startup ABI. Check for missing core, menu, VFS and runtime components. Stop at a digest mismatch.
