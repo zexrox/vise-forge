@@ -3953,19 +3953,21 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_spawn_.model_hash)) {
             return;
         }
-        if (!scarlett::snapshot_vehicle_pool(pending_spawn_.pool_before)) {
-            abort_spawn("Vehicle pool unavailable");
-            return;
-        }
-
         if (pending_spawn_.addon_seat.has_value()) {
-            const auto prior=inv_.call<vise::NativeHandle>(0xC9BAE7E4AD0BA2FCULL,
-                pending_spawn_.spawn_pos,30.f,pending_spawn_.model_hash,70);
-            if (prior.valid()) {
+            const auto prior = scarlett::spawn::closest(inv_, pending_spawn_.spawn_pos, pending_spawn_.model_hash);
+            if (!prior) {
+                abort_spawn("Could not check for nearby vehicles");
+                return;
+            }
+            if (prior->valid()) {
                 abort_spawn("Same model nearby. Move to a clear area before spawning.");
                 return;
             }
-            pending_spawn_.addon_area_clear=true;
+            pending_spawn_.addon_area_clear = true;
+        }
+        if (!scarlett::snapshot_vehicle_pool(pending_spawn_.pool_before)) {
+            abort_spawn("Vehicle pool unavailable");
+            return;
         }
         uint32_t req_id = 0xFFFFFFFFu;
         int status = -1;
@@ -3994,32 +3996,15 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
     if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult) {
         vise::NativeHandle found{};
-        int match = scarlett::find_spawned_vehicle(
-            inv_, pending_spawn_.pool_before,
-            pending_spawn_.model_hash, pending_spawn_.spawn_pos, found);
-
-        // A newly streamed add-on can be visible to the native model
-        // query before the reference pool reader recognizes its archetype.
-        if (match==0 && pending_spawn_.addon_area_clear) {
-            const auto vehicle=inv_.call<vise::NativeHandle>(0xC9BAE7E4AD0BA2FCULL,
-                pending_spawn_.spawn_pos,30.f,pending_spawn_.model_hash,70);
-            if (vehicle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST,vehicle) &&
-                inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL,vehicle)==pending_spawn_.model_hash) {
-                const auto p=inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS,vehicle,true);
-                const auto t=pending_spawn_.spawn_pos;
-                if (std::hypot(p.x-t.x,p.y-t.y,p.z-t.z)<6.0f &&
-                    !inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT,vehicle,-1).valid()) {
-                    found=vehicle;
-                    match=1;
-                }
-            }
-        }
+        const int match = scarlett::find_spawned_vehicle(
+            inv_, pending_spawn_.pool_before, pending_spawn_.model_hash,
+            pending_spawn_.spawn_pos, found, pending_spawn_.addon_area_clear);
         if (match < 0) {
             abort_spawn("Vehicle pool changed during spawn");
             return;
         }
         if (match > 1) {
-            abort_spawn("Spawned " + pending_spawn_.display_name + " (multiple nearby matches)");
+            abort_spawn("Could not identify " + pending_spawn_.display_name + " (multiple matches)");
             return;
         }
         if (match == 0) {
@@ -13667,15 +13652,9 @@ void Trainer::advance_cannon_vehicle(vise::NativeHandle ped, double dt) {
         const int match = scarlett::find_spawned_vehicle(
             inv_, pending_cannon_veh_.pool_before,
             pending_cannon_veh_.model_hash, pending_cannon_veh_.spawn_pos, found);
-        if (match < 0) {
+        if (match == 0) return;
+        if (match != 1) {
             finish_cannon();
-            return;
-        }
-        if (match == 0) {
-            return;
-        }
-        if (!entity_guid_callable(found) ||
-            !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, found)) {
             return;
         }
         const vise::Vec3 launch_vel{

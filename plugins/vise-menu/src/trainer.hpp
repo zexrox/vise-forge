@@ -621,28 +621,8 @@ public:
     void set_vehicle_cannon_model_index(int idx);
     [[nodiscard]] int vehicle_cannon_model_index() const;
 
-    // True when a 16-byte script guid is safe to pass to DOES_ENTITY_EXIST.
-    // All-ones lanes are the unsettled-entity sentinel: 0x00437490 treats them
-    // as a live key and 0x00437501 jumps to 0xFFFFFFFFFFFFFFFF.
     [[nodiscard]] static bool entity_guid_callable(vise::NativeHandle h) noexcept {
-        if (h.lo == 0u && h.hi == 0u) {
-            return false;
-        }
-        if (h.lo == ~0ull || h.hi == ~0ull) {
-            return false;
-        }
-        const uint32_t lanes[4] = {
-            static_cast<uint32_t>(h.lo),
-            static_cast<uint32_t>(h.lo >> 32u),
-            static_cast<uint32_t>(h.hi),
-            static_cast<uint32_t>(h.hi >> 32u),
-        };
-        for (uint32_t lane : lanes) {
-            if (lane == 0xFFFFFFFFu) {
-                return false;
-            }
-        }
-        return true;
+        return scarlett::spawn::callable(h);
     }
 
     // Carry / Telekinesis Hold & Throw (verified 1.0.2.1 entity physics).

@@ -1350,7 +1350,7 @@ bool add_wallet_cash(int64_t delta, int64_t& out_actual) noexcept {
 
 bool vehicle_spawner_ready() noexcept {
     const uintptr_t base = game_image_base();
-    return base != 0u && is_exec_rva(kRvaVehicleCreateSubmit) && is_exec_rva(kRvaEntityToGuid);
+    return base != 0u && is_exec_rva(kRvaVehicleCreateSubmit) && is_exec_rva(kRvaVehicleResolve);
 }
 
 bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
@@ -1365,9 +1365,16 @@ bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
     out.capacity = raw.capacity;
     out.slots = raw.slots;
     out.mask = raw.mask;
-    out.states.resize(raw.capacity);
-    return safe_read_bytes(raw.slots, out.states.data(),
-                           out.states.size() * sizeof(uint32_t));
+    try {
+        out.states.resize(raw.capacity);
+        out.phases.resize(raw.capacity);
+    } catch (...) {
+        out = {};
+        return false;
+    }
+    RawVehiclePool current{};
+    return safe_read_bytes(raw.slots, out.states.data(), out.states.size() * sizeof(uint32_t)) &&
+           read_raw_vehicle_pool(base, current) && spawn::same_pool(out, current);
 }
 
 bool submit_vehicle_create(uint64_t model_hash,
@@ -1399,71 +1406,29 @@ bool submit_vehicle_create(uint64_t model_hash,
 }
 
 int find_spawned_vehicle(const natives::Invoker& inv,
-                         const VehiclePoolSnapshot& before,
+                         VehiclePoolSnapshot& before,
                          uint64_t model_hash,
                          vise::Vec3 target_pos,
-                         vise::NativeHandle& out_vehicle) noexcept {
+                         vise::NativeHandle& out_vehicle,
+                         bool addon_area_clear) noexcept {
     out_vehicle = {};
     const uintptr_t base = game_image_base();
-    RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
+    auto pool_stable = [&] {
+        RawVehiclePool pool{};
+        return read_raw_vehicle_pool(base, pool) && spawn::same_pool(before, pool);
+    };
+    if (!base || !is_exec_rva(kRvaVehicleResolve) || !pool_stable()) return -1;
+    std::vector<uint32_t> after;
+    try {
+        after.resize(before.capacity);
+    } catch (...) {
         return -1;
     }
-    if (raw.storage != before.storage || raw.slots != before.slots ||
-        raw.capacity != before.capacity || before.states.size() != raw.capacity) {
-        return -1;
-    }
-
-    std::vector<uint32_t> after(raw.capacity);
-    if (!safe_read_bytes(raw.slots, after.data(), after.size() * sizeof(uint32_t))) {
-        return -1;
-    }
-
-    int matches = 0;
-    for (size_t i = 0; i < after.size(); ++i) {
-        if (after[i] == before.states[i] || (after[i] & raw.mask) == raw.mask) {
-            continue;
-        }
-        const uintptr_t entity_addr = raw.storage + i * raw.stride;
-        uint8_t ent_type = 0u;
-        uintptr_t archetype = 0u;
-        uint64_t ent_model = 0u;
-        if (!safe_read(entity_addr + 0x30u, ent_type) || ent_type != 2u ||
-            !safe_read(entity_addr + 0x20u, archetype) || archetype == 0u ||
-            !safe_read(archetype + 0x60u, ent_model) || ent_model != model_hash) {
-            continue;
-        }
-
-        const auto guid = seh_entity_to_guid(base, entity_addr);
-        // Reject unsettled all-ones guid lanes before calling DOES_ENTITY_EXIST
-        // (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501 on half-built pool slots).
-        const bool guid_sane = guid.valid() &&
-            guid.lo != ~0ull && guid.hi != ~0ull &&
-            static_cast<uint32_t>(guid.lo) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.lo >> 32u) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi >> 32u) != 0xFFFFFFFFu;
-        if (!guid_sane || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
-            continue;
-        }
-
-        const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, guid, true);
-        if (!finite_vec3(pos)) {
-            continue;
-        }
-        const float dist = std::hypot(pos.x - target_pos.x,
-                                      pos.y - target_pos.y,
-                                      pos.z - target_pos.z);
-        if (dist > 25.0f) {
-            continue;
-        }
-
-        out_vehicle = guid;
-        if (++matches > 1) {
-            return 2;
-        }
-    }
-    return matches;
+    if (!safe_read_bytes(before.slots, after.data(), after.size() * sizeof(uint32_t))) return -1;
+    return spawn::acquire(inv, before, after, model_hash, target_pos, addon_area_clear, out_vehicle,
+        [](uintptr_t address, auto& value) { return safe_read(address, value); },
+        [base](vise::NativeHandle h) { return seh_resolve_entity(base, kRvaVehicleResolve, h); },
+        pool_stable);
 }
 
 bool find_nearest_empty_vehicle(const natives::Invoker& inv,
