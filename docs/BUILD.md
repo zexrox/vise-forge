@@ -17,6 +17,8 @@ The helper checks the file contents and refuses conflicting destinations. Keep b
 
 Prepare the [five local native inputs](EXTERNAL_NATIVE_INPUTS.md) before running CMake. The source ZIP carries no copy of those headers.
 
+See the [offline Vehicle Spawner benchmark](ADDON_BENCHMARK.md) for synthetic list sizes, timing and peak memory measurements.
+
 ## Reproduce the local profiles
 
 Use Python 3.12, PowerShell and a trusted, authorized local Git checkout of [VISE](https://github.com/letilav0/VISE) containing commit 764aecefc931fa30550fa62450709a759dd66bb7.
