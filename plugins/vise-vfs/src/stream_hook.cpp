@@ -488,7 +488,7 @@ bool seh_register_addon(RegisterStreamingFileFn fn_original_register,
         uint32_t str_idx = kInvalidStrIndex;
         (void)fn_original_register(&str_idx, raw_handle);
         *out_str_index = str_idx;
-        return true;
+        return str_idx != kInvalidStrIndex;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out_str_index = kInvalidStrIndex;
@@ -649,12 +649,10 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_entry_idx,
                             &matched_path,
                             &matched_gen) &&
-                        matched_raw_idx != kInvalidRawEntryIndex) {
+                        g_stream_hook.index->begin_mount(matched_gen, matched_entry_idx, matched_raw_idx)) {
                         effective_handle = static_cast<uint32_t>(matched_raw_idx);
                         matched_type_id = meta.file_type_id;
                         intercepted = true;
-                        g_stream_hook.index->mark_entry_state_if_generation(
-                            matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
                     }
                 }
             } catch (...) {
@@ -671,9 +669,12 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
             const uint32_t* idx_ptr = (out_str_index != nullptr) ? out_str_index : result;
             const uint32_t assigned_str_idx =
                 (idx_ptr != nullptr) ? *idx_ptr : kInvalidStrIndex;
-            g_stream_hook.index->mark_entry_state_if_generation(
-                matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
-            g_stream_hook.index->record_mount_intercept();
+            if (!g_stream_hook.index->finish_mount(matched_gen, matched_entry_idx, assigned_str_idx)) {
+                emit_stream_log(g_stream_hook.log_fn, g_stream_hook.log_user,
+                                StreamEventKind::SyncError, matched_path.c_str(),
+                                "mount registration failed or mapping changed");
+                return result;
+            }
 
             char detail[160];
             std::snprintf(detail, sizeof(detail),
@@ -984,7 +985,7 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
                     emit_stream_log(active_log_fn, active_log_user,
                                     StreamEventKind::SyncError,
                                     entry.local_utf8_path.c_str(),
-                                    "exception during add-on RegisterStreamingFile");
+                                    "add-on RegisterStreamingFile failed or returned an invalid index");
                 }
             } else if (plan.action == StreamSyncAction::ReplaceLate) {
                 if (seh_replace_object_handle(g_stream_hook.fn_set_object_handle,

@@ -13,6 +13,16 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <share.h>
+#endif
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -148,6 +158,105 @@ max_files = 1024
     check(!cfg.log_first_hits, "cfg.log_first_hits == false");
     check(!cfg.allow_rpf_overrides, "cfg.allow_rpf_overrides == false");
     check(cfg.max_files == 1024u, "cfg.max_files == 1024");
+}
+
+void test_stock_fallback() {
+    namespace fs = std::filesystem;
+    using namespace vise_vfs;
+    const auto root = fs::temp_directory_path() /
+        ("vise-fallback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(root)) { check(false, "create private fallback fixture"); return; }
+    const auto mods = root / "mods";
+    const auto file = mods / "common" / "sample.meta";
+    const auto original = root / "stock.meta";
+    std::ofstream(original) << "stock";
+    VfsIndex index;
+    FiDeviceObject stock{}, loose{};
+    const char* name = "COMMON:/sample.meta";
+    auto expect = [&](bool redirect, const char* scenario) {
+        unsigned calls = 0;
+        const auto before = index.counters().redirect_hits;
+        auto* device = select_device(index, &loose, name, 1, [&](const char* path, uint8_t mode) {
+            ++calls;
+            check(path == name && mode == 1, "preserve stock filename and mode");
+            return &stock;
+        });
+        check(device == (redirect ? &loose : &stock) && calls == (redirect ? 0u : 1u), scenario);
+        check(index.counters().redirect_hits == before + redirect, "count only selected overrides");
+        std::string local, bytes;
+        if (device == &loose) check(index.resolve(name, local), "resolve chosen override");
+        const auto selected = device == &stock ? original : fs::path(std::u8string_view(
+            reinterpret_cast<const char8_t*>(local.data()), local.size()));
+        std::ifstream(selected) >> bytes;
+        check(bytes == (redirect ? "override" : "stock"), "read expected bytes on selected route");
+    };
+
+    check(!index.scan(mods).root_exists, "missing override directory");
+    expect(false, "missing root selects stock");
+    std::ofstream(mods) << "not a directory";
+    check(!index.scan(mods).root_exists, "reject file as mods directory");
+    expect(false, "invalid root selects stock");
+    fs::remove(mods);
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << "override";
+    check(index.scan(mods).file_count == 1, "install one loose override");
+    expect(true, "select readable override");
+    fs::remove(file);
+    expect(false, "removed override selects stock before rescan");
+    auto* write = select_device(index, &loose, name, 0,
+                                [&](const char*, uint8_t) { return &stock; });
+    check(write == &loose, "do not redirect writes to stock on a read failure");
+    fs::create_directory(file);
+    expect(false, "directory replacing file selects stock");
+    fs::remove(file);
+    std::ofstream(file) << "override";
+#ifdef _WIN32
+    auto* locked = _wfsopen(file.c_str(), L"rb", _SH_DENYRW);
+    check(locked != nullptr, "hold an exclusive read lock on override");
+    if (locked) {
+        expect(false, "unopenable override selects stock");
+        std::fclose(locked);
+    }
+#endif
+    expect(true, "restored file recovers without a rescan");
+#ifdef _WIN32
+    // Use an actual sharing violation, without changing permissions. Both
+    // scanners encounter a directory they cannot enumerate under the root.
+    const auto blocked = mods / "zlocked";
+    fs::create_directory(blocked);
+    std::ofstream(blocked / "second.zft") << "second";
+    StreamIndex stream;
+    check(index.scan(mods).file_count == 2 && stream.scan(mods).file_count == 2,
+          "both indexes start populated");
+    check(stream.bind_entry(0, 1, 7, 123, 456, true), "bind before interrupted scan");
+    const auto generation = stream.generation();
+    HANDLE held = CreateFileW(blocked.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "lock fixture subdirectory");
+    if (held != INVALID_HANDLE_VALUE) {
+        const auto partial = index.scan(mods);
+        const auto interrupted = stream.scan(mods);
+        CloseHandle(held);
+        check(partial.scan_failed && !partial.file_count && !partial.mount_count &&
+                  !partial.total_bytes && !index.has_active_overrides(),
+              "failed walk discards loose files and mounts");
+        expect(false, "stock selected after interrupted scan");
+        check(interrupted.scan_failed && !interrupted.file_count && !interrupted.total_bytes &&
+                  !stream.has_bound_entries() && !stream.lookup_by_hash32(7, 123) &&
+                  !stream.lookup_by_hash64(7, 456) && stream.generation() != generation,
+              "failed walk discards stream entries and invalidates old bindings");
+        check(index.scan(mods).file_count == 2 && stream.scan(mods).file_count == 2 &&
+                  !index.stats().scan_failed && !stream.stats().scan_failed,
+              "both indexes recover after the subdirectory is accessible");
+        expect(true, "override restored on successful rescan");
+    }
+#endif
+    fs::remove_all(mods);
+    const auto empty = index.scan(mods);
+    check(!empty.file_count && !empty.mount_count && !index.has_active_overrides(),
+          "failed rescan clears all stale mount entries");
+    expect(false, "missing package stays on stock after rescan");
+    fs::remove_all(root);
 }
 
 void test_directory_scan_and_hot_rescan() {
@@ -534,6 +643,7 @@ public:
     std::vector<ReplaceCall> replace_calls{};
     uint32_t next_str_index = 5000u;
     bool fail_next_register = false;
+    const vise_vfs::StreamIndex* observe_mount = nullptr;
 
     static uint64_t slot_key(uint32_t type_id, uint32_t hash32) noexcept {
         return (static_cast<uint64_t>(type_id) << 32u) | static_cast<uint64_t>(hash32);
@@ -564,6 +674,11 @@ public:
     bool call_register_streaming_file(uint32_t handle,
                                       uint32_t& out_str_index) override {
         registered_handles.push_back(handle);
+        if (observe_mount) {
+            const auto during = observe_mount->state_counts();
+            check(during.registering == 1 && !during.intercepted_at_mount && !during.bound_to_raw,
+                  "pending registration is neither successful nor ready for tick sync");
+        }
         if (fail_next_register) {
             fail_next_register = false;
             out_str_index = vise_vfs::kInvalidStrIndex;
@@ -951,7 +1066,9 @@ void test_security_and_reliability_hardening() {
     check(cfg.stream_dir == "mods/stream", "config rejects whitespace-only quoted stream_dir");
     check(cfg.max_files == 2048u, "config parses max_files inside [VFS] after BOM");
 
-    // 4. StreamIndex: reject zero-hash bind, erase stale keys on rebind, and failed mount intercept
+}
+
+void test_stream_registration_recovery() {
     vise_vfs::StreamIndex sidx;
     std::size_t e0 = 0u;
     check(sidx.add_entry("F:/mods/stream/car.zft", "car", "zft", 512u, &e0), "add car.zft");
@@ -969,16 +1086,75 @@ void test_security_and_reliability_hardening() {
     constexpr uint32_t kRpfHandle = (4u << 16u) | 7u;
     fail_backend.rpf_assets[kRpfHandle] = {7u, 0x2222u, 0xBBBBULL, true};
     fail_backend.fail_next_register = true;
+    fail_backend.observe_mount = &sidx;
     vise_vfs::StreamRouter fail_router(&sidx, &fail_backend);
     uint32_t failed_str_idx = 0u;
     check(!fail_router.on_register_streaming_file(kRpfHandle, failed_str_idx),
           "on_register_streaming_file propagates backend failure");
+    fail_backend.observe_mount = nullptr;
     vise_vfs::StreamEntry se{};
     check(sidx.get_entry(e0, se) && se.state == vise_vfs::StreamEntryState::Failed,
           "failed mount intercept marks entry Failed instead of InterceptedAtMount");
     check(sidx.counters().mount_intercepts == 0u,
           "failed mount intercept does not increment mount_intercepts");
+    check(!sidx.has_bound_entries() && !sidx.lookup_by_hash32(7u, 0x2222u) &&
+              !sidx.lookup_by_hash64(7u, 0xBBBBULL),
+          "failed override leaves neither hash bound");
+    check(fail_router.on_register_streaming_file(kRpfHandle, failed_str_idx) &&
+              fail_backend.registered_handles == std::vector<uint32_t>{2u, kRpfHandle},
+          "next request uses stock once after a failed override");
 
+    check(sidx.bind_entry(e0, 3u, 7u, 0x2222u, 0xBBBBULL, true), "rebind repaired stream");
+    fail_backend.next_str_index = vise_vfs::kInvalidStrIndex;
+    check(!fail_router.on_register_streaming_file(kRpfHandle, failed_str_idx) &&
+              failed_str_idx == vise_vfs::kInvalidStrIndex && !sidx.has_bound_entries() &&
+              sidx.counters().mount_intercepts == 0u,
+          "no assigned index cannot count as a successful intercept");
+
+    check(sidx.bind_entry(e0, 4u, 7u, 0x2222u, 0xBBBBULL, true), "rebind for add-on registration");
+    fail_backend.next_str_index = vise_vfs::kInvalidStrIndex;
+    const auto invalid = fail_router.sync_pending();
+    check(invalid.failures == 1 && !invalid.addons_registered && !sidx.has_bound_entries(),
+          "invalid add-on registration leaves no partial binding");
+
+    check(sidx.bind_entry(e0, 5u, 7u, 0x2222u, 0xBBBBULL, true), "rebind after invalid index");
+    fail_backend.next_str_index = 0;
+    check(fail_router.on_register_streaming_file(kRpfHandle, failed_str_idx) &&
+              failed_str_idx == 0 && fail_backend.registered_handles.back() == 5u &&
+              sidx.counters().mount_intercepts == 1u,
+          "repaired mapping can intercept again and index zero is valid");
+
+    // A late failure must not remove a hash now owned by a different entry.
+    std::size_t other = 0;
+    check(sidx.add_entry("F:/mods/stream/other.zft", "other", "zft", 512u, &other) &&
+              sidx.bind_entry(other, 6u, 7u, 0x2222u, 0xCCCCULL, true), "bind overlapping hash32");
+    const auto generation = sidx.generation();
+    check(!sidx.begin_mount(generation, e0, 4u) && sidx.begin_mount(generation, e0, 5u) &&
+              !sidx.begin_mount(generation, e0, 5u),
+          "reject stale or duplicate registrations");
+    check(!sidx.bind_entry(e0, 9u, 7u, 0x3333u, 0xDDDDULL, true),
+          "a pending mount holds its binding");
+    check(!sidx.finish_mount(generation, e0, vise_vfs::kInvalidStrIndex) &&
+              !sidx.finish_mount(generation, e0, vise_vfs::kInvalidStrIndex),
+          "duplicate failure is harmless");
+    check(sidx.has_bound_entries() && sidx.lookup_by_hash32(7u, 0x2222u, &raw_out) && raw_out == 6u &&
+              !sidx.lookup_by_hash64(7u, 0xBBBBULL) && sidx.lookup_by_hash64(7u, 0xCCCCULL),
+          "failed entry releases only its own keys");
+    // An invalid raw index hides stale map entries until the slot is reused.
+    check(sidx.bind_entry(e0, 9u, 7u, 0x3333u, 0xDDDDULL, true) &&
+              !sidx.lookup_by_hash64(7u, 0xBBBBULL) &&
+              sidx.lookup_by_hash64(7u, 0xDDDDULL, &raw_out) && raw_out == 9u &&
+              sidx.lookup_by_hash32(7u, 0x2222u, &raw_out) && raw_out == 6u,
+          "slot reuse cannot resurrect a failed hash");
+    sidx.mark_entry_state(e0, vise_vfs::StreamEntryState::Failed);
+    check(sidx.begin_mount(generation, other, 6u) &&
+              !sidx.finish_mount(generation + 1, other, vise_vfs::kInvalidStrIndex) &&
+              sidx.lookup_by_hash64(7u, 0xCCCCULL), "stale completion cannot invalidate another scan");
+    sidx.mark_entry_state(other, vise_vfs::StreamEntryState::Failed);
+    check(!sidx.has_bound_entries(), "last failure drains bound count exactly once");
+    check(sidx.bind_entry(other, 10u, 7u, 0x4444u, 0xEEEEULL, true) &&
+              !sidx.lookup_by_hash32(7u, 0x2222u) && !sidx.lookup_by_hash64(7u, 0xCCCCULL),
+          "rebinding after failure leaves both previous keys retired");
 }
 
 } // namespace
@@ -989,6 +1165,8 @@ void test_phase2_probe() {
         std::filesystem::path file;
         int closes = 0;
         bool selected = true;
+        ProbeResult fault = ProbeResult::passed;
+        ProviderSession* stop_on_read = nullptr;
         Directory* select(std::string_view path) noexcept {
             return selected && path == "visetest:/probe.bin" ? this : nullptr;
         }
@@ -998,17 +1176,30 @@ void test_phase2_probe() {
             return std::filesystem::is_regular_file(file, ec);
         }
         std::optional<FILE*> open(Directory*, const char*) noexcept {
+            if (fault == ProbeResult::open) return {};
+#ifdef _WIN32
             FILE* handle = nullptr;
             if (_wfopen_s(&handle, file.c_str(), L"rb")) return {};
+#else
+            auto* handle = std::fopen(file.c_str(), "rb");
+            if (!handle) return {};
+#endif
             return handle;
         }
         int read(Directory*, FILE* handle, char* dst, size_t) noexcept {
+            if (fault == ProbeResult::read) return -1;
+            if (stop_on_read) {
+                stop_on_read->stop_acquisitions();
+                check(!stop_on_read->acquire() && !stop_on_read->adapter_drained(),
+                      "shutdown refuses new reads but keeps the active reader");
+            }
             auto n = std::fread(dst, 1, 3, handle);
             return std::ferror(handle) ? -1 : static_cast<int>(n);
         }
         bool close(Directory*, FILE* handle) noexcept {
             ++closes;
-            return std::fclose(handle) == 0;
+            if (stop_on_read) check(!stop_on_read->adapter_drained(), "lease held through close");
+            return std::fclose(handle) == 0 && fault != ProbeResult::close;
         }
     };
     auto root = std::filesystem::temp_directory_path() /
@@ -1034,7 +1225,19 @@ void test_phase2_probe() {
     Probe missing{session, backend, bytes};
     Probe::dispatch(&missing, 2);
     check(missing.result == ProbeResult::selection && backend.closes == 2, "reject missing provider");
-    session.stop_acquisitions();
+    backend.selected = true;
+    for (const auto fault : {ProbeResult::open, ProbeResult::read, ProbeResult::close}) {
+        const int before = backend.closes;
+        backend.fault = fault;
+        check(probe.published_control() == fault, "surface the failed operation");
+        check(backend.closes == before + (fault != ProbeResult::open), "close only opened streams once");
+    }
+    backend.fault = ProbeResult::passed;
+    backend.stop_on_read = &session;
+    check(probe.published_control() == ProbeResult::passed && backend.closes == 5,
+          "finish the outstanding short reads and close once during shutdown");
+    check(session.adapter_drained() && probe.published_control() == ProbeResult::unavailable,
+          "adapter drains after close and stays unavailable");
     std::filesystem::remove(backend.file);
     std::filesystem::remove(root);
 }
@@ -1043,12 +1246,14 @@ int main() {
     test_provider_session();
     test_path_normalization();
     test_config_parser();
+    test_stock_fallback();
     test_directory_scan_and_hot_rescan();
     test_loose_device_vtable_routing();
     test_stream_index_scan_and_lookup();
     test_stream_router_scenarios();
     test_layer1_excludes_stream_and_layer2_rsc8_safety();
     test_security_and_reliability_hardening();
+    test_stream_registration_recovery();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);
