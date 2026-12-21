@@ -1,4 +1,14 @@
 if(VISE_BUILD_HOSTS OR BUILD_TESTING)
+    add_executable(vise_menu_corona_tests tests/corona_scan_tests.cpp)
+    target_include_directories(vise_menu_corona_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(vise_menu_corona_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_corona_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_corona_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME vise.offline.menu_corona_scan COMMAND vise_menu_corona_tests)
+
     add_executable(vise_menu_portable_tests
         tests/portable_logic_tests.cpp
     )

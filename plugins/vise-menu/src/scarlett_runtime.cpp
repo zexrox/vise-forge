@@ -4,6 +4,7 @@
 #include "ped_catalog_data.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
+#include "corona_scan.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1140,65 +1141,17 @@ void suppress_addon_coronas(const std::vector<uint64_t>& models) noexcept {
         !safe_read(base + 0x9fd66a8, pool) || !safe_read(pool, lights) ||
         !lights.storage || !lights.slots || lights.stride != 0x130 ||
         lights.mask != 0x1ffff || !lights.capacity || lights.capacity > lights.mask ||
-        !safe_read(base + 0xabbdfe4, width) || width != 51 ||
+        !safe_read(base + 0xabbdfe4, width) || width != corona::index_width ||
         !safe_read(base + 0xabbdff0, indices) || !indices ||
         !safe_read(base + 0xabbe000, components) || !components ||
         !safe_read(components + 0x1c0, owners) || !owners ||
-        !safe_read(components + 0x1c8, stride) || stride != 0xf0) return;
+        !safe_read(components + 0x1c8, stride) || stride != corona::owner_stride) return;
 
     std::array<uint32_t, 16384> slots;
     if (!safe_read_bytes(vehicles.slots, slots.data(), vehicles.capacity * 4)) return;
-    // A script tick can run many times in one frame. Reuse checked ranges
-    // within this sweep only. The SEH guard still covers each individual read.
-    std::array<ReadableRegionCache, 64> regions{};
-    size_t ranges = 0;
-    auto read = [&](uintptr_t address, auto& value) {
-        for (size_t r = 0; r < ranges; ++r) {
-            auto& range = regions[r];
-            if (address >= range.base && address < range.end)
-                return safe_read_bytes_cached(address, &value, sizeof(value), range);
-        }
-        if (ranges == regions.size()) return safe_read(address, value);
-        return safe_read_bytes_cached(address, &value, sizeof(value), regions[ranges++]);
-    };
-    for (size_t i = 0; i < vehicles.capacity; ++i) {
-        if ((slots[i] & vehicles.mask) != vehicles.mask) continue;
-        const uintptr_t entity = vehicles.storage + i * vehicles.stride;
-        uintptr_t model{};
-        uint64_t hash{};
-        uint32_t ecs{};
-        if (!read(entity + 0x20, model) ||
-            !read(model + 0x60, hash) ||
-            std::find(models.begin(), models.end(), hash) == models.end() ||
-            !read(entity + 0x9c, ecs) || (ecs & 0x3e0000) != 0x40000 ||
-            (ecs & vehicles.mask) != i) continue;
-        uint16_t slot{};
-        if (!read(indices + 2 * (width * i + 0x1c), slot) || slot == 0xffff) continue;
-        const auto owner = owners + slot * stride;
-        uintptr_t vt{}, tagged{}, list{};
-        uint32_t count{}, cap{};
-        if (!read(owner, vt) || vt != base + 0x6544bb0 ||
-            !read(owner + 8, tagged) || (tagged & ~uintptr_t(15)) != entity ||
-            !read(owner + 0x78, cap) || !read(owner + 0x7c, count) ||
-            count > cap || cap > 256 || !read(owner + 0x80, list) || !list) continue;
-        for (uint32_t k = 0; k < count; ++k) {
-            uintptr_t light{}, current{};
-            if (!read(list + k * 8, light) || light < lights.storage) continue;
-            const auto delta = light - lights.storage;
-            const auto j = delta / lights.stride;
-            uint32_t state{}, key{}, check{};
-            float size{};
-            if (delta % lights.stride || j >= lights.capacity ||
-                !read(lights.slots + j * 4, state) || (state & lights.mask) != lights.mask ||
-                !read(light + 0xa0, key) || ((key >> 22) & 7) > 1 ||
-                !read(light + 0xa8, size) || !(size > 0.f) ||
-                !read(entity + 0x9c, check) || check != ecs ||
-                !read(owner + 0x80, current) || current != list ||
-                !read(list + k * 8, current) || current != light ||
-                !read(lights.slots + j * 4, check) || check != state) continue;
-            safe_write(light + 0xa8, 0.f);
-        }
-    }
+    corona::SweepReader<ReadableRegionCache, decltype(safe_read_bytes_cached)> read(safe_read_bytes_cached);
+    corona::suppress(models, vehicles, lights, {slots.data(), vehicles.capacity},
+                     indices, owners, base + 0x6544bb0, read, safe_write<float>);
 }
 
 uintptr_t game_image_base() noexcept {
