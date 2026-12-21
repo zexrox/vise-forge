@@ -2,20 +2,22 @@
 
 ## Before launching
 
-Build the core, proxy, plugins and tests from [source](BUILD.md). Keep the original runner intact. For integration use only a reviewed runtime and host pair on an authorized offline copy. A standalone user can prepare Vise profiles without the editor. Vehicle compilation belongs in the companion application. Keep local resource folders separate from code.
+Build the core, proxy, plugins and tests from [source](BUILD.md). Keep the original runner intact. For integration use only a reviewed runtime and host pair in an authorized modded game environment. A standalone user can prepare Vise profiles without the editor. Vehicle compilation belongs in the companion application. Keep local resource folders separate from code.
 
 ## Check native startup
 
-In Vehicle Forge, open **Settings → Runner profiles and compatibility** and select **Rescan**. Read the [runner diagnostics](https://github.com/zexrox/vehicle-forge/blob/main/docs/RUNNER_PROFILES.md#select-an-existing-installation) for the selected profile. The [validated reference](RELEASE.md) is Vodka 0.7.2 with Startup ABI 1 on title build 1.0.2.1. LARP City and Vodka 0.7.7 development remain experimental.
+In Vehicle Forge, open **Settings → Runner profiles and compatibility** and select **Rescan**. Read the [runner diagnostics](https://github.com/zexrox/vehicle-forge/blob/main/docs/RUNNER_PROFILES.md#select-an-existing-installation) for the selected profile. The [initial validated reference](RELEASE.md) is VODKA 0.7.2 with Startup ABI 1 on title build 1.0.2.1. The [current companion compatibility matrix](https://github.com/zexrox/vehicle-forge/blob/main/docs/RUNNER_PROFILES.md#compatibility-matrix) also records VODKA 0.8.1 native gameplay validation, 0.7.7 and 0.8.0 startup and registration checks, and experimental remaining revisions. PascalVODKA and LARP City remain experimental for current pairings.
 
 | What you see | What to do |
 | --- | --- |
 | **Unknown executable** or startup capability **Unknown** | Select the reviewed host or the exact path approved for your local build. A filename or version alone cannot identify the host. |
 | **ABI 0** on a recognized stock runner | The host lacks the synchronous startup callback. Use **Prepare runner** to select or build an adapter-enabled host. Installing plugins alone cannot add this callback. |
 | **Unsupported startup adapter version** | The host and adapter must agree on ABI 1. Restore the matched pair or follow the [ABI-1 build and pairing guide](https://github.com/zexrox/vehicle-forge/blob/main/docs/BUILD.md#build-a-local-abi-1-reference-runner). |
-| **Detected game title build** shows **Unsupported fingerprint** | Select the authorized 1.0.2.1 game executable in the isolated profile. If the title is **Not configured**, finish game setup first. |
+| **Detected game title build** shows **Unsupported fingerprint** | Select the authorized 1.0.2.1 original game files and prepare the modded game environment through Runner Setup. If the title is **Not configured**, finish game setup first. |
 | **Missing or incompatible components** or a component fingerprint mismatch | Stop the runner. Use **Install / repair Vise Forge** with the complete approved set for this host. A new local build needs its own pairing review. Keep fingerprint checks enabled. |
-| **ABI 1** and **Verified exact component set** | Check the title and runtime dependencies too. Once **Native add-on readiness** says **Ready**, launch and check registration in Vehicle Spawner. |
+| **Not authorized for this host** | Select the already approved installation at its verified path, or prepare a local build and review its exact pairing. Moving an executable does not transfer local approval. |
+| **Runtime dependency availability** reports missing or incompatible files | Repair the selected runner using its original build output and the companion [runtime repair instructions](https://github.com/zexrox/vehicle-forge/blob/main/docs/BUILD.md#build-a-local-abi-1-reference-runner). |
+| **ABI 1** and **Verified exact component set** | Check the title and runtime dependencies too. Once **Native add-on readiness** says **Ready for staging / launch**, launch and check registration in Vehicle Spawner. |
 
 If the host reports a [dispatcher result](../adapters/startup/dispatcher.hpp), check what happened at startup.
 

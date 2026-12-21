@@ -43,7 +43,7 @@ The reader stops at **256 valid rows**. Invalid rows before the limit are skippe
 | `empty` | The file contains no rows and the reader found no mismatch. |
 | `ready` | The reader kept at least one row and found no errors or mismatch. The comparison may have been skipped. |
 
-`VISE_STARTUP_RESOURCES` names a separate manifest. Comparison requires an absolute path to a regular file of at most 128,000 bytes and a nonempty set of current IDs with complete, hash-checked resources. Each ID needs base, `_hi` and `_mid` fragments and `_vehicleinfostr` metadata. `_handlinginfo` is optional. Duplicate filenames, conflicting stems, missing or extra resources prevent comparison. A legacy-only ID also prevents comparison.
+`VISE_STARTUP_RESOURCES` names a separate manifest. Comparison requires an absolute path to a regular file of at most 128,000 bytes and a nonempty set of current IDs with complete resource names and verified filename-derived identity hashes. This comparison checks the manifest, not resource payload bytes. Each ID needs base, `_hi` and `_mid` fragments and `_vehicleinfostr` metadata. `_handlinginfo` is optional. Duplicate filenames, conflicting stems, missing or extra resources prevent comparison. A legacy-only ID also prevents comparison.
 
 Exactly 256 valid rows at EOF can still prove a mismatch. If bytes remain after the limit, the reader skips the comparison. Matching IDs alone cannot establish that the underlying resources are current.
 
@@ -52,3 +52,7 @@ Exactly 256 valid rows at EOF can still prove a mismatch. If bytes remain after 
 Keep the three fields and their meanings stable. Appending a fourth column puts a tab in the name and invalidates the row. Keep optional metadata outside this file. For a schema change, agree on versioning, fallback and rollback with [Vehicle Forge](https://github.com/zexrox/vehicle-forge/blob/main/docs/API.md) first. Test the current and proposed readers against synthetic output before changing the writer.
 
 The [portable tests](../plugins/vise-menu/tests/portable_logic_tests.cpp) include the two fixed examples above. After a [Release build](BUILD.md), run `ctest --test-dir build -C Release -R vise.offline.menu_portable_unit --no-tests=error --output-on-failure`.
+
+### Independent companion check
+
+Vehicle Forge `f0aaebe` produced an index through the current `library.refresh` from three synthetic installed packages in a selected custom workspace. The actual Vise Forge reader accepted all three rows in writer order, including both fixed examples and a 400-byte UTF-8 name. The package metadata and digests were checked by the companion library. The default AppData index was absent, confirming that the runner session's local data root is the interchange boundary. The portable suite also passed the missing, invalid, repeated-ID, complete-limit and capped-prefix checks. This is offline interoperability evidence; native registry and model unloading remain separately scoped.

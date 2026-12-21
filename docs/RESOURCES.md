@@ -27,7 +27,7 @@ Offline features include editing GLB/glTF projects, materials, component assignm
 
 ## Shared local format
 
-The active selector lives in %LOCALAPPDATA%/VehicleForge/GameData/profiles-v1.json. The UTF-8 object has integer schema 1, active (a profile name or an empty string) and profiles (a dictionary keyed by name). Each profile has build set to 1.0.2.1, and directory, title, catalog, changeset and vise. Each path is an absolute local path or an empty string. The build field identifies the target contract. It does not certify the selected executable. Cache indexes live in GameData/reference-*.json and reconstructed data lives in VehicleForge/References. The legacy reference-v1.json is used until the first named configuration is saved. Neither profiles nor caches belong in Git, a source exchange or a binary distribution.
+The resource selector lives in GameData/profiles-v1.json under the active Vehicle Forge workspace. The default workspace is %LOCALAPPDATA%/VehicleForge. When workspace-v1.json selects a custom workspace, Vise Forge resolves that location before reading its resource profile. An unavailable custom workspace requires recovery in Studio or an explicit -Source; the stale default selector is not used. The UTF-8 object has integer schema 1, active (a profile name or an empty string) and profiles (a dictionary keyed by name). Each profile has build set to 1.0.2.1, and directory, title, catalog, changeset and vise. Each path is an absolute local path or an empty string. The build field identifies the target contract. It does not certify the selected executable. Cache indexes live in GameData/reference-*.json and reconstructed data lives in References under the active workspace. The legacy reference-v1.json is used until the first named configuration is saved. Neither profiles nor caches belong in Git, a source exchange or a binary distribution.
 
 ## Vise Forge
 
@@ -50,4 +50,4 @@ The local test cache is %LOCALAPPDATA%/ViseForge/profiles. It also contains the 
 
 ## Runner compatibility
 
-LARP City and Vodka 0.7.2 are the two runner families. Private gameplay results and pending public build checks are listed in the [release notes](RELEASE.md).
+See the companion [runner compatibility matrix](https://github.com/zexrox/vehicle-forge/blob/main/docs/RUNNER_PROFILES.md#compatibility-matrix) for the current VODKA versions and experimental PascalVODKA and LARP City support. Historical native acceptance is recorded in the [release notes](RELEASE.md).

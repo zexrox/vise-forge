@@ -49,3 +49,17 @@ Windows 10 x64, Ryzen 9 5900X, MSVC 19.44 Release, base `8a8e40a`. Times are mic
 - Prepending a copy of the first row to 256 valid entries uses two slots for the same model, leaving 255 distinct IDs. Consider a separate proposal for reporting truncation and defining how duplicates should be handled.
 - With 744 malformed rows before 256 valid ones the menu shows **Some add-ons skipped**. Moving the malformed rows to the end leaves them unread and produces no warning. A second run confirmed the higher parsing cost with malformed rows first.
 - At 256 entries, opening again still built 768 actions. Before raising the limit, profile row construction and navigation separately and measure rendering in a separate experiment. These results alone do not establish frame rate or in-game loading time.
+
+## Independent integration check
+
+The contributor benchmark was reproduced on the combined local review of PRs #16-#19, based on `942c635`, with Windows x64, MSVC 2022 Release and ImGui 1.91.6. Three runs per fixture and phase produced 117 timed samples, plus the 1,000-row fixture checks. All expected IDs, action counts, ordering and warnings matched. These are medians from the independent three-run check (microseconds; peak working set in KiB), not performance thresholds.
+
+| Fixture | Accepted / distinct | Actions | Parse | First | Cached | Peak KiB, parse / first |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 256 / 256 | 768 | 336.4 | 954.9 | 544.9 | 6796 / 9020 |
+| 1000 | 256 / 256 | 768 | 462.8 | 1004.5 | 462.5 | 6780 / 8960 |
+| duplicate | 256 / 255 | 768 | 324.8 | 967.9 | 464.9 | 6784 / 9256 |
+| invalid-first | 256 / 256 | 768 | 673.3 | 1350.1 | 445.0 | 6792 / 8960 |
+| invalid-last | 256 / 256 | 768 | 330.6 | 892.4 | 441.2 | 6772 / 9112 |
+
+The benchmark confirms current truncation behavior, including the duplicate slot and the invalid-row warning boundary. The 256-row capacity, native streaming and rendered responsiveness remain separate follow-up work.
