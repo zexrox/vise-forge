@@ -1429,6 +1429,28 @@ void test_addon_index() {
     std::filesystem::remove(current);
     std::ofstream(current).close();
     check_status(Status::empty);
+
+    // Fixed Vehicle Forge examples from docs/SESSION_INDEX.md. Computing these
+    // hashes with the reader would hide an incompatible change on this side.
+    constexpr auto coupe = "demo_car\ta08c47f194b094ce\tExample Coupé\r\n";
+    constexpr auto delivery = "demo_delivery_van_18\t0a7231da7fee86ff\tExample Van\r\n";
+    std::ofstream(current, std::ios::binary) << coupe << delivery;
+    const auto examples = read();
+    CHECK(examples.status == Status::ready && examples.source == forge_index::Source::current);
+    CHECK(examples.packages.size() == 2 &&
+          examples.packages[0].id == "demo_car" && examples.packages[0].name == "Example Coupé" &&
+          examples.packages[1].id == "demo_delivery_van_18" && examples.packages[1].name == "Example Van");
+
+    // The menu keeps both rows in file order. Startup compares unique IDs.
+    std::ofstream(current, std::ios::binary) << coupe << "demo_car\ta08c47f194b094ce\tSecond label\n";
+    std::ofstream(resources) << manifest("demo_car");
+    const auto repeated = read();
+    CHECK(repeated.status == Status::ready && repeated.packages.size() == 2 &&
+          repeated.packages[0].name == "Example Coupé" && repeated.packages[1].name == "Second label");
+    bool matched = false;
+    CHECK(!forge_index::startup_differs(resources, repeated.packages, &matched) && matched);
+    std::filesystem::remove(resources);
+
     const auto car = record("demo_car");
     const auto prefix = car.substr(0, car.rfind('\t') + 1);
     for (const std::string& bad : std::vector<std::string>{
@@ -1506,10 +1528,13 @@ void test_addon_index() {
     CHECK(verified);
     CHECK(!forge_index::startup_differs({}, session.packages, &verified));
     CHECK(!verified);
-    // Preserve the existing cap and duplicate policy without comparing a partial set.
+    // A complete list at the limit can prove a mismatch. A capped prefix cannot.
+    std::ofstream(resources) << van;
     std::ofstream many(current);
-    for (int i = 0; i < 257; ++i) many << car;
+    for (size_t i = 0; i < forge_index::max_packages; ++i) many << car;
     many.close();
+    check_status(Status::mismatch, 256);
+    std::ofstream(current, std::ios::app) << car;
     const auto capped = read();
     CHECK(capped.packages.size() == 256 && capped.status == Status::ready);
 }

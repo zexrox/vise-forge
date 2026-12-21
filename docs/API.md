@@ -31,4 +31,4 @@ Do not invoke the result from a render callback. The dispatcher must retain the 
 
 ## Session index · internal
 
-Vehicle Forge writes UTF-8 addons.tsv atomically inside the process-local VehicleForge folder. Each record contains ID, sixteen lowercase hex digits and display name separated by tabs. The menu validates the ID alphabet, length, recomputed hash and name size. It collects at most 256 valid entries. The old directory is consulted only if the current index is absent. An empty current file is authoritative. The menu takes a session snapshot. Never treat this file as executable input or a substitute for native registry queries.
+The [add-on session index](SESSION_INDEX.md) defines the UTF-8 `addons.tsv` exchange between Vehicle Forge and the menu, including path precedence, validation, duplicate handling and compatible changes. Never treat the list as executable input or a substitute for native registry queries.
