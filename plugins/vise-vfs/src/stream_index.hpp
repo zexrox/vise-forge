@@ -35,6 +35,7 @@ enum class StreamEntryState : uint8_t {
     ReplacedLate = 4,
     SkippedLoaded = 5,
     Failed = 6,
+    Registering = 7,
 };
 
 [[nodiscard]] inline const char* stream_entry_state_name(StreamEntryState s) noexcept {
@@ -46,6 +47,7 @@ enum class StreamEntryState : uint8_t {
         case StreamEntryState::ReplacedLate:       return "replaced_late";
         case StreamEntryState::SkippedLoaded:      return "skipped_loaded";
         case StreamEntryState::Failed:             return "failed";
+        case StreamEntryState::Registering:        return "registering";
         default:                                   return "unknown";
     }
 }
@@ -105,6 +107,7 @@ struct StreamScanStats {
     std::size_t skipped_invalid_paths = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
+    bool scan_failed = false;
     bool hit_file_limit = false;
 };
 
@@ -126,10 +129,11 @@ struct StreamStateCounts {
     std::size_t replaced_late = 0u;
     std::size_t skipped_loaded = 0u;
     std::size_t failed = 0u;
+    std::size_t registering = 0u;
 
     [[nodiscard]] std::size_t active_bound() const noexcept {
         return bound_to_raw + intercepted_at_mount + registered_addon +
-               replaced_late + skipped_loaded;
+               replaced_late + skipped_loaded + registering;
     }
 };
 
@@ -357,10 +361,7 @@ public:
         }
         stats.root_exists = true;
 
-        std::filesystem::recursive_directory_iterator it(
-            scan_root,
-            std::filesystem::directory_options::skip_permission_denied,
-            ec);
+        std::filesystem::recursive_directory_iterator it(scan_root, ec);
         const std::filesystem::recursive_directory_iterator end{};
 
         while (!ec && it != end) {
@@ -449,12 +450,15 @@ public:
             }
 
             it.increment(ec);
-            if (ec) {
-                ec.clear();
-                break;
-            }
         }
 
+        // Keep the normal generation change and hash reset, but discard a
+        // partial directory walk before any of its entries can be bound.
+        if (ec) {
+            next_entries.clear();
+            stats.total_bytes = 0;
+            stats.scan_failed = true;
+        }
         std::sort(next_entries.begin(), next_entries.end(),
                   [](const StreamEntry& a, const StreamEntry& b) {
                       return a.local_utf8_path < b.local_utf8_path;
@@ -556,10 +560,7 @@ public:
         if (entry_idx >= entries_.size()) {
             return;
         }
-        entries_[entry_idx].state = state;
-        if (str_index != kInvalidStrIndex) {
-            entries_[entry_idx].str_index = str_index;
-        }
+        set_state_locked(entry_idx, state, str_index);
     }
 
     void mark_entry_state_if_generation(uint64_t expected_generation,
@@ -571,10 +572,34 @@ public:
             entry_idx >= entries_.size()) {
             return;
         }
-        entries_[entry_idx].state = state;
-        if (str_index != kInvalidStrIndex) {
-            entries_[entry_idx].str_index = str_index;
+        set_state_locked(entry_idx, state, str_index);
+    }
+
+    // Recheck the binding after lookup. Keep tick sync away from an in-flight
+    // registration without counting it as a successful intercept.
+    bool begin_mount(uint64_t generation, std::size_t entry_idx, uint16_t raw_idx) {
+        std::unique_lock lock(mutex_);
+        if (!enabled() || generation_.load(std::memory_order_acquire) != generation ||
+            entry_idx >= entries_.size() || raw_idx == kInvalidRawEntryIndex) return false;
+        auto& entry = entries_[entry_idx];
+        if (entry.raw_entry_idx != raw_idx || entry.state == StreamEntryState::Registering) return false;
+        entry.state = StreamEntryState::Registering;
+        return true;
+    }
+
+    bool finish_mount(uint64_t generation, std::size_t entry_idx, uint32_t str_index) {
+        std::unique_lock lock(mutex_);
+        if (generation_.load(std::memory_order_acquire) != generation ||
+            entry_idx >= entries_.size() || entries_[entry_idx].state != StreamEntryState::Registering) {
+            return false;
         }
+        if (str_index == kInvalidStrIndex) {
+            set_state_locked(entry_idx, StreamEntryState::Failed, str_index);
+            return false;
+        }
+        set_state_locked(entry_idx, StreamEntryState::InterceptedAtMount, str_index);
+        record_mount_intercept();
+        return true;
     }
 
     // O(1) thread-safe lookup by `(file_type_id, hash32)`.
@@ -730,6 +755,7 @@ public:
                 case StreamEntryState::ReplacedLate:       ++out.replaced_late; break;
                 case StreamEntryState::SkippedLoaded:      ++out.skipped_loaded; break;
                 case StreamEntryState::Failed:             ++out.failed; break;
+                case StreamEntryState::Registering:        ++out.registering; break;
                 default: break;
             }
         }
@@ -781,6 +807,30 @@ public:
     }
 
 private:
+    void erase_hashes_locked(std::size_t entry_idx) {
+        const auto& entry = entries_[entry_idx];
+        const auto old32 = hash32_map_.find({entry.file_type_id, entry.hash32});
+        if (old32 != hash32_map_.end() && old32->second == entry_idx) hash32_map_.erase(old32);
+        const auto old64 = hash64_map_.find({entry.file_type_id, entry.hash64});
+        if (old64 != hash64_map_.end() && old64->second == entry_idx) hash64_map_.erase(old64);
+    }
+
+    void set_state_locked(std::size_t entry_idx, StreamEntryState state, uint32_t str_index) {
+        auto& entry = entries_[entry_idx];
+        entry.state = state;
+        if (state == StreamEntryState::Failed) {
+            // A failed binding must not shadow a later stock registration.
+            if (entry.raw_entry_idx != kInvalidRawEntryIndex) {
+                erase_hashes_locked(entry_idx);
+                entry.raw_entry_idx = kInvalidRawEntryIndex;
+                bound_count_.fetch_sub(1u, std::memory_order_release);
+            }
+            entry.str_index = kInvalidStrIndex;
+        } else if (str_index != kInvalidStrIndex) {
+            entry.str_index = str_index;
+        }
+    }
+
     bool bind_entry_locked(std::size_t entry_idx,
                            uint16_t raw_entry_idx,
                            uint32_t file_type_id,
@@ -791,21 +841,9 @@ private:
             return false;
         }
         auto& entry = entries_[entry_idx];
+        if (entry.state == StreamEntryState::Registering) return false;
         const bool was_bound = (entry.raw_entry_idx != kInvalidRawEntryIndex);
-        if (was_bound) {
-            if (entry.hash32 != 0u) {
-                const auto old32 = hash32_map_.find(StreamHash32Key{entry.file_type_id, entry.hash32});
-                if (old32 != hash32_map_.end() && old32->second == entry_idx) {
-                    hash32_map_.erase(old32);
-                }
-            }
-            if (entry.hash64 != 0u) {
-                const auto old64 = hash64_map_.find(StreamHash64Key{entry.file_type_id, entry.hash64});
-                if (old64 != hash64_map_.end() && old64->second == entry_idx) {
-                    hash64_map_.erase(old64);
-                }
-            }
-        }
+        if (was_bound) erase_hashes_locked(entry_idx);
 
         entry.raw_entry_idx = raw_entry_idx;
         entry.file_type_id = file_type_id;
@@ -1014,7 +1052,7 @@ public:
                     uint16_t raw_idx = kInvalidRawEntryIndex;
                     if (index_->lookup_override(meta.file_type_id, meta.hash32, meta.hash64,
                                                 &raw_idx, &matched_entry_idx, &matched_path, &matched_gen) &&
-                        raw_idx != kInvalidRawEntryIndex) {
+                        index_->begin_mount(matched_gen, matched_entry_idx, raw_idx)) {
                         effective_handle = static_cast<uint32_t>(raw_idx);
                         intercepted = true;
                     }
@@ -1022,18 +1060,14 @@ public:
             }
         }
 
-        const bool ok = backend_->call_register_streaming_file(effective_handle, out_str_index);
+        const bool ok = backend_->call_register_streaming_file(effective_handle, out_str_index) &&
+                        out_str_index != kInvalidStrIndex;
         if (intercepted && index_ != nullptr) {
-            if (ok) {
-                index_->mark_entry_state_if_generation(
-                    matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, out_str_index);
-                index_->record_mount_intercept();
+            if (index_->finish_mount(matched_gen, matched_entry_idx, ok ? out_str_index : kInvalidStrIndex)) {
                 emit_log(StreamEventKind::InterceptedAtMount,
                          matched_path.c_str(),
                          "swapped packfile handle to RawStreamer collection 0 at mount");
             } else {
-                index_->mark_entry_state_if_generation(
-                    matched_gen, matched_entry_idx, StreamEntryState::Failed);
                 emit_log(StreamEventKind::SyncError,
                          matched_path.c_str(),
                          "RegisterStreamingFile failed for mount-intercepted override");
@@ -1079,7 +1113,8 @@ public:
             if (plan.action == StreamSyncAction::RegisterAddon) {
                 uint32_t new_str_index = kInvalidStrIndex;
                 if (backend_->call_register_streaming_file(
-                        static_cast<uint32_t>(entry.raw_entry_idx), new_str_index)) {
+                        static_cast<uint32_t>(entry.raw_entry_idx), new_str_index) &&
+                    new_str_index != kInvalidStrIndex) {
                     index_->mark_entry_state_if_generation(
                         gen, i, StreamEntryState::RegisteredAddon, new_str_index);
                     index_->record_addon_registered();

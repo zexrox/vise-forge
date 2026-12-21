@@ -219,6 +219,11 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
 }
 
 void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats& st, const char* reason) {
+    if (st.scan_failed) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] " + std::string(reason) +
+                ": interrupted directory scan, discarded stream entries. Check access and rescan.");
+        return;
+    }
     const auto u8_root = rt.stream_dir.u8string();
     const std::string root_str(reinterpret_cast<const char*>(u8_root.data()), u8_root.size());
 
@@ -271,6 +276,11 @@ void log_stream_sync_summary(VfsRuntime& rt, const vise_vfs::StreamSyncSummary& 
 }
 
 void format_scan_summary(VfsRuntime& rt, const vise_vfs::ScanStats& st, const char* reason) {
+    if (st.scan_failed) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] " + std::string(reason) +
+                ": interrupted directory scan, discarded loose overrides. Check access and rescan.");
+        return;
+    }
     const auto u8_root = rt.mods_dir.u8string();
     const std::string root_str(reinterpret_cast<const char*>(u8_root.data()), u8_root.size());
 
@@ -976,7 +986,9 @@ vise_vfs_on_filesystem_ready_v1(void) {
     try {
         std::lock_guard lifetime(lifecycle_mutex);
         if (!g_rt) return VISE_VFS_NO_RUNTIME;
-        if (!g_rt->index.has_active_overrides()) return VISE_VFS_NO_OVERRIDES;
+        if (!g_rt->index.has_active_overrides()) {
+            return g_rt->index.stats().scan_failed ? VISE_VFS_UNAVAILABLE : VISE_VFS_NO_OVERRIDES;
+        }
         try_install_hook(*g_rt, false);
         return g_rt->hook.installed() ? VISE_VFS_ACTIVE : VISE_VFS_UNAVAILABLE;
     } catch (...) {

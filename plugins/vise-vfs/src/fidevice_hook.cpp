@@ -166,16 +166,9 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
 
     InFlightGuard guard(g_hook.in_flight);
 
-    if (filename != nullptr && g_hook.index != nullptr &&
-        g_hook.installed.load(std::memory_order_acquire) &&
-        g_hook.index->has_active_overrides()) {
-        try {
-            if (g_hook.index->has_override(filename, true)) {
-                return g_hook.loose_device.as_device();
-            }
-        } catch (...) {
-            // Fall through cleanly to the native RAGE device resolver
-        }
+    if (g_hook.installed.load(std::memory_order_acquire) && g_hook.index != nullptr) {
+        return select_device(*g_hook.index, g_hook.loose_device.as_device(),
+                             filename, read_only, g_hook.original_body);
     }
 
     return g_hook.original_body(filename, read_only);

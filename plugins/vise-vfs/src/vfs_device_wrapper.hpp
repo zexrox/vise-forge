@@ -14,6 +14,22 @@ namespace vise_vfs {
 // Optional diagnostic callback fired when a VFS path is redirected.
 using RedirectLogFn = void (*)(const char* vfs_path, const char* local_path, void* user);
 
+// Choose the device before Open. Stock handles must stay on their original
+// device for all subsequent reads and closes.
+template<class StockResolver>
+FiDeviceObject* select_device(const VfsIndex& index, FiDeviceObject* loose,
+                              const char* filename, uint8_t read_only, StockResolver stock) {
+    if (filename && index.has_active_overrides()) {
+        try {
+            const auto check = read_only ? VfsIndex::Check::readable : VfsIndex::Check::indexed;
+            if (index.has_override(filename, true, check)) return loose;
+        } catch (...) {
+            // A lookup failure must leave the original resolver available.
+        }
+    }
+    return stock(filename, read_only);
+}
+
 // RAGE9 fiDeviceLoose wrapper: clones all 81 virtual slots from
 // `fiDeviceLocal` (0x062FDAE0) and overrides only the 17 path-taking slots
 // plus GetDebugName (slot 62). Every handle-based / async / DirectStorage slot
