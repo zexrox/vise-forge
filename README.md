@@ -2,7 +2,7 @@
 
 ![Vise Forge](https://raw.githubusercontent.com/zexrox/vise-forge/b8b22c12710a698cc28fae539cdcd3eb29322183/assets/branding/banner.svg)
 
-**Local candidate · 0.9.10-forge.1 · Windows x64 · [MIT](LICENSE)**
+**Vise Forge 0.9.10-forge.1 · Windows x64 · [MIT](LICENSE)**
 
 [Build](docs/BUILD.md) · [Startup contract](docs/FORGE_ARCHITECTURE.md) · [Integration](docs/GETTING_STARTED.md) · [Contribute](CONTRIBUTING.md)
 
@@ -12,12 +12,12 @@
 
 Vehicle Forge prepares a private catalogue for the verified original Windows x64 builds of VODKA 0.9.0 and LARP More Better 0.8.1. On title 1.0.2.1 the Forge VFS reads the stock changeset through the game's device, applies the supplemental declarations and mounts the resulting document for that session. These profiles use ABI 0 and need no exported XML. The [adapter contract](docs/FORGE_ARCHITECTURE.md) remains available for earlier paired hosts.
 
-This is a local integration candidate. The original VISE 0.9.10 bundle is incompatible with this workflow. Use a matching Vehicle Forge manifest. No public binary download has been verified.
+Use the matching [Vehicle Forge](https://github.com/zexrox/vehicle-forge) setup to acquire and verify the six components together. The original VISE 0.9.10 bundle cannot replace this fork for direct reads. The verified VISE 0.9.7 fallback uses a separate configuration.
 
 ![Vise Forge menu rendered by the offline C++ preview fixture](assets/branding/menu.png)
 
 
-Prepare the [five local native inputs](docs/EXTERNAL_NATIVE_INPUTS.md) before running CMake. They are absent from this source tree. The integrated upstream Git history includes the original inputs.
+For a source build, prepare the [five local native inputs](docs/EXTERNAL_NATIVE_INPUTS.md) before running CMake. They are absent from this source tree. The integrated upstream Git history includes the original inputs.
 
 ## Vehicle lighting preview
 
@@ -53,18 +53,20 @@ Report reproducible issues with the [diagnostic checklist](CONTRIBUTING.md). Kee
 
 ## Game Data & Resources
 
-Use the shared Vehicle Forge profile or configure Vise Forge independently with tools/Prepare-Profiles.ps1. The build profile and native mappings are user-provided. They stay in a per-user cache outside this checkout. The portable tests run without them. Gameplay needs an authorized host and verified native inputs. See [local setup and storage](docs/RESOURCES.md).
+For integrated use, select the original runner folder in Vehicle Forge and follow [GameData setup](https://github.com/zexrox/vehicle-forge/blob/main/docs/RESOURCES.md). Studio uses the integrated SixNG reader for local preparation. Launch the matching profile through Studio. A stock launcher outside that profile does not select its add-ons. Keep original data, saves and settings in place.
 
-Use [Vehicle Forge's GameData setup](https://github.com/zexrox/vehicle-forge/blob/main/docs/RESOURCES.md) for the integrated SixNG reader and compilation. A partial setup can supply stock references before native startup is available.
+The player archive includes the two matching build and native profiles. For standalone development, [prepare authorized profiles](tools/Prepare-Profiles.ps1) separately. See [local setup and storage](docs/RESOURCES.md).
 
 ## Runner compatibility
 
-| Host | Developer Preview status |
+| Windows x64 host | Evidence on title 1.0.2.1 |
 | --- | --- |
-| Vodka 0.7.2 with Startup ABI 1 and title build 1.0.2.1 | Validated with integrated SixNG preparation, native registration, spawning and driving |
-| LARP City and newer Vodka builds | Experimental |
+| Original VODKA 0.9.0 | Six add-ons confirmed playable, ABI 0, direct device read |
+| Original LARP More Better 0.8.1 | Same six confirmed playable, ABI 0, direct device read |
+| Adapted VODKA 0.7.2 | Earlier Kestrel test with the separate Startup ABI 1 adapter |
+| Other builds, including LARP City and PascalVODKA | Outside this validation scope |
 
-The stock Vodka executable does not provide the early startup notification. See the [release notes](docs/RELEASE.md) for the acceptance scope.
+See [release notes](docs/RELEASE.md) for the exact scope. A matching version string alone does not establish compatibility.
 
 ## From source asset to native session
 
@@ -82,7 +84,7 @@ The stock Vodka executable does not provide the early startup notification. See 
 
 The original VISE plugin host provides the foundation. This fork adds a synchronized startup interface, vehicle add-on discovery and menu actions for a separately compiled runtime. The trainer and offline fixtures can be built without installing Vehicle Forge. Use the editor for model conversion and package installation. The menu does not compile meshes or edit the original game.
 
-### Test locally
+### Test a source build locally
 
 1. Build with the C++ desktop workload, Windows SDK and CMake. The pinned Dear ImGui archive must be available to CMake. Run the offline suite before using any runner.
 2. With the isolated host stopped, check its ABI, native profiles and complete plugin set. Follow the [operator guide](docs/OPERATOR.md).

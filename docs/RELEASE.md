@@ -1,8 +1,18 @@
-# Vise Forge candidate
+# Vise Forge v0.9.10-forge.1
 
-[Current runtime and validation](FORGE_RUNTIME.md). VODKA 0.9.0 and LMB 0.8.1 have passed local six-vehicle gameplay with the 0.9.10-based fork on original ABI 0 executables. No public acquisition or other host is certified by these tests.
+Use `Vise-Forge-0.9.10-forge.1-windows-x64.zip` with the matching Vehicle Forge source update. Studio checks the archive length, SHA-256, source revision, individual component hashes and notices. A GitHub source archive is for development. Keep the four runtime files and two profiles together. No runner, diagnostic plugin, original game files or vehicle models are included.
+
+## Tested scope
+
+Both original Windows x64 hosts (VODKA 0.9.0 and LARP More Better 0.8.1, title 1.0.2.1) retained 327 original identities alongside six add-ons. The device reader applied 19 operations and registered 30 streams per session. The user confirmed spawning, entering, driving and exiting on each host. These observations cover the tested profiles and local package contents. Public delivery is a separate check.
+
+For recovery, stop the game and select the previously verified profile. Keep the VISE 0.9.7 fallback separate with its readable document or authorized export. Official VISE 0.9.10 lacks this fork's reader correction. The optional synchronized path for adapted hosts remains available.
+
+See [runtime and build provenance](FORGE_RUNTIME.md), [MIT terms](../LICENSE) and [input notices](../THIRD_PARTY_NOTICES.md).
 
 ## Historical developer review 0.1.0-dev.1
+
+The following procedures describe the earlier adapter preview only.
 
 | Runner | Historical private gameplay | Developer Preview status | Current source build evidence |
 | --- | --- | --- | --- |
@@ -12,11 +22,11 @@
 
 The historical console reference profile identifies LARP City. Existing profile keys and user labels stay valid. A family name alone does not grant startup capabilities. Check the exact host fingerprint, adapter ABI 1, title build 1.0.2.1 and component fingerprints. The recognized stock Vodka executable lacks synchronous notification. Its adapter-enabled variant is part of the same family.
 
-## Local preparation
+### Local preparation
 
 Use the authorized VISE headers and two prepared native profiles for the local build. Vehicle Forge prepares the required startup XML using the integrated SixNG reader on matching authorized 1.0.2.1 inputs. An authorized indexed SixNG export or loose XML also works. Use a separate game copy for native testing. See [resource preparation](RESOURCES.md).
 
-## Contributor checks
+### Contributor checks
 
 Use a fresh checkout and an empty local configuration. Record the commit, tool versions, passed and skipped tests and the exact offline or native scope. Test missing inputs and an incompatible executable before reporting startup support. Keep generated caches, full logs with local paths, private packages and game inputs out of contributions.
 
@@ -24,7 +34,7 @@ This Developer Preview is source only. The initial reference target is Vodka 0.7
 
 The final gameplay acceptance used the integrated resource reader from Vehicle Forge `f9f1fdb`. The maintainer confirmed Kestrel spawned and was fully drivable in the isolated Vodka session. The earlier freshly built ABI-1 pair verified restart persistence and Kestrel's independent handling key `285556f0`. Live numeric handling readback and comparative driving measurements were outside the final acceptance.
 
-## Independent public-source acceptance
+### Independent public-source acceptance
 
 On 17 December 2026, fresh clones of the public default branches were used to build Vehicle Forge (`c0bd59c8320c6d9bf5e4a1e9ffb8a2f7782c1317`), Vise Forge (`ea910d9f232b958f7583a5838d5f65d89fa5f384`) and Vodka 0.7.2 (upstream `eeb86aeed707beb080e1be68b2aec411ac8d9cbd` with the published ABI-1 patch). The fresh binaries used the documented local evaluation procedure and retained fingerprint checks.
 
@@ -34,7 +44,7 @@ On 17 December 2026, fresh clones of the public default branches were used to bu
 
 The test used a separate game copy and fresh local settings under the existing Windows account. It did not use an OS-isolated account. The maintainer supplied a local save to reach the playable world and performed the driving test manually. Restart persistence after gameplay, other runner versions and other add-on models were outside this run.
 
-## Installation, verification and recovery
+### Installation, verification and recovery
 
 Start with the [Windows build](BUILD.md) and [first steps](GETTING_STARTED.md). Keep a separate clean checkout and install directory for each candidate. There is no approved installer. Back up local projects, settings, package library and runner configuration separately before upgrading. Keep prior binaries and their manifests together. Never merge DLL directories across versions.
 

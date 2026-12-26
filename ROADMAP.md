@@ -6,6 +6,8 @@ Vise Forge owns the host adapter, startup lifecycle and in-game add-on managemen
 
 ## Available today
 
+The 0.9.10-forge.1 player reads the stock changeset directly on verified original VODKA 0.9.0 and LARP More Better 0.8.1 installations. Both hosts passed six-vehicle gameplay on title 1.0.2.1. See [original-runner evidence](docs/FORGE_RUNTIME.md).
+
 Vise Forge provides a synchronized startup adapter, discovers installed packages and lets users verify registration, spawn and enter add-ons through the menu. The public Kestrel test passed on Vodka 0.7.2 with Startup ABI 1 and title build 1.0.2.1. The source preview requires exact component pairing. The removal action checks ownership and occupancy, then waits for the original entity handle to disappear. [Acceptance and test limits](docs/RELEASE.md) · [Operator guide](docs/OPERATOR.md)
 
 ## P0 — Native vehicle functionality
