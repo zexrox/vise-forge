@@ -53,6 +53,11 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(forge_document_tests tests/stock_document_tests.cpp)
+    target_include_directories(forge_document_tests PRIVATE src include)
+    target_compile_features(forge_document_tests PRIVATE cxx_std_20)
+    add_test(NAME forge.vfs.stock_document COMMAND forge_document_tests)
+
     add_executable(vise_vfs_tests
         tests/vfs_tests.cpp
     )
