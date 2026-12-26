@@ -1,6 +1,6 @@
 # GTA VI Xbox Series 1.0.2.1 — Disassembly-Verified Natives
 
-This report catalogs GTA VI `1.0.2.1` (`game_scarlett_master.exe`) native handlers verified directly from x64 disassembly (`dumpbin /disasm` and `.pdata`-bounded `.text` audits), building on the open-source handler RVA table (`handlers.tsv`), [`ragetools/vi-natives`](https://rage.tools/#/gta6/natives), and community research published by **reditec** ([SparkIV](https://github.com/reditec/SparkIV) and [OpenRage](https://github.com/reditec/openrage), MIT).
+This report catalogs GTA VI `1.0.2.1` (`game_scarlett_master.exe`) native handlers verified directly from x64 disassembly (`dumpbin /disasm` and `.pdata`-bounded `.text` audits), building on the open-source handler RVA table (`handlers.tsv`), [`ragetools/vi-natives`](https://rage.tools/#/gta6/natives), and community research published by **reditec** ([SparkIV](https://github.com/reditec/SparkIV), GPL-3.0-or-later and [OpenRage](https://github.com/reditec/openrage), MIT).
 
 - **Total binary disassembly verification:** **6,829 / 6,829 (100.0%)** unique native handlers across all **58 namespaces** (**0** embedded-hash or RVA mismatches vs `handlers.tsv` and `profiles/natives.1.0.2.1.json`)
 - **Master `ragetools/vi-natives` ABI discrepancy report:** [`docs/ragetools-diff-report.md`](ragetools-diff-report.md) (**1,051** deduplicated discrepancies: **598** structural/ABI/behavioral fixes + **453** pure `Any` -> concrete x64 type upgrades; **11 / 11** upstream `signature-differs` resolved)

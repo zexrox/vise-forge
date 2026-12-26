@@ -175,7 +175,7 @@ Native hash tables, names, handler RVAs, and interface slot catalogs vary across
 {
   "schema": "vise.native_map.v1",
   "build": "1.0.2.1",
-  "source": "reditec/SparkIV & reditec/openrage (MIT)",
+  "source": "reditec/SparkIV (GPL-3.0-or-later) & reditec/openrage (MIT)",
   "notes": "External build-specific native, RVA, and interface slot metadata",
   "natives": [
     {
@@ -236,7 +236,7 @@ A build profile (`profiles/<build>.json`) can pair with a corresponding native m
 
 ## 8. Research Attribution & Clean-Room Boundary
 
-The external native-map metadata design, GTA VI 16-byte handle / 2-slot `Vec3` calling convention, handler RVA schema, and dual hash/interface dispatch model are informed by open-source community RAGE and GTA VI research by **reditec** in **`reditec/SparkIV`** and **`reditec/openrage`** (MIT licensed), which document RAGE archive containers, script structures, native hash catalogs, and handler RVAs.
+The external native-map metadata design, GTA VI 16-byte handle / 2-slot `Vec3` calling convention, handler RVA schema, and dual hash/interface dispatch model are informed by open-source community RAGE and GTA VI research by **reditec** in **`reditec/SparkIV`** (GPL-3.0-or-later) and **`reditec/openrage`** (MIT), which document RAGE archive containers, script structures, native hash catalogs, and handler RVAs.
 
 Clean-room boundary for this repository:
 

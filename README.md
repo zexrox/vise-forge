@@ -39,6 +39,8 @@ The default test run reports the portable subset. The [full suite](docs/BUILD.md
 
 Vise Forge is a GitHub fork of [VISE](https://github.com/letilav0/VISE), derived from commit `764aecefc931fa30550fa62450709a759dd66bb7`. This integration uses the official v0.9.10 tag and retains separate third-party input checks. See the [upstream MIT license](LICENSE.upstream), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY_NOTICES.md). This community project is independent of the upstream maintainers, Rockstar Games and Take-Two Interactive.
 
+The native picture reader uses a C++ port of [bcpack-rs by Ahmet Dedeler](https://github.com/Ahmet-Dedeler/bcpack-rs) through Kerosene. See the [picture licenses](plugins/vise-menu/PREVIEW_NOTICES.md) and [catalog and runtime credits](docs/licenses/Runtime.txt).
+
 Report reproducible issues with the [diagnostic checklist](CONTRIBUTING.md). Keep game files, private assets and raw logs local.
 
 [Developer interfaces](docs/API.md)

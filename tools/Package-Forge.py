@@ -59,6 +59,11 @@ def package(build, profiles, output):
     for key, source in {"VISE": ROOT / "LICENSE.upstream", "ViseForge": ROOT / "LICENSE",
                         "vicehook": ROOT / "docs/licenses/vicehook.txt",
                         "Kerosene": ROOT / "LICENSE.kerosene",
+                        "NativePreview": ROOT / "plugins/vise-menu/PREVIEW_NOTICES.md",
+                        "OpenRage": ROOT / "docs/licenses/OpenRage.txt",
+                        "ProggyClean": ROOT / "docs/licenses/ProggyClean.txt",
+                        "Runtime": ROOT / "docs/licenses/Runtime.txt",
+                        "MicrosoftSTL": ROOT / "docs/licenses/MicrosoftSTL.txt",
                         "DearImGui": build / "_deps/vise_imgui-src/LICENSE.txt"}.items():
         files[f"licenses/{key}.txt"] = source.read_bytes()
     files["manifest.json"] = json.dumps(metadata, indent=2, sort_keys=True).encode() + b"\n"
