@@ -13,6 +13,7 @@
 #include "../src/scenario_catalog.hpp"
 #include "../src/scarlett_runtime.hpp"
 #include "../src/trainer.hpp"
+#include "addon_benchmark.hpp"
 #include "../src/vehicle_catalog.hpp"
 #include "../src/vehicle_favorites.hpp"
 #include "../src/world_poi_catalog.hpp"
@@ -9103,8 +9104,8 @@ namespace vise_menu {
 
 struct TrainerTestAccess {
     static void seed_nearest_candidate(Trainer& trainer, vise::NativeHandle vehicle, uint64_t model) {
-        trainer.addon_handle_ = vehicle;
-        trainer.addon_hash_ = model;
+        trainer.addon_.handle = vehicle;
+        trainer.addon_.model = model;
     }
 
     static void seed_spawn_result(Trainer& trainer, vise::NativeHandle owner, vise::NativeHandle vehicle) {
@@ -16427,7 +16428,9 @@ void test_world_chaos_menu() {
 
 int run_hover_preview_tests();
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--benchmark-addons")
+        return vise_menu::tests::benchmark_addons(argv[2]);
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
     vise_menu::scarlett::set_host_target_image(host_base, 188571648u, 0x6AF783D4u);

@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace vise_menu::scarlett {
+void suppress_addon_coronas(const std::vector<uint64_t>& models) noexcept;
 
 // Prefer Core's matched 1.0.2.1 image. Without a host base, search once per
 // session for an executable PE64 mapping with the expected timestamp and RVAs.

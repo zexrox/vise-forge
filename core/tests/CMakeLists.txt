@@ -1,5 +1,5 @@
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/core_test_paths.hpp"
-    CONTENT "#pragma once\nconstexpr auto repo_profiles_dir = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles)vise\";\n")
+    CONTENT "#pragma once\nconstexpr auto repo_profiles_dir = u8R\"vise(${VISE_PROFILE_INPUT})vise\";\n")
 
 add_executable(vise_core_reliability_tests
     core_reliability_tests.cpp

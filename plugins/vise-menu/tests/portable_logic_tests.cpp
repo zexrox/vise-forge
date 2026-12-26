@@ -1,5 +1,7 @@
 #include "../../scarlett_image.hpp"
-#include "addon_index.hpp"
+#include "addon_session.hpp"
+#include "addon_removal.hpp"
+#include "addon_removal_fixture.hpp"
 #include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "carry_spawner_logic.hpp"
@@ -4983,6 +4985,245 @@ void test_vehicle_hazard_reassert_timer() {
     }
 }
 
+void test_addon_removal() {
+    using namespace vise_menu;
+    using Result = TrackedAddon::Result;
+    tests::RemovalHost host;
+    TrackedAddon addon{host.vehicle, host.model};
+    const auto tracked = [&] {
+        return addon.handle.lo == host.vehicle.lo && addon.handle.hi == host.vehicle.hi &&
+               addon.model == host.model;
+    };
+
+    CHECK(TrackedAddon{}.request(host.inv, 0, false) == Result::NoMatch);
+    CHECK(addon.request(host.inv, 0, true) == Result::Busy);
+    host.present = false;
+    CHECK(addon.request(host.inv, 0, false) == Result::NoMatch);
+    host.present = true;
+    host.actual_model ^= 1;
+    CHECK(addon.request(host.inv, 0, false) == Result::NoMatch);
+    host.actual_model = host.model;
+    host.owned = false;
+    CHECK(addon.request(host.inv, 0, false) == Result::NotOwned);
+    host.owned = true;
+    for (int seat = -1; seat <= 14; ++seat) {
+        host.occupied_seat = seat;
+        CHECK(addon.request(host.inv, 0, false) == Result::Occupied);
+    }
+    host.occupied_seat = -2;
+    host.fail_call = natives::hash::DOES_ENTITY_EXIST;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = natives::hash::GET_ENTITY_MODEL;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = host.belongs_to_script;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = natives::hash::GET_PED_IN_VEHICLE_SEAT;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.fail_call = 0;
+    host.short_reply = natives::hash::GET_PED_IN_VEHICLE_SEAT;
+    CHECK(addon.request(host.inv, 0, false) == Result::Unavailable);
+    host.short_reply = 0;
+    CHECK(tracked() && !addon.pending() && host.deletes == 0 && host.unexpected == 0);
+
+    host.fail_call = natives::hash::DELETE_ENTITY;
+    CHECK(addon.request(host.inv, 1, false) == Result::Unavailable);
+    CHECK(tracked() && !addon.pending() && host.deletes == 1);
+    host.fail_call = 0;
+    CHECK(addon.request(host.inv, 2, false) == Result::Requested);
+    CHECK(addon.request(host.inv, 3, false) == Result::Busy);
+    CHECK(addon.poll(host.inv, 4) == Result::Pending);
+    host.fail_call = natives::hash::DOES_ENTITY_EXIST;
+    CHECK(addon.poll(host.inv, 5) == Result::Pending);
+    host.fail_call = 0;
+    host.short_reply = natives::hash::DOES_ENTITY_EXIST;
+    CHECK(addon.poll(host.inv, 6.99) == Result::Pending);
+    host.short_reply = 0;
+    CHECK(tracked() && addon.pending() && host.deletes == 2);
+    CHECK(addon.poll(host.inv, 7) == Result::TimedOut);
+    CHECK(tracked() && !addon.pending());
+
+    // A retry must check the current occupant and owner again.
+    host.occupied_seat = 14;
+    CHECK(addon.request(host.inv, 8, false) == Result::Occupied);
+    host.occupied_seat = -2;
+    host.owned = false;
+    CHECK(addon.request(host.inv, 9, false) == Result::NotOwned);
+    CHECK(tracked() && host.deletes == 2);
+    host.owned = true;
+    CHECK(addon.request(host.inv, 10, false) == Result::Requested);
+    host.present = false;
+    CHECK(addon.poll(host.inv, 15) == Result::Confirmed);
+    CHECK(!addon.pending() && !addon.handle.valid() && addon.model == 0);
+    CHECK(host.deletes == 3 && host.unexpected == 0);
+    CHECK(host.takeovers == 0 && host.deferred == 0);
+}
+
+void test_addon_index() {
+    using forge_index::Status;
+    using vise_menu::natives::joaat32;
+    using vise_menu::natives::model_hash64;
+    ScopedTempDir fixture("addon_profiles");
+    const auto legacy = fixture.path / "VehicleSDKStudio" / "addons.tsv";
+    const auto current = fixture.path / "VehicleForge" / "addons.tsv";
+    const auto resources = fixture.path / "resources.tsv";
+    std::filesystem::create_directories(legacy.parent_path());
+    std::filesystem::create_directories(current.parent_path());
+
+    const auto hex = [](uint64_t value, int width) {
+        char buffer[17]{};
+        std::snprintf(buffer, sizeof(buffer), "%0*llx", width, static_cast<unsigned long long>(value));
+        return std::string(buffer);
+    };
+    const auto record = [&](const std::string& id) {
+        return id + "\t" + hex(model_hash64(id), 16) + "\tDemo car\n";
+    };
+    const auto manifest = [&](const std::string& id) {
+        std::string rows;
+        for (const auto* tier : {"", "_hi", "_mid"}) {
+            const auto stem = id + tier;
+            rows += stem + ".zft\t" + hex(model_hash64(stem), 16) + "\n";
+        }
+        const auto info = id + "_vehicleinfostr";
+        return rows + info + ".zmt\t" + hex(joaat32(info), 8) + "\n";
+    };
+    const auto read = [&] { return forge_index::load(fixture.path, resources); };
+    const auto check_status = [&](Status expected, size_t count = 0) {
+        const auto snapshot = read();
+        CHECK(snapshot.status == expected);
+        CHECK(snapshot.packages.size() == count);
+    };
+    CHECK(forge_index::load({}).status == Status::unreadable);
+    check_status(Status::missing);
+    std::filesystem::create_directory(legacy);
+    check_status(Status::unreadable);
+    CHECK(read().source == forge_index::Source::legacy);
+    std::filesystem::remove(legacy);
+    std::ofstream(legacy) << record("x") << record("1car");
+    std::ofstream(resources) << manifest("demo_car");
+    check_status(Status::ready, 2);
+    std::filesystem::remove(resources);
+    std::ofstream(legacy) << record("legacy_car");
+    const auto fallback = read();
+    CHECK(fallback.status == Status::ready);
+    CHECK(fallback.packages.size() == 1 && fallback.packages[0].id == "legacy_car");
+
+    // A present current index must never silently resurrect the legacy list.
+    std::filesystem::create_directory(current);
+    check_status(Status::unreadable);
+    CHECK(read().source == forge_index::Source::current);
+    std::filesystem::remove(current);
+    std::ofstream(current).close();
+    check_status(Status::empty);
+
+    // Fixed Vehicle Forge examples from docs/SESSION_INDEX.md. Computing these
+    // hashes with the reader would hide an incompatible change on this side.
+    constexpr auto coupe = "demo_car\ta08c47f194b094ce\tExample Coupé\r\n";
+    constexpr auto delivery = "demo_delivery_van_18\t0a7231da7fee86ff\tExample Van\r\n";
+    std::ofstream(current, std::ios::binary) << coupe << delivery;
+    const auto examples = read();
+    CHECK(examples.status == Status::ready && examples.source == forge_index::Source::current);
+    CHECK(examples.packages.size() == 2 &&
+          examples.packages[0].id == "demo_car" && examples.packages[0].name == "Example Coupé" &&
+          examples.packages[1].id == "demo_delivery_van_18" && examples.packages[1].name == "Example Van");
+
+    // The menu keeps both rows in file order. Startup compares unique IDs.
+    std::ofstream(current, std::ios::binary) << coupe << "demo_car\ta08c47f194b094ce\tSecond label\n";
+    std::ofstream(resources) << manifest("demo_car");
+    const auto repeated = read();
+    CHECK(repeated.status == Status::ready && repeated.packages.size() == 2 &&
+          repeated.packages[0].name == "Example Coupé" && repeated.packages[1].name == "Second label");
+    bool matched = false;
+    CHECK(!forge_index::startup_differs(resources, repeated.packages, &matched) && matched);
+    std::filesystem::remove(resources);
+
+    const auto car = record("demo_car");
+    const auto prefix = car.substr(0, car.rfind('\t') + 1);
+    for (const std::string& bad : std::vector<std::string>{
+             "not a record", "\n", "demo\t0000000000000000\tWrong hash", record("bad-id"),
+             record("x"), record("1car"), record("_demo"), prefix + "car\xff", prefix + "\x80",
+             prefix + "\xc0\xaf", prefix + "\xe2\x82", prefix + "\xed\xa0\x80", prefix + "\xf4\x90\x80\x80",
+             record(std::string(49, 'a')), "demo\tshort\tBad hash", prefix, prefix + "   ",
+             prefix + "extra\tfield", prefix + std::string(401, 'a'), prefix + std::string(1, '\0')}) {
+        std::ofstream(current) << bad;
+        CHECK(read().status == Status::invalid);
+    }
+    std::ofstream(current, std::ios::binary) << prefix << "Coupé\r\n";
+    const auto utf8 = read();
+    CHECK(utf8.status == Status::ready && utf8.packages.size() == 1 && utf8.packages[0].name == "Coupé");
+
+    std::ofstream(current) << record("a1") << record(std::string(48, 'b')) << prefix << "東京 🏁\n";
+    check_status(Status::ready, 3);
+    std::ofstream(current) << record("_demo") << car << prefix << "bad\xff\n";
+    const auto partial = read();
+    CHECK(partial.status == Status::partial);
+    CHECK(partial.packages.size() == 1 && partial.packages[0].id == "demo_car" &&
+          partial.packages[0].hash == model_hash64("demo_car") && partial.packages[0].name == "Demo car");
+    std::ofstream(current) << car.substr(0, car.size() - 1); // No final newline.
+    check_status(Status::ready, 1);
+
+    // Missing, incomplete and corrupt startup evidence cannot establish staleness.
+    const auto van = manifest("demo_van");
+    std::ofstream(resources).close();
+    check_status(Status::ready, 1);
+    std::ofstream(resources) << van.substr(0, van.find('\n') + 1);
+    check_status(Status::ready, 1);
+    std::ofstream(resources) << van << "bad\n";
+    check_status(Status::ready, 1);
+    std::ofstream(resources) << van << van;
+    check_status(Status::ready, 1);
+    std::ofstream(resources) << van.substr(0, van.find('\t') + 1) << "0000000000000000" << van.substr(van.find('\n'));
+    check_status(Status::ready, 1);
+
+    for (const auto* id : {"z", "1car", "_demo"}) {
+        std::ofstream(resources) << manifest(id);
+        check_status(Status::ready, 1);
+    }
+    // demo_car_hi.zft cannot be both a base model and the first car's high tier.
+    // An extra unrelated tier would make the total file count look correct.
+    const auto overlap = manifest("demo_car_hi");
+    std::ofstream(resources) << manifest("demo_car") << overlap.substr(overlap.find('\n') + 1)
+                             << "orphan.zft\t" << hex(model_hash64("orphan"), 16) << "\n";
+    check_status(Status::ready, 1);
+
+    // Menu fallback is allowed for malformed manifests, native edits are not.
+    bool verified = true;
+    const auto session = forge_index::load(fixture.path, resources);
+    CHECK(!forge_index::startup_differs(resources, session.packages, &verified));
+    CHECK(!verified);
+    std::ofstream(resources) << manifest("demo_car") << manifest("demo_car_vehicleinfostr");
+    check_status(Status::ready, 1);
+
+    std::ofstream(resources) << van;
+    CHECK(forge_index::load(fixture.path).status == Status::ready);
+    check_status(Status::mismatch, 1);
+    std::ofstream(current).close();
+    check_status(Status::mismatch);
+    std::ofstream(current) << car << record("demo_van");
+    check_status(Status::mismatch, 2);
+    std::ofstream(resources) << van << manifest("demo_car")
+                             << "demo_car_handlinginfo.zmt\t" << hex(joaat32("demo_car_handlinginfo"), 8) << "\n";
+    check_status(Status::ready, 2);
+    std::ofstream(current) << car;
+    check_status(Status::mismatch, 1);
+
+    CHECK(forge_index::startup_differs(resources, session.packages, &verified));
+    CHECK(!verified);
+    std::ofstream(resources) << manifest("demo_car");
+    CHECK(!forge_index::startup_differs(resources, session.packages, &verified));
+    CHECK(verified);
+    CHECK(!forge_index::startup_differs({}, session.packages, &verified));
+    CHECK(!verified);
+    // A complete list at the limit can prove a mismatch. A capped prefix cannot.
+    std::ofstream(resources) << van;
+    std::ofstream many(current);
+    for (size_t i = 0; i < forge_index::max_packages; ++i) many << car;
+    many.close();
+    check_status(Status::mismatch, 256);
+    std::ofstream(current, std::ios::app) << car;
+    const auto capped = read();
+    CHECK(capped.packages.size() == 256 && capped.status == Status::ready);
+}
+
 void test_forge_addon_index() {
     const auto hash_id = [](std::string_view id) noexcept -> std::uint64_t {
         std::uint64_t hash = 14695981039346656037ull;
@@ -6380,6 +6621,8 @@ int main() {
         CHECK(!forge_index::open(fixture.path / "other").is_open());
     }
     test_forge_addon_index();
+    test_addon_index();
+    test_addon_removal();
     test_vehicle_spawn_timing();
     test_vehicle_spawn_task_arguments();
     test_vehicle_hazard_reassert_timer();

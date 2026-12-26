@@ -6943,7 +6943,7 @@ private:
             return false;
 
         http.request = WinHttpOpenRequest(
-            http.connection, L"GET", L"/repos/letilav0/VISE/releases/latest",
+            http.connection, L"GET", L"/repos/zexrox/vise-forge/releases/latest",
             nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
         if (http.request == nullptr)
             return fail_attempt(attempted);

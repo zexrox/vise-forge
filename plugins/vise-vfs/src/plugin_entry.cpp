@@ -1587,7 +1587,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         if (const auto st = api.check(); st != VISE_OK) {
             return st;
         }
-        if (const auto st = vise::fill_info(info, "vise-vfs", "0.1.0", "VISE"); st != VISE_OK) {
+        if (const auto st = vise::fill_info(info, "vise-vfs", VISE_RELEASE_VERSION, "Vise Forge / VISE"); st != VISE_OK) {
             return st;
         }
 

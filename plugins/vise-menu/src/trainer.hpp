@@ -1,6 +1,7 @@
 #pragma once
 
-#include "addon_index.hpp"
+#include "addon_session.hpp"
+#include "addon_removal.hpp"
 #include "anim_player.hpp"
 #include "custom_anim_catalog.hpp"
 #include "criminal_profile.hpp"
@@ -1888,9 +1889,11 @@ private:
 
     AsyncVehicleSpawn pending_spawn_{};
     tracker_logic::TrackerStripQueue tracker_strip_queue_{};
-    vise::NativeHandle addon_handle_{};
-    uint64_t addon_hash_{};
-    double addon_delete_until_{};
+    TrackedAddon addon_{};
+    void update_addon_removal(bool request);
+    bool can_start_vehicle_spawn(bool is_addon);
+    forge_index::Status addon_status_ = forge_index::Status::missing;
+    forge_index::Source addon_source_ = forge_index::Source::current;
     scarlett::AsyncEntityTask vehicle_spawn_task_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;

@@ -18,7 +18,7 @@ else()
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/gameplay_helpers"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.gameplay_helpers PROPERTIES TIMEOUT 60)
 
@@ -27,7 +27,7 @@ else()
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/game_ui_phone"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.game_ui_phone PROPERTIES TIMEOUT 60)
 
@@ -36,7 +36,7 @@ else()
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/ui_kit"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.ui_kit PROPERTIES TIMEOUT 60)
 endif()
@@ -53,7 +53,7 @@ install(TARGETS vise_mod_test RUNTIME DESTINATION bin)
 file(GLOB _vise_mod_test_libs CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/scripts/lib/*.luau")
 list(FILTER _vise_mod_test_libs EXCLUDE REGEX "/ui_kit_font_game\\.luau$")
 install(FILES ${_vise_mod_test_libs} DESTINATION scripts/lib)
-install(FILES "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json" DESTINATION profiles)
+install(FILES "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json" DESTINATION profiles)
 
 if(BUILD_TESTING AND TARGET vise_luau_plugin)
     if(WIN32)
@@ -67,7 +67,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             "-DRUNNER=$<TARGET_FILE:vise_mod_test>"
             "-DSAMPLES=${CMAKE_CURRENT_SOURCE_DIR}/samples"
             "-DLIB=${PROJECT_SOURCE_DIR}/scripts/lib"
-            "-DNATIVES=${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            "-DNATIVES=${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
             "-DSCAFFOLD=${_vise_mod_test_scaffold}"
             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/starter-mod"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_mod_test.cmake"
@@ -79,7 +79,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         NAME vise.offline.luau_lib.body_prop
         COMMAND vise_mod_test "${PROJECT_SOURCE_DIR}/tests/luau-lib/body_prop"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.body_prop PROPERTIES TIMEOUT 60)
 
@@ -87,7 +87,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         NAME vise.offline.luau_lib.social_feed
         COMMAND vise_mod_test "${PROJECT_SOURCE_DIR}/tests/luau-lib/social_feed"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.social_feed PROPERTIES TIMEOUT 60)
 
@@ -96,7 +96,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/core_libs"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.core_libs PROPERTIES TIMEOUT 60)
 
@@ -105,7 +105,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${CMAKE_CURRENT_SOURCE_DIR}/samples/anim_visualizer"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.anim_visualizer PROPERTIES TIMEOUT 60)
 
@@ -114,7 +114,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/gameplay_frameworks"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.gameplay_frameworks PROPERTIES TIMEOUT 60)
 
@@ -123,7 +123,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/devbridge_shop"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.devbridge_shop PROPERTIES TIMEOUT 60)
 
@@ -132,7 +132,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${PROJECT_SOURCE_DIR}/tests/luau-lib/phone_comms"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.luau_lib.phone_comms PROPERTIES TIMEOUT 60)
 
@@ -141,7 +141,7 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
         COMMAND "$<TARGET_FILE:vise_mod_test>"
             "${CMAKE_CURRENT_SOURCE_DIR}/samples/wardrobe_shop"
             --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
-            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            --natives "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json"
     )
     set_tests_properties(vise.offline.mod_test.wardrobe_shop PROPERTIES TIMEOUT 60)
 endif()

@@ -70,7 +70,9 @@ def benchmark(exe, repeats, root):
         write_index(index, lines)
         ids = [line.split("\t")[0] for line in accepted]
         actions = []
-        for line in accepted:
+        # Upstream 0.9.10 renders the most recent row per id in display order.
+        latest = {line.split("\t")[0]: line for line in accepted}
+        for line in sorted(latest.values(), key=lambda row: (row.split("\t")[2].lower(), row.split("\t")[0])):
             model, _, name = line.split("\t")
             actions.extend((f"{model}\t{name} / Spawn", f"{model}\t{name} / Spawn and enter",
                             f"{model}\tCheck registration / {name}"))

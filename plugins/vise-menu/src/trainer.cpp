@@ -1196,9 +1196,7 @@ void Trainer::detach_host() {
     }
     last_veh_handle_ = {};
     last_spawned_veh_ = {};
-    addon_handle_ = {};
-    addon_hash_ = 0u;
-    addon_delete_until_ = 0.0;
+    addon_ = {};
     diag_last_veh_ = {};
     original_protagonist_ped_ = {};
     original_protagonist_model_hash_ = 0u;
@@ -1323,6 +1321,34 @@ vise::NativeHandle Trainer::get_player_vehicle(vise::NativeHandle ped) const noe
 vise::NativeHandle Trainer::get_move_target(vise::NativeHandle ped) const noexcept {
     const auto veh = get_player_vehicle(ped);
     return veh.valid() ? veh : ped;
+}
+
+static std::filesystem::path startup_resources() {
+    wchar_t path[32768]{};
+    const auto n = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
+    return n && n < 32768 ? std::filesystem::path(path) : std::filesystem::path{};
+}
+
+// Only an explicitly verified startup session may enable the legacy light correction.
+// The ABI 0 path does not supply this variable. No probing or guessed identities.
+static const std::vector<uint64_t>& corona_models() {
+    static const auto hashes = [] {
+        std::vector<uint64_t> result;
+        const auto resources = startup_resources();
+        if (resources.empty()) return result;
+        wchar_t local[32768]{};
+        const auto n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 32768);
+        if (!n || n >= 32768) return result;
+        const auto index = forge_index::load(local, resources);
+        bool verified = false;
+        if (index.status != forge_index::Status::ready ||
+            index.source != forge_index::Source::current ||
+            forge_index::startup_differs(resources, index.packages, &verified) || !verified) return result;
+        for (const auto& pkg : index.packages)
+            if (pkg.hash && !find_catalog_vehicle_by_hash(pkg.hash)) result.push_back(pkg.hash);
+        return result;
+    }();
+    return hashes;
 }
 
 void Trainer::on_script_tick(double dt_seconds) {
@@ -1616,25 +1642,15 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     advance_teleport(ped, dt);
-    if (addon_delete_until_ > 0.0) {
-        const auto h = addon_handle_;
-        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
-            remove_spawned_vehicle_blip(h);
-            tracker_strip_queue_.remove(h);
-            if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
-            if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
-            addon_handle_ = {};
-            addon_hash_ = 0u;
-            addon_delete_until_ = 0.0;
-            notify("Add-on removal confirmed");
-        } else if (uptime_seconds_ >= addon_delete_until_) {
-            addon_delete_until_ = 0.0;
-            notify("Deletion not confirmed. Vehicle still exists.");
-        }
-    }
+    if (addon_.pending()) update_addon_removal(false);
     advance_protag_bring(ped);
     advance_live_dress_cleanup(ped);
     advance_vehicle_spawn(ped, dt);
+    static ULONGLONG next_corona_sweep = 0;
+    if (GetTickCount64() >= next_corona_sweep) {
+        scarlett::suppress_addon_coronas(corona_models());
+        next_corona_sweep = GetTickCount64() + 32;
+    }
     advance_tracker_strip_jobs(dt);
     advance_weapon_acquire(ped, dt);
     advance_object_spawn(ped, dt);
@@ -5858,6 +5874,45 @@ void Trainer::begin_vehicle_spawn(const std::string& model_name, const std::stri
     begin_vehicle_spawn_by_hash(mhash, model_name, display_name, std::move(preset), false, factory_preset);
 }
 
+void Trainer::update_addon_removal(bool request) {
+    const auto h = addon_.handle;
+    const auto result = request
+        ? addon_.request(inv_, uptime_seconds_, pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active)
+        : addon_.poll(inv_, uptime_seconds_);
+    using Result = TrackedAddon::Result;
+    switch (result) {
+    case Result::NoMatch: notify("No matching add-on entity"); break;
+    case Result::Occupied: notify("Vehicle occupied"); break;
+    case Result::NotOwned: notify("Removal refused: current script does not own this add-on"); break;
+    case Result::Busy: notify("Vehicle operation pending"); break;
+    case Result::Unavailable: notify("Cannot verify add-on removal. Try again later."); break;
+    case Result::Requested: notify("Removal requested"); break;
+    case Result::Pending: break;
+    case Result::TimedOut: notify("Deletion not confirmed. Select Delete last add-on to retry."); break;
+    case Result::Confirmed:
+        remove_spawned_vehicle_blip(h);
+        tracker_strip_queue_.remove(h);
+        if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
+        if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
+        notify("Add-on removal confirmed");
+        break;
+    }
+}
+
+bool Trainer::can_start_vehicle_spawn(bool is_addon) {
+    if (addon_.pending() || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+        notify("Vehicle operation pending");
+        return false;
+    }
+    // Recheck a timed-out request without issuing another delete. Only a new
+    // add-on would overwrite the handle we still need to verify.
+    if (is_addon && addon_.unresolved()) {
+        update_addon_removal(/*request=*/false);
+        return !addon_.unresolved();
+    }
+    return true;
+}
+
 void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                           const std::string& display_name,
                                           std::optional<VehiclePreset> preset,
@@ -5872,10 +5927,7 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
         notify("Vehicle spawner unavailable (game image not ready)");
         return;
     }
-    if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
-        notify("Vehicle operation pending");
-        return;
-    }
+    if (!can_start_vehicle_spawn(addon_seat.has_value())) return;
 
     const auto ped = get_player_ped();
     if (!ped.valid()) {
@@ -6021,7 +6073,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
     auto cleanup_previous = [&](vise::NativeHandle active_veh_after) {
         const auto previous = pending_spawn_.previous_vehicle;
-        if (previous.valid() &&
+        if (previous.valid() && !handles_equal(previous, addon_.handle) &&
             !handles_equal(previous, pending_spawn_.result_vehicle) &&
             !handles_equal(previous, active_veh_after) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, previous)) {
@@ -6186,8 +6238,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
 
         if (delete_prev) pending_spawn_.previous_vehicle = last_spawned_veh_;
         if (pending_spawn_.addon_seat.has_value()) {
-            addon_handle_ = found;
-            addon_hash_ = pending_spawn_.model_hash;
+            addon_ = TrackedAddon{found, pending_spawn_.model_hash};
         }
         last_spawned_veh_ = found;
         if (remove_trackers || unlock_spawn) {
@@ -12663,7 +12714,7 @@ MenuPage Trainer::build_vehicle_page() {
                 if (!ped.valid()) { notify("Local player not ready"); return; }
                 const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
                 vise::NativeHandle veh{};
-                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh, addon_handle_, addon_hash_)) {
+                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh, addon_.handle, addon_.model)) {
                     notify("No empty vehicle within 75m");
                     return;
                 }
@@ -13801,6 +13852,7 @@ void Trainer::ensure_installed_addons_loaded() {
 
 void Trainer::reload_installed_addons() {
     installed_addons_.clear();
+    addon_status_ = forge_index::Status::missing;
     installed_addons_loaded_ = true;
     wchar_t* local_app_data = nullptr;
     std::size_t len = 0;
@@ -13813,9 +13865,11 @@ void Trainer::reload_installed_addons() {
     }
     const std::filesystem::path root{local_app_data};
     std::free(local_app_data);
-    installed_addons_ = forge_index::load_index(root, [](std::string_view s) {
-        return natives::model_hash64(std::string(s).c_str());
-    });
+    auto snapshot = forge_index::load(root, startup_resources());
+    addon_status_ = snapshot.status;
+    addon_source_ = snapshot.source;
+    installed_addons_ = std::move(snapshot.packages);
+    forge_index::normalize_addons(installed_addons_);
 }
 
 MenuPage Trainer::build_vehicle_spawner_page() {
@@ -13839,6 +13893,40 @@ MenuPage Trainer::build_vehicle_spawner_page() {
     ensure_installed_addons_loaded();
     const std::vector<forge_index::AddonPackage> packages = installed_addons_;
     p.rows.push_back(make_section("INSTALLED ADD-ONS (" + std::to_string(packages.size()) + ")"));
+    const auto explain = [&](const char* label, const char* recovery) {
+        p.rows.push_back(make_action(label, recovery, {}, "INFO"));
+    };
+    using forge_index::Status;
+    switch (addon_status_) {
+    case Status::missing:
+        explain("Add-on list missing",
+                "Check the runner profile in Vehicle Forge. Close the runner, rebuild startup and restart.");
+        break;
+    case Status::unreadable:
+        explain("Cannot read add-on list",
+                addon_source_ == forge_index::Source::legacy
+                    ? "Check read access to VehicleSDKStudio/addons.tsv in the legacy profile, then restart."
+                    : "Check read access to VehicleForge/addons.tsv in this runner profile, then restart.");
+        break;
+    case Status::empty:
+        explain("Add-on list empty",
+                "Install a vehicle in Vehicle Forge, then rebuild startup with the runner closed and restart.");
+        break;
+    case Status::invalid:
+        explain("Invalid add-on list",
+                "No valid entries. Check installed packages in Vehicle Forge, then rebuild startup and restart.");
+        break;
+    case Status::partial:
+        explain("Some add-ons skipped",
+                "Some entries are invalid. Check the packages in Vehicle Forge, rebuild startup and restart.");
+        break;
+    case Status::mismatch:
+        explain("Add-on list out of date",
+                "The list differs from the startup session. Close the runner, rebuild startup in Vehicle Forge and restart.");
+        break;
+    case Status::ready:
+        break;
+    }
     if (!packages.empty()) {
         if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
             p.rows.push_back(make_action("Test airfield", "Private session only", [this] {
@@ -13883,7 +13971,7 @@ MenuPage Trainer::build_vehicle_spawner_page() {
                         const auto ped = get_player_ped();
                         if (!inv_.ready() || !ped.valid()) return;
                         const auto h = get_player_vehicle(ped);
-                        if (!h.valid() || !handles_equal(h, addon_handle_)) return;
+                        if (!h.valid() || !handles_equal(h, addon_.handle)) return;
                         auto report = [&](const std::string& label, vise::Vec3 world) {
                             const auto v = inv_.call<vise::Vec3>(0xD3651963B68394E5ULL, h, world);
                             notify(label + " " + std::to_string(v.x) + " " + std::to_string(v.y) + " " + std::to_string(v.z));
@@ -13910,36 +13998,7 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         }
         p.rows.push_back(make_action("Delete last add-on", "Exit the vehicle first.", [this] {
             enqueue([this] {
-                const auto h = addon_handle_;
-                if (!inv_.ready() || !h.valid() ||
-                    !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h) ||
-                    inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, h) != addon_hash_) {
-                    notify("No matching add-on entity");
-                    return;
-                }
-                for (int32_t seat = -1; seat <= 14; ++seat) {
-                    const auto ped = inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, h, seat);
-                    if (ped.valid()) {
-                        notify("Vehicle occupied");
-                        return;
-                    }
-                }
-                if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
-                    notify("Vehicle operation pending");
-                    return;
-                }
-                // Same owner check used by native vehicle destruction. Never take
-                // another script's entity just to satisfy a removal request.
-                constexpr uint64_t belongs_to_script = 0x341ECCCD9DD4E67FULL;
-                if (!inv_.call<bool>(belongs_to_script, h)) {
-                    notify("Removal refused: current script does not own this add-on");
-                    return;
-                }
-                // The native clears its input even on rejection. Retain the
-                // original handle for the existing deferred existence check.
-                natives::delete_entity_safe(inv_, h);
-                addon_delete_until_ = uptime_seconds_ + 5.0;
-                notify("Removal requested");
+                update_addon_removal(true);
             });
         }));
     }

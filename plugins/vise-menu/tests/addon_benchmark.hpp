@@ -97,6 +97,7 @@ inline int benchmark_addons(std::string_view mode) {
         // The first built-in submenu follows the entire installed section.
         if (row->kind == RowKind::Submenu && row->target_menu == "veh_favorites") return 0;
         if (row->kind != RowKind::Action) return EXIT_FAILURE;
+        if (row->label == "Refresh Installed Add-ons" && row->on_activate) continue;
         if (row->right_text == "INFO" && !row->on_activate) {
             std::printf("INFO %s\n", row->label.c_str());
         } else if (row->label == "Delete last add-on" && row->on_activate) {

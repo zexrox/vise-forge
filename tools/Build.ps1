@@ -7,7 +7,7 @@ try {
     $profileDir = & ./tools/Prepare-Profiles.ps1 -Source $Source -Optional
     $hasProfiles = [bool]$profileDir
     if (!$profileDir) { $profileDir = Join-Path $env:LOCALAPPDATA 'ViseForge/profiles' }
-    cmake -S . -B $Build -A x64 "-DVISE_PROFILE_INPUT:PATH=$profileDir" -DVISE_BUILD_CORE=ON -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_PLUGINS=ON -DVISE_BUILD_MENU_PLUGIN=ON -DVISE_BUILD_MNK_PLUGIN=ON -DVISE_BUILD_VFS_PLUGIN=ON
+    cmake -S . -B $Build -A x64 "-DVISE_PROFILE_INPUT:PATH=$profileDir" -DVISE_BUILD_CORE=ON -DVISE_BUILD_HOSTS=ON -DVISE_BUILD_ADAPTERS=ON -DVISE_BUILD_PLUGINS=ON -DBUILD_TESTING=ON -DVISE_ENABLE_IMGUI_OVERLAY=ON -DVISE_BUILD_MENU_PLUGIN=ON -DVISE_BUILD_MNK_PLUGIN=ON -DVISE_BUILD_VFS_PLUGIN=ON
     if ($LASTEXITCODE) {throw "CMake configure failed"}
     cmake --build $Build --config Release --parallel 4
     if ($LASTEXITCODE) {throw "Compilation failed"}

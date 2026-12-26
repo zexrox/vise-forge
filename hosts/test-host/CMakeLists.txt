@@ -29,7 +29,7 @@ if(BUILD_TESTING)
     set_tests_properties(vise.offline.core.scanner PROPERTIES TIMEOUT 15)
 
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/profile_fixture_config.hpp"
-        CONTENT "#pragma once\nconstexpr auto sample_profile_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/1.0.2.1.json)vise\";\n")
+        CONTENT "#pragma once\nconstexpr auto sample_profile_path = u8R\"vise(${VISE_PROFILE_INPUT}/1.0.2.1.json)vise\";\n")
 
     add_executable(vise_profile_tests profile_tests.cpp)
     target_include_directories(vise_profile_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
@@ -64,7 +64,7 @@ if(BUILD_TESTING)
     set_tests_properties(vise.offline.core.shop_catalog PROPERTIES TIMEOUT 15)
 
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/native_map_fixture_config.hpp"
-        CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json)vise\";\n")
+        CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${VISE_PROFILE_INPUT}/natives.1.0.2.1.json)vise\";\n")
 
     add_executable(vise_native_tracer_tests native_tracer_tests.cpp)
     target_link_libraries(vise_native_tracer_tests PRIVATE vise::offline_core)

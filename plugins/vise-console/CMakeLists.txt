@@ -29,5 +29,5 @@ if(BUILD_TESTING)
     console_target(vise_console_tests)
     target_link_libraries(vise_console_tests PRIVATE vise_console_engine)
     add_test(NAME vise.offline.console_unit COMMAND vise_console_tests
-        "${PROJECT_SOURCE_DIR}/profiles/1.0.2.1.json")
+        "${VISE_PROFILE_INPUT}/1.0.2.1.json")
 endif()

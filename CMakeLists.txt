@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(VISE VERSION 0.1.0 LANGUAGES C CXX)
+set(VISE_PROFILE_INPUT "${PROJECT_SOURCE_DIR}/profiles" CACHE PATH "Local authorized VISE test profiles")
 
 # Embedded in the runtime and compared with GitHub releases/latest.
 # Release builds pass -DVISE_RELEASE_VERSION=<tag without a leading v>.
