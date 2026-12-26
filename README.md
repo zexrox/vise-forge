@@ -2,26 +2,26 @@
 
 ![Vise Forge](https://raw.githubusercontent.com/zexrox/vise-forge/b8b22c12710a698cc28fae539cdcd3eb29322183/assets/branding/banner.svg)
 
-**Source-only Developer Preview · v0.1.0-dev.1 · Windows x64 · [MIT](LICENSE)**
+**Local candidate · 0.9.10-forge.1 · Windows x64 · [MIT](LICENSE)**
 
-[Build](docs/BUILD.md) · [Startup contract](docs/ARCHITECTURE.md) · [Integration](docs/GETTING_STARTED.md) · [Contribute](CONTRIBUTING.md)
+[Build](docs/BUILD.md) · [Startup contract](docs/FORGE_ARCHITECTURE.md) · [Integration](docs/GETTING_STARTED.md) · [Contribute](CONTRIBUTING.md)
 
 [Roadmap](ROADMAP.md) · [Issues](https://github.com/zexrox/vise-forge/issues) · [P0 issues](https://github.com/zexrox/vise-forge/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22priority%3A%20P0%22) · [Good first issues](https://github.com/zexrox/vise-forge/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
 
-The immediate roadmap focuses on essential native add-on behavior, reliable runner and title compatibility, and a simpler setup and add-on workflow for players. GTA V conversion and additional import formats are P2 in Vehicle Forge.
+[Integration notes](docs/FORGE_RUNTIME.md) · [Upstream architecture](docs/architecture.md)
 
-Vise Forge connects installed [Vehicle Forge](https://github.com/zexrox/vehicle-forge) packages to an in-game add-on menu. The core coordinates startup with an optional host adapter. The menu reads local vehicle identities, requests models and tracks the vehicles it creates.
+Vehicle Forge prepares a private catalogue for the verified original Windows x64 builds of VODKA 0.9.0 and LARP More Better 0.8.1. On title 1.0.2.1 the Forge VFS reads the stock changeset through the game's device, applies the supplemental declarations and mounts the resulting document for that session. These profiles use ABI 0 and need no exported XML. The [adapter contract](docs/FORGE_ARCHITECTURE.md) remains available for earlier paired hosts.
 
-The default `vise-forge` branch contains this implementation. Build it locally using the [Vise Forge build guide](docs/BUILD.md). [Upstream VISE downloads](https://github.com/letilav0/VISE/releases) and upstream compatibility information apply to letilav0's VISE. For this fork, use the [Vise Forge compatibility notes](docs/RELEASE.md).
+This is a local integration candidate. The original VISE 0.9.10 bundle is incompatible with this workflow. Use a matching Vehicle Forge manifest. No public binary download has been verified.
 
 ![Vise Forge menu rendered by the offline C++ preview fixture](assets/branding/menu.png)
 
 
-Prepare the [five local native inputs](docs/EXTERNAL_NATIVE_INPUTS.md) before running CMake. The source repository keeps those headers external.
+Prepare the [five local native inputs](docs/EXTERNAL_NATIVE_INPUTS.md) before running CMake. They are absent from this source tree. The integrated upstream Git history includes the original inputs.
 
 ## Vehicle lighting preview
 
-Hazards now address both native indicator groups in one script tick. For verified Vehicle Forge sessions on title 1.0.2.1, the menu suppresses donor light sprites on registered imports while retaining projected beams. This requires the updated menu. No diagnostic runner or global rendering filter is needed.
+Hazards now address both native indicator groups in one script tick. For verified adapter sessions with a matching startup resource manifest on title 1.0.2.1, the menu suppresses donor light sprites on registered imports while retaining projected beams. This requires the updated menu. No diagnostic runner or global rendering filter is needed.
 
 [Update the paired components](docs/LIGHTING.md) before testing. Brake-responsive imported surfaces and full model unloading remain unverified. Repeated stock spawns can time out or fault ([#13](https://github.com/zexrox/vise-forge/issues/13)).
 
@@ -37,7 +37,7 @@ The default test run reports the portable subset. The [full suite](docs/BUILD.md
 
 ## Origin
 
-Vise Forge is a GitHub fork of [VISE](https://github.com/letilav0/VISE), derived from commit `764aecefc931fa30550fa62450709a759dd66bb7`. The `vise-forge` branch contains the maintained source-only Developer Preview and keeps third-party native mappings and catalogs as external inputs. See the [upstream MIT license](LICENSE.upstream), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY_NOTICES.md). This community project is independent of the upstream maintainers, Rockstar Games and Take-Two Interactive.
+Vise Forge is a GitHub fork of [VISE](https://github.com/letilav0/VISE), derived from commit `764aecefc931fa30550fa62450709a759dd66bb7`. This integration uses the official v0.9.10 tag and retains separate third-party input checks. See the [upstream MIT license](LICENSE.upstream), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY_NOTICES.md). This community project is independent of the upstream maintainers, Rockstar Games and Take-Two Interactive.
 
 Report reproducible issues with the [diagnostic checklist](CONTRIBUTING.md). Keep game files, private assets and raw logs local.
 

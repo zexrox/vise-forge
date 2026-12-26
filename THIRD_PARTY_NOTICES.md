@@ -27,3 +27,7 @@ or binaries needs its own rights basis. Build-specific observations and native
 inspection code have separate provenance from the imported names.
 
 The explosion-tag and small object compatibility headers are kept under the VISE upstream MIT notice. They describe numeric enum and engine-interface observations along with VISE lookup code. The externally supplied ped catalog used by the object helper keeps its separate Kerosene attribution. The broader vehicle and landmark catalogs remain local build inputs alongside the generated native mapping, ped and wardrobe headers.
+
+## 0.9.10 integration
+
+The upstream parent is 331c34c436040ece900668ce9da5e3d89cd6210f. Keep both project MIT notices, the [ViceHook notice](docs/licenses/vicehook.txt), the Kerosene notice and the ImGui license from the actual configured dependency. Luau and optional test plugins are excluded from the six-component candidate. Do not equate public availability with permission to redistribute data or generated bindings. The five materialized headers and two game profiles remain outside the checked-out source tree. The upstream parent contains historical blobs and the local candidate includes the two profiles and compiled code. Review those rights and third-party material throughout the reachable history before publishing either the branch or a binary.

@@ -1,4 +1,8 @@
-# Developer review 0.1.0-dev.1
+# Vise Forge candidate
+
+[Current runtime and validation](FORGE_RUNTIME.md). VODKA 0.9.0 and LMB 0.8.1 have passed local six-vehicle gameplay with the 0.9.10-based fork on original ABI 0 executables. No public acquisition or other host is certified by these tests.
+
+## Historical developer review 0.1.0-dev.1
 
 | Runner | Historical private gameplay | Developer Preview status | Current source build evidence |
 | --- | --- | --- | --- |

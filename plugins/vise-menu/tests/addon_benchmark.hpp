@@ -97,13 +97,13 @@ inline int benchmark_addons(std::string_view mode) {
         // The first built-in submenu follows the entire installed section.
         if (row->kind == RowKind::Submenu && row->target_menu == "veh_favorites") return 0;
         if (row->kind != RowKind::Action) return EXIT_FAILURE;
-        if (row->label == "Refresh Installed Add-ons" && row->on_activate) continue;
+        if (row->label == "Refresh Installed Add-ons" && row->on_activate) return 0;
         if (row->right_text == "INFO" && !row->on_activate) {
             std::printf("INFO %s\n", row->label.c_str());
         } else if (row->label == "Delete last add-on" && row->on_activate) {
             std::puts("DELETE");
-        } else if (row->description.starts_with("bench_") && row->on_activate) {
-            std::printf("%s\t%s\n", row->description.c_str(), row->label.c_str());
+        } else if (row->right_text.starts_with("bench_") && row->on_activate) {
+            std::printf("%s\t%s\n", row->right_text.c_str(), row->label.c_str());
         } else {
             return EXIT_FAILURE;
         }

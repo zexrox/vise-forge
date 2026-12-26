@@ -22,7 +22,7 @@ In Vehicle Forge, open **Settings → Runner profiles and compatibility** and se
 If the host reports a [dispatcher result](../adapters/startup/dispatcher.hpp), check what happened at startup.
 
 - `unavailable` means the core or its `vise_core_notify_phase2_v1` export was missing. Check the loaded core against the approved set.
-- Report `wrong_thread`, `duplicate` or `declined` to the adapter maintainer. The host must notify once on the title owner thread [before changeset jobs](ARCHITECTURE.md). Never retry a missed notification in the same session.
+- Report `wrong_thread`, `duplicate` or `declined` to the adapter maintainer. The host must notify once on the title owner thread [before changeset jobs](FORGE_ARCHITECTURE.md). Never retry a missed notification in the same session.
 - `notified` confirms only that the core accepted the callback. Check resource mounting and vehicle registration separately.
 
 ## Trace a missing vehicle
