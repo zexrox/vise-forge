@@ -1,20 +1,45 @@
 #pragma once
 
-#include "addon_removal.hpp"
+#include "addon_index.hpp"
+#include "anim_player.hpp"
+#include "custom_anim_catalog.hpp"
+#include "criminal_profile.hpp"
+#include "criminal_record_logic.hpp"
 #include "explosion_catalog.hpp"
+#include "fast_run_hooks.hpp"
+#include "freecam_photo.hpp"
+#include "garage_store.hpp"
 #include "input_nav.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
 #include "menu_settings.hpp"
+#include "save_protection.hpp"
 #include "menu_ui.hpp"
+#include "mission_replay.hpp"
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
+#include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
+#include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
+#include "prop_sets.hpp"
+#include "protagonist_stats.hpp"
+#include "relationship_logic.hpp"
+#include "sandbox_toys.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
+#include "tick_poll_guards.hpp"
+#include "hid_gamepad.hpp"
+#include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
+#include "vehicle_spawn_timing.hpp"
+#include "vehicle_tracker_logic.hpp"
+#include "vehicle_handling.hpp"
+#include "hover_preview.hpp"
 #include "wardrobe_catalog_data.hpp"
+#include "wardrobe_random.hpp"
+#include "world_chaos_logic.hpp"
+#include "animal_controls_logic.hpp"
 
 #include <vise.hpp>
 
@@ -25,19 +50,20 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
-namespace forge_index { struct Snapshot; }
-
 namespace vise_menu {
 
-// Vehicle Cannon launch pose. Spawn is always in front of the ped along the
-// gameplay-camera yaw, never on the camera ray between an over-the-shoulder
-// camera and the ped's back.
+// Vehicle Cannon launch pose. Spawn sits along the camera aim ray relative to
+// camera height and upward aim pitch, with ground clearance so low cameras do
+// not clip hulls into the road. A ray hit pulls the shell back so it does not
+// embed in a wall, and a blocked muzzle lifts it instead of stacking hulls on Jason.
 struct VehicleCannonLaunch {
     vise::Vec3 spawn_pos{};
     vise::Vec3 launch_dir{};
@@ -45,20 +71,28 @@ struct VehicleCannonLaunch {
 };
 
 [[nodiscard]] inline VehicleCannonLaunch compute_vehicle_cannon_launch(
-    vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad) noexcept {
-    constexpr float kAheadOfPed = 8.0f;
-    constexpr float kPastPedOnCamRay = 7.5f;
-    constexpr float kLift = 0.6f;
+    vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad,
+    float obstacle_dist = -1.0f) noexcept {
+    constexpr float kAheadOfPed = 10.0f;
+    constexpr float kMinGroundLift = 1.0f;
+    constexpr float kHullClear = 4.5f;
+    constexpr float kMinAhead = 6.0f;
+    constexpr float kClearanceLift = 3.5f;
+    constexpr float kMaxUpPitchRad = 1.22f; // ~70 deg max upward pitch
 
     const float yaw = std::isfinite(cam_rot_rad.z) ? cam_rot_rad.z : 0.0f;
     const float hx = -std::sin(yaw);
     const float hy = std::cos(yaw);
 
-    const float cx = std::cos(std::isfinite(cam_rot_rad.x) ? cam_rot_rad.x : 0.0f);
+    // Downward aim flattens to horizontal so shells never drive into the ped;
+    // upward aim raises both spawn height and launch trajectory along the camera ray.
+    const float raw_pitch = std::isfinite(cam_rot_rad.x) ? cam_rot_rad.x : 0.0f;
+    const float pitch = std::clamp(raw_pitch, 0.0f, kMaxUpPitchRad);
+    const float cx = std::cos(pitch);
     vise::Vec3 aim{
         hx * cx,
         hy * cx,
-        std::sin(std::isfinite(cam_rot_rad.x) ? cam_rot_rad.x : 0.0f),
+        std::sin(pitch),
     };
     const float aim_len = std::sqrt(aim.x * aim.x + aim.y * aim.y + aim.z * aim.z);
     if (aim_len > 1.0e-4f) {
@@ -68,50 +102,90 @@ struct VehicleCannonLaunch {
     } else {
         aim = {hx, hy, 0.0f};
     }
-    // A downward aim drives the shell into the ped. Keep the horizontal launch.
-    if (aim.z < 0.0f) {
-        aim.z = 0.0f;
-        const float hlen = std::sqrt(aim.x * aim.x + aim.y * aim.y);
-        if (hlen > 1.0e-4f) {
-            aim.x /= hlen;
-            aim.y /= hlen;
-        } else {
-            aim = {hx, hy, 0.0f};
-        }
-    }
 
-    const float cam_dx = ped_pos.x - cam_pos.x;
-    const float cam_dy = ped_pos.y - cam_pos.y;
-    const float cam_dist = std::sqrt(cam_dx * cam_dx + cam_dy * cam_dy);
-    const float travel = cam_dist + kPastPedOnCamRay;
-    const vise::Vec3 on_ray{
-        cam_pos.x + aim.x * travel,
-        cam_pos.y + aim.y * travel,
-        cam_pos.z + aim.z * travel,
-    };
-    const float ahead = (on_ray.x - ped_pos.x) * hx + (on_ray.y - ped_pos.y) * hy;
+    const bool cam_finite =
+        std::isfinite(cam_pos.x) && std::isfinite(cam_pos.y) && std::isfinite(cam_pos.z);
+    const float min_z = ped_pos.z + kMinGroundLift;
 
     VehicleCannonLaunch out{};
-    if (std::isfinite(cam_dist) && ahead >= kAheadOfPed) {
-        out.spawn_pos = {on_ray.x, on_ray.y, std::max(on_ray.z, ped_pos.z + kLift)};
+    if (cam_finite) {
+        const float cam_to_ped_ahead =
+            (ped_pos.x - cam_pos.x) * hx + (ped_pos.y - cam_pos.y) * hy;
+        const float travel = std::max(0.0f, cam_to_ped_ahead) + kAheadOfPed;
+        const vise::Vec3 on_ray{
+            cam_pos.x + aim.x * travel,
+            cam_pos.y + aim.y * travel,
+            cam_pos.z + aim.z * travel,
+        };
+        const float ahead = (on_ray.x - ped_pos.x) * hx + (on_ray.y - ped_pos.y) * hy;
+        const float ray_z = std::max(on_ray.z, min_z);
+        const float above = ray_z - ped_pos.z;
+        if (ahead >= kMinAhead || above >= kClearanceLift) {
+            out.spawn_pos = {on_ray.x, on_ray.y, ray_z};
+        } else {
+            out.spawn_pos = {
+                ped_pos.x + hx * kAheadOfPed,
+                ped_pos.y + hy * kAheadOfPed,
+                std::max(min_z, cam_pos.z + aim.z * kAheadOfPed),
+            };
+        }
     } else {
         out.spawn_pos = {
             ped_pos.x + hx * kAheadOfPed,
             ped_pos.y + hy * kAheadOfPed,
-            ped_pos.z + kLift,
+            std::max(min_z, ped_pos.z + kMinGroundLift + aim.z * kAheadOfPed),
         };
     }
     out.launch_dir = aim;
     out.heading_rad = std::atan2(-hx, hy);
+
+    // obstacle_dist is metres from the camera along the aim. Pull the spawn
+    // back to hull-clear of that hit. If that point is still on the ped, lift
+    // over them and clip XY so the shell stays in front of the wall.
+    if (cam_finite && std::isfinite(obstacle_dist) && obstacle_dist > 1.0f) {
+        const float safe_along = std::max(0.75f, obstacle_dist - kHullClear);
+        const auto along_from_cam = [&](vise::Vec3 p) noexcept {
+            return (p.x - cam_pos.x) * aim.x +
+                   (p.y - cam_pos.y) * aim.y +
+                   (p.z - cam_pos.z) * aim.z;
+        };
+        if (along_from_cam(out.spawn_pos) > safe_along) {
+            const vise::Vec3 pulled{
+                cam_pos.x + aim.x * safe_along,
+                cam_pos.y + aim.y * safe_along,
+                std::max(cam_pos.z + aim.z * safe_along, min_z),
+            };
+            const float pulled_ahead =
+                (pulled.x - ped_pos.x) * hx + (pulled.y - ped_pos.y) * hy;
+            if (pulled_ahead >= kMinAhead || (pulled.z - ped_pos.z) >= kClearanceLift) {
+                out.spawn_pos = pulled;
+            } else {
+                const vise::Vec3 high{
+                    ped_pos.x + hx * kMinAhead,
+                    ped_pos.y + hy * kMinAhead,
+                    std::max(ped_pos.z + kClearanceLift, cam_pos.z + aim.z * kMinAhead),
+                };
+                if (along_from_cam(high) > safe_along) {
+                    out.spawn_pos = {
+                        cam_pos.x + aim.x * safe_along,
+                        cam_pos.y + aim.y * safe_along,
+                        high.z,
+                    };
+                } else {
+                    out.spawn_pos = high;
+                }
+            }
+        }
+    }
     return out;
 }
 
 inline constexpr float kMinSafeTimeScale     = 0.05f; // Never pass 0.0f (locks g_TimeScaleLocked @ 0x098F8278)
 inline constexpr float kMaxSafeTimeScale     = 1.0f;
-inline constexpr float kMinFreecamFovDeg     = 20.0f;
-inline constexpr float kMaxFreecamFovDeg     = 110.0f;
-inline constexpr float kMinFreecamSpeedMult  = 0.25f;
-inline constexpr float kMaxFreecamSpeedMult  = 5.0f;
+inline constexpr float kMinFreecamFovDeg     = kFreecamFovMinDeg;
+inline constexpr float kMaxFreecamFovDeg     = kFreecamFovMaxDeg;
+inline constexpr float kMinFreecamSpeedMult  = kFreecamSpeedMultMin;
+inline constexpr float kMaxFreecamSpeedMult  = kFreecamSpeedMultMax;
 inline constexpr float kMinFirstPersonFovDeg = 50.0f;
 inline constexpr float kMaxFirstPersonFovDeg = 110.0f;
 inline constexpr float kMinFirstPersonForwardOffset = -0.20f;
@@ -434,12 +508,21 @@ struct LiveDiagnosticsSnapshot {
     int wanted_level = 0;
     uint32_t radio_station_hash = 0u;
     std::size_t active_luau_scripts = 0u;
+    std::size_t active_luau_limit = kLuauActiveScriptLimit;
     std::string zone_name;          // Live Leonida region / area name
     uint32_t street_hash = 0u;      // Live PATH::GET_STREET_NAME_AT_COORD street hash
     uint32_t crossing_hash = 0u;    // Live PATH::GET_STREET_NAME_AT_COORD crossing hash
     bool on_road = false;           // Live PATH::IS_POINT_ON_ROAD
     float road_speed_limit_mph = -1.0f; // Live PATH::_GET_ROAD_NODE_SPEED_LIMIT (MPH, < 0 unavailable)
+    GamepadKind active_gamepad_kind = GamepadKind::None;
+    GamepadBackend active_gamepad_backend = GamepadBackend::None;
+    std::string active_gamepad_name;
+    int64_t wallet_cash = -1;       // Live VISE::_ADD_CASH(wallet, 0) balance (< 0 unavailable)
+    int64_t bank_cash = -1;         // Live VISE::_ADD_CASH(bank, 0) balance (< 0 unavailable)
+    int64_t stash_cash = -1;        // Live VISE::_ADD_CASH(stash, 0) balance (< 0 unavailable)
 };
+
+struct TrainerRuntimeExt;
 
 // Clean-room GTA VI 1.0.2.1 trainer engine.
 // All native invocations happen strictly inside on_script_tick() / shutdown_restore()
@@ -460,6 +543,7 @@ public:
 
     // Must run strictly on VISE's game script thread.
     void on_script_tick(double dt_seconds);
+    void warn_if_waiting_for_script();
 
     // Restores temporary player/entity/world states cleanly on unload.
     void shutdown_restore();
@@ -487,8 +571,33 @@ public:
     [[nodiscard]] QuickHotkeyBindings quick_hotkeys() const;
     void set_quick_hotkeys(const QuickHotkeyBindings& bindings);
 
+    // Row key bindings (issue #219): a key or Ctrl/Alt/Shift chord runs any
+    // action or toggle row. Off and empty by default; stored in
+    // vise-menu-settings.json. The overlay thread fires them (see plugin_entry).
+    [[nodiscard]] RowKeyBindingSet row_key_bindings() const;
+    [[nodiscard]] std::uint64_t row_key_bindings_revision() const noexcept;
+    void set_row_key_bindings_enabled(bool enabled);
+    // Checks conflicts (menu key, Quick Hotkeys, other rows), then stores or refuses.
+    RowBindCheck bind_row_key(const std::string& row_id, const std::string& label, const KeyChord& chord);
+    bool clear_row_key_binding(const std::string& row_id);
+    void cycle_row_key_binding_condition(const std::string& row_id);
+    void clear_all_row_key_bindings();
+    [[nodiscard]] bool is_game_foreground() const noexcept;
+
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
+    [[nodiscard]] bool game_paused() const noexcept;
+    void resume_game() noexcept;
+    // Overlay thread publishes the page currently on screen. The script thread
+    // uses it to skip story-node polling on every other menu.
+    void set_open_menu_page(std::string_view page_id);
+    void set_hover_preview_selection(HoverPreviewSelection selection);
+    void note_dev_state_requested() noexcept;
+    [[nodiscard]] std::string dev_state_json() const;
+    void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
+    [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
+    [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept;
+    [[nodiscard]] std::string active_controller_diag_text() const;
     [[nodiscard]] bool is_menu_search_active() const noexcept;
     [[nodiscard]] bool is_freecam_active() const noexcept;
     [[nodiscard]] bool is_first_person_active() const noexcept;
@@ -508,6 +617,9 @@ public:
     void reset_settings_to_defaults();
     void set_menu_settings(const MenuSettings& settings);
     [[nodiscard]] MenuSettings menu_settings() const;
+    // [vise] update_reminder in vise.ini, applied live through VISE::_SET_UPDATE_REMINDER.
+    [[nodiscard]] bool update_reminder_enabled() const;
+    void set_update_reminder_enabled(bool enabled);
     [[nodiscard]] std::vector<CustomBookmark> custom_bookmarks() const;
 
     void set_saved_locations_file_path(std::filesystem::path path);
@@ -559,7 +671,7 @@ public:
     [[nodiscard]] std::size_t live_object_models_count() const;
 
     // -----------------------------------------------------------------------
-    // Manual Ped Model Changer (Crash-free TLS task-token spawner + 2,319 named peds)
+    // Manual Ped Model Changer (Crash-free TLS task-token spawner + 2,530 named peds)
     // -----------------------------------------------------------------------
     void change_player_model_hash(uint64_t hash64, const std::string& label);
     void change_player_model_name(const std::string& name_or_hex);
@@ -570,6 +682,11 @@ public:
     void bring_nearby_npc(std::size_t idx);
     void heal_nearby_npc(std::size_t idx);
     void spawn_nearby_npc_as_bodyguard(std::size_t idx);
+    void begin_bodyguard_spawn_on_tick(vise::NativeHandle ped, uint64_t model_hash64,
+                                       const std::string& label, vise::NativeHandle source_outfit_ped = {});
+    void spawn_bodyguard_by_hash(uint64_t model_hash64, const std::string& label,
+                                 vise::NativeHandle source_outfit_ped = {});
+    void spawn_bodyguard_by_name(const std::string& raw_input);
     void delete_nearby_npc(std::size_t idx);
     void refresh_live_ped_models();
     void validate_ped_category(std::size_t category_idx);
@@ -577,6 +694,7 @@ public:
     [[nodiscard]] bool ped_show_all_models() const;
     void restore_original_protagonist();
     void restore_protagonist(bool lucia);
+    void restore_character_failsafe();
 
     [[nodiscard]] std::vector<NearbyPedEntry> nearby_npcs_snapshot() const;
     [[nodiscard]] std::vector<LiveModelEntry> live_ped_models_snapshot() const;
@@ -590,6 +708,10 @@ public:
     void set_wardrobe_show_all_genders(bool show_all);
     [[nodiscard]] bool wardrobe_show_all_genders() const;
     [[nodiscard]] bool wardrobe_is_male() const;
+    // Random outfit (idea credit: Menyoo DX12 "Randomize Outfit (Full Reroll)", MIT).
+    void randomize_wardrobe_outfit(uint32_t slot_mask);
+    void set_wardrobe_random_slot_locked(std::size_t slot, bool locked);
+    [[nodiscard]] uint32_t wardrobe_random_lock_mask() const;
 
     void copy_outfit_from_nearest_npc();
     void copy_outfit_from_nearby_npc(std::size_t idx);
@@ -613,6 +735,10 @@ public:
 
     [[nodiscard]] std::vector<LiveOutfitPresetEntry> live_outfit_presets_snapshot() const;
     [[nodiscard]] std::vector<LiveWardrobeItemEntry> live_wardrobe_items_snapshot() const;
+
+    // Live plugin performance profiler snapshot & peak reset.
+    [[nodiscard]] PerfProfilerSnapshot perf_snapshot() const { return perf_profiler_.snapshot(); }
+    void reset_perf_peaks() noexcept { perf_profiler_.reset_peaks(); }
     [[nodiscard]] WardrobeGroomingState wardrobe_state_snapshot() const;
 
     // Core gameplay toggle persistence & Fun Guns helpers.
@@ -620,6 +746,10 @@ public:
     [[nodiscard]] bool save_toggles_enabled() const;
     void set_vehicle_cannon_model_index(int idx);
     [[nodiscard]] int vehicle_cannon_model_index() const;
+    void set_vehicle_cannon_launch_speed(float speed_mps);
+    [[nodiscard]] float vehicle_cannon_launch_speed() const;
+    void set_vehicle_cannon_pitch_lift(float lift_mps);
+    [[nodiscard]] float vehicle_cannon_pitch_lift() const;
 
     // True when a 16-byte script guid is safe to pass to DOES_ENTITY_EXIST.
     // All-ones lanes are the unsettled-entity sentinel: 0x00437490 treats them
@@ -658,7 +788,14 @@ public:
     [[nodiscard]] float carry_throw_speed() const noexcept;
     [[nodiscard]] float carry_hold_distance() const noexcept;
 
+    // Vehicle Handling / Drift / Stance tuning helpers (thread-safe).
+    void reset_vehicle_handling_to_stock();
+    [[nodiscard]] VehicleHandlingTuning vehicle_handling_tuning() const;
+
 private:
+    // Owned here so implicit DLL detach never depends on global destruction order.
+    std::unique_ptr<TrainerRuntimeExt> runtime_ext_;
+
     struct SelfState {
         bool god_mode = false;
         bool infinite_health = false;
@@ -673,11 +810,39 @@ private:
         bool super_jump = false;
         float fast_run_mult = 1.0f;
         bool infinite_stamina = false;
+        bool infinite_focus = false;
         bool never_drown = false;
         bool infinite_breath = false;
+        bool sprint_indoors = false;
+        bool no_restricted_areas = false;
         bool noclip = false;
         float noclip_speed = 35.0f;
+        bool animal_controls = false;
         int cash_bucket = 0; // 0 = Wallet (0x96F2DE61), 1 = Bank (0x545AA73A), 2 = Stash (0xA1768710)
+        int cash_transfer_from = 1; // Transfer Money source bucket (same indices as cash_bucket)
+        int cash_transfer_to = 0;   // Transfer Money destination bucket
+        int64_t cash_transfer_amount = 0; // Typed Transfer Money amount (0 = not set)
+    };
+
+    // Self > Criminal Profile (story temperament). Menu picks plus the script thread's last read.
+    struct CriminalProfileState {
+        int character = 0;   // criminal_profile::kCharacterChoices index (0 = current protagonist)
+        int target_tier = 0; // criminal_profile::Tier index
+        bool lock = false;
+        uint32_t lock_key = 0u;
+        float lock_value = 0.0f;
+        int32_t lock_condition = 0;
+        bool have_read = false; // last read below is valid
+        uint32_t key = 0u;
+        float value = 0.0f;
+        int32_t level = 0;
+        int32_t condition = 0;
+        bool verify_pending = false; // check the delta landed on the next refresh
+        uint32_t verify_key = 0u;
+        float verify_before = 0.0f;
+        float verify_target = 0.0f;
+        double refresh_timer = 0.0;
+        double lock_timer = 0.0;
     };
 
     struct WantedState {
@@ -687,11 +852,14 @@ private:
         bool everyone_ignore = false;
         int wanted_level = 0;
         int max_wanted_level = 6;
+        bool auto_suppress_witness_reports = false;
+        int law_exemption_index = kDefaultLawExemptionIndex;
     };
 
     struct VehicleState {
         bool spawn_inside = true;
         bool unlock_on_spawn = true;
+        bool remove_trackers_on_spawn = false;
         bool delete_previous_spawn = true;
         bool spawn_upgraded = false;
         bool spawn_godmode = false;
@@ -706,13 +874,14 @@ private:
         bool auto_flip = false;
         bool no_gravity = false;
         bool horn_boost = false;
+        bool auto_drive = false;
         bool rainbow_paint = false;
         bool vehicle_invisible = false;
         bool infinite_nitrous = false;
         bool infinite_fuel = false;
         bool handbrake = false;
         bool burnout = false;
-        bool hazards = false; // VEHICLE::_SET_VEHICLE_ALL_LIGHTS_ON (0x330984446DA4D737)
+        bool hazards = false; // both indicators: Trainer::set_hazard_lights
         bool interior_light = false;
         bool siren_on = false;
         bool siren_muted = false;
@@ -731,6 +900,9 @@ private:
         int lights_mode = 2;              // Verified 1.0.2.1 SET_VEHICLE_LIGHTS: 1=Off, 2=On
         float boost_speed = 70.0f;
         float top_speed_mult = 1.0f;
+        VehicleHandlingTuning handling{};
+        StanceApplyResult last_stance_result = StanceApplyResult::NoChange;
+        float last_estimated_top_speed_mps = -1.0f;
         bool engine_on = true;
         bool doors_locked = false;
         int speedometer_mode = 0; // 0 = Off, 1 = KM/H, 2 = MPH
@@ -751,6 +923,8 @@ private:
         bool vehicle_cannon = false;
         bool launch_gun = false;
         int vehicle_cannon_model_idx = 0;
+        float vehicle_cannon_speed_mps = sandbox::kVehicleCannonLaunchSpeedMps;
+        float vehicle_cannon_pitch_lift_mps = sandbox::kVehicleCannonUpArcMps;
         int explosion_type = kExplosionTagDefault; // Verified eExplosionTag range 0..67 (38 = Rocket)
         bool loadout_clear_existing = true;        // Clear existing carry slots before applying a Weapon Loadout preset
     };
@@ -775,6 +949,7 @@ private:
         float water_height_offset = 0.0f;
         float wave_height_scaler = 1.0f;
         bool show_bookmark_blips = false;
+        bool reveal_map = false;
     };
 
     struct CarryState {
@@ -844,13 +1019,14 @@ private:
         float speed_mult = 1.0f; // Photo Mode speed multiplier [0.25x..5.0x]
         float look_speed = 90.0f;
         float fov = 60.0f;
+        float roll_deg = 0.0f;   // Camera roll tilt in degrees [-80..+80]
         float motion_blur = 0.0f;
         float shake_amplitude = 1.0f;
         bool first_person = false;
         int first_person_mode = 0; // 0 = Native (1.0.2.1 Engine), 1 = Scripted Eye Cam
         bool first_person_in_vehicles = false;
         float first_person_fov = 75.0f;
-        float first_person_head_forward = 0.16f;
+        float first_person_head_forward = 0.24f;
         float first_person_head_height = 0.06f;
     };
 
@@ -880,19 +1056,17 @@ private:
     struct MiscState {
         bool hide_hud = false;
         bool hide_minimap = false;
-        bool game_paused = false;
     };
 
     enum class SpawnPhase {
         Idle,
         WaitingModel,
-        WaitingPoolResult,
+        WaitingTaskResult,
         PostProcessing,
     };
 
     struct AsyncVehicleSpawn {
         std::optional<bool> addon_seat;
-        bool addon_area_clear = false;
         SpawnPhase phase = SpawnPhase::Idle;
         std::string model_name;
         std::string display_name;
@@ -900,14 +1074,15 @@ private:
         vise::Vec3 spawn_pos{};
         float spawn_heading = 0.0f;
         vise::NativeHandle owner_ped{};
-        scarlett::VehiclePoolSnapshot pool_before{};
         vise::NativeHandle result_vehicle{};
-        uint32_t request_id = 0xFFFFFFFFu;
         double elapsed_sec = 0.0;
-        double poll_timer_sec = 0.0;
-        double post_elapsed_sec = 0.0;
-        bool seating_sent = false;
+        VehicleSpawnTiming timing{};
+        vise::NativeHandle previous_vehicle{};
+        bool waiting_for_task_token = false;
         std::optional<VehiclePreset> preset_to_apply;
+        uint32_t factory_preset = 0u;
+        int modkit_wait_ticks = 0;
+        std::optional<GarageRestore> garage;
     };
 
     struct AsyncWeaponAcquire {
@@ -918,6 +1093,7 @@ private:
         bool already_owned = false;
         bool quiet_toast = false;
         bool use_give_task = false;
+        bool awaiting_give_submit = false;
         scarlett::AsyncEntityTask give_task{};
         double elapsed_sec = 0.0;
     };
@@ -973,10 +1149,14 @@ private:
         uint64_t model_hash = 0u;
         std::string label;
         vise::Vec3 spawn_pos{};
+        float spawn_heading = 0.0f;
         bool place_on_ground = true;
         bool spawn_frozen = true;
         bool dynamic = false;
+        std::optional<vise::Vec3> rotation;
+        bool collision = true;
         bool use_task_spawner = false;
+        bool abort_notified = false;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
@@ -1003,6 +1183,7 @@ private:
         int32_t target_seat = -2;
         vise::NativeHandle source_outfit_ped{};
         bool copy_outfit = false;
+        bool old_ped_settled = false;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
@@ -1020,6 +1201,32 @@ private:
         uint64_t request_lo = 0u;
         uint32_t request_hi = 0u;
         double elapsed_sec = 0.0;
+    };
+
+    struct PendingLiveDressCleanup {
+        bool active = false;
+        int wait_ticks = 0;
+        vise::NativeHandle expected_ped{};
+        uint32_t item_hash = 0u;
+        std::vector<uint32_t> other_cats;
+    };
+
+    enum class ProtagBringPhase {
+        Idle,
+        PreSwapBring,
+        PostSwapVerify,
+    };
+
+    struct PendingProtagBring {
+        ProtagBringPhase phase = ProtagBringPhase::Idle;
+        int wait_ticks = 0;
+        int ticks_elapsed = 0;
+        vise::NativeHandle target_ped{};
+        uint32_t target_perschar_hash = 0u;
+        vise::Vec3 target_pos{};
+        float target_heading = 0.0f;
+        bool captured_pre_swap = false;
+        std::string target_name;
     };
 
     enum class WardrobeOpPhase {
@@ -1051,20 +1258,22 @@ private:
     enum class CannonVehiclePhase {
         Idle,
         WaitingModel,
+        WaitingTask,
         WaitingSettle,
-        WaitingPoolResult,
     };
 
+    // The async task holder is cannon_spawn_task_, not a field here.
+    // `pending = {}` would drop a pinned holder without unpinning it.
     struct AsyncCannonVehicle {
         CannonVehiclePhase phase = CannonVehiclePhase::Idle;
         uint64_t model_hash = 0u;
         vise::Vec3 spawn_pos{};
         vise::Vec3 launch_dir{};
         float spawn_heading = 0.0f;
-        scarlett::VehiclePoolSnapshot pool_before{};
+        vise::NativeHandle vehicle{};
+        bool made_room = false;
         double elapsed_sec = 0.0;
-        double poll_timer_sec = 0.0;
-        double settle_sec = 0.0;
+        double retry_sec = 0.0;
     };
 
     struct QueuedCannonShot {
@@ -1076,12 +1285,13 @@ private:
     struct CannonImpulse {
         vise::NativeHandle veh{};
         vise::Vec3 velocity{};
-        float heading_rad = 0.0f;
         int ticks_left = 0;
     };
 
     // Internal helpers (thread-safe enqueue + logging/toast).
     void enqueue(std::function<void()> fn);
+    void invoke_extension_item(vise_menu_ext_handle_t handle, std::string label,
+                               std::optional<bool> enabled = std::nullopt);
     void log(vise_log_level_t level, const std::string& msg) const;
     void notify(std::string msg);
 
@@ -1089,9 +1299,11 @@ private:
     [[nodiscard]] vise::NativeHandle get_player_ped() const noexcept;
     [[nodiscard]] vise::NativeHandle get_player_vehicle(vise::NativeHandle ped) const noexcept;
     [[nodiscard]] vise::NativeHandle get_move_target(vise::NativeHandle ped) const noexcept;
-    [[nodiscard]] bool is_game_foreground() const noexcept;
 
     void apply_self_tick(vise::NativeHandle ped, double dt);
+    void apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle, bool noclip, bool freecam);
+    void add_animal_control_rows(MenuPage& page);
+    void refresh_animal_classification(vise::NativeHandle ped);
     void poll_quick_hotkeys();
     void poll_quick_hotkeys_with_state(bool foreground,
                                        bool suppressed,
@@ -1107,10 +1319,36 @@ private:
     void apply_first_person_tick(vise::NativeHandle ped, double dt);
     void stop_first_person_unconditionally(bool is_shutdown = false);
     void apply_population_tick(double dt);
+    void apply_chaos_tick(vise::NativeHandle ped, double dt);
+    void restore_world_chaos();
+    void chaos_restore_wanted(vise::NativeHandle ped);
+    void chaos_restore_cop(vise::NativeHandle ped);
+    void chaos_restore_dispatch(vise::NativeHandle ped);
+    void chaos_restore_drivers();
+    void chaos_restore_weapons();
+    void chaos_restore_arm();
+    void chaos_restore_ambush();
+    void chaos_restore_longarm(vise::NativeHandle ped);
+    void chaos_apply_cop(vise::NativeHandle ped, int scale);
+    void chaos_apply_dispatch(vise::NativeHandle ped, int rate);
+    void chaos_apply_longarm(vise::NativeHandle ped, bool enabled);
+    void chaos_sweep_drivers(vise::NativeHandle ped, const chaos_logic::Config& cfg);
+    void chaos_sweep_weapons(vise::NativeHandle ped);
+    void chaos_sweep_arm(vise::NativeHandle ped);
+    void chaos_sweep_ambush(vise::NativeHandle ped, int rate);
+    void chaos_calm_driver(const chaos_logic::TouchSlot& slot);
+    void chaos_retire_gives() noexcept;
     ClearAreaResult clear_area_entities(ClearAreaMode mode, float radius, bool silent = false);
     void apply_world_tick(double dt);
     void apply_wanted_tick(vise::NativeHandle ped);
+    void run_heat_wipe_step(HeatWipeStep step, vise::NativeHandle ped);
+    void apply_criminal_profile_tick(vise::NativeHandle ped, double dt);
+    [[nodiscard]] uint32_t resolve_criminal_profile_key(vise::NativeHandle ped, int character) const noexcept;
+    [[nodiscard]] bool read_criminal_profile(uint32_t key, float& value, int32_t& level, int32_t& condition) const noexcept;
+    void run_criminal_profile_plan(uint32_t key, float current_value, const criminal_profile::ApplyPlan& plan);
+    [[nodiscard]] bool apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset);
     void apply_vehicle_tick(vise::NativeHandle ped, double dt);
+    void set_hazard_lights(bool on);
     void apply_weapon_tick(vise::NativeHandle ped, double dt);
     void apply_carry_tick(vise::NativeHandle ped, double dt);
     [[nodiscard]] bool is_carry_protected_entity(vise::NativeHandle ent,
@@ -1120,6 +1358,26 @@ private:
     void release_carried_entity(vise::NativeHandle ped, bool throw_forward, bool is_shutdown = false);
     void apply_bodyguards_tick(vise::NativeHandle ped);
     void apply_blips_tick();
+    void advance_anim_player_tick(vise::NativeHandle ped, double dt);
+    void advance_mission_replay_tick(double dt);
+    void sample_core_stats_tick(vise::NativeHandle ped, double dt);
+    void apply_training_levels_tick(vise::NativeHandle ped, double dt);
+    void shutdown_training_levels();
+    void apply_sandbox_toys_tick(vise::NativeHandle ped, double dt);
+    void shutdown_sandbox_toys();
+    [[nodiscard]] bool is_tracked_bodyguard(vise::NativeHandle h) const noexcept;
+    void request_custom_anim_playback(const std::string& dict_input, const std::string& clip_input);
+    void subscribe_custom_anim_events();
+    void unsubscribe_custom_anim_events();
+    static void VISE_CALL on_vfs_anim_event(void* user, vise_str_view_t name, vise_str_view_t payload);
+    void handle_vfs_anim_event(std::string_view name, std::string_view payload);
+    // Opt-in native pause menu "Quit Game" row (Menu Settings > Pause Menu).
+    void sync_pause_quit_entry();
+    void release_pause_quit_entry();
+    static std::int32_t VISE_CALL on_pause_quit_select(void* user, vise_handle_t entry);
+    [[nodiscard]] std::int32_t handle_pause_quit_select();
+    void quit_game_now();
+    void request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready);
     void sync_bookmark_blips();
     void clear_all_bookmark_blips();
     void attach_spawned_vehicle_blip(vise::NativeHandle veh);
@@ -1128,17 +1386,47 @@ private:
     void prune_invalid_bodyguards();
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
-    void update_addon_removal(bool request);
-    bool can_start_vehicle_spawn(bool is_addon);
-    void delete_previous_spawn(vise::NativeHandle found, vise::NativeHandle active);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
+    void advance_tracker_strip_jobs(double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
+    [[nodiscard]] bool release_pending_weapon();
+    void park_live_async_tasks() noexcept;
+    void defer_outfit_collection_release(uint32_t handle);
+    void poll_deferred_outfit_collections(double dt);
+    void flush_deferred_outfit_collections();
     void advance_teleport(vise::NativeHandle ped, double dt);
     void advance_object_spawn(vise::NativeHandle ped, double dt);
+    void load_vehicle_and_prop_stores();
+    void advance_prop_set_playback(vise::NativeHandle ped, double dt);
+    void finish_prop_set_spawn(bool spawned);
+    void clear_prop_set_playback();
+    void save_current_prop_set(const std::string& name);
+    void start_prop_set(const std::string& name, bool relative);
+    void clear_loaded_props();
+    void delete_spawned_object(const SpawnedObjectEntry& entry);
+    void save_current_garage_vehicle(const std::string& name, bool overwrite);
+    void start_garage_spawn(const std::string& name);
+    bool advance_garage_restore(vise::NativeHandle vehicle, double elapsed);
+    void discard_unfinished_garage_spawn();
+    void select_garage_handling(vise::NativeHandle vehicle);
+    void reset_garage_handling();
+    GarageHandling* garage_handling_for(vise::NativeHandle vehicle);
+    VehicleStanceController& stance_controller_for(vise::NativeHandle vehicle, VehicleStanceController& fallback);
     void advance_ped_morph(vise::NativeHandle ped, double dt);
     void advance_wardrobe_op(vise::NativeHandle ped, double dt);
     void advance_outfit_strip(vise::NativeHandle ped, double dt);
     void release_pending_outfit_strip();
+    void advance_live_dress_cleanup(vise::NativeHandle ped);
+    void advance_random_outfit();
+    bool execute_protagonist_swap(vise::NativeHandle target_ped,
+                                  uint32_t target_perschar_hash,
+                                  const std::string& target_name,
+                                  bool captured_pre_swap,
+                                  const vise::Vec3& pre_swap_pos,
+                                  float pre_swap_hdg,
+                                  bool arm_post_verify);
+    void advance_protag_bring(vise::NativeHandle ped);
+    void sync_cannon_preloaded_model(bool cannon_enabled, int model_idx);
     void advance_cannon_vehicle(vise::NativeHandle ped, double dt);
     void prune_invalid_spawned_objects();
     void sync_spawned_objects_cache();
@@ -1152,11 +1440,13 @@ private:
     void update_hud_snapshot(vise::NativeHandle ped);
 
     void begin_vehicle_spawn(const std::string& model_name, const std::string& display_name,
-                             std::optional<VehiclePreset> preset = std::nullopt);
+                             std::optional<VehiclePreset> preset = std::nullopt,
+                             uint32_t factory_preset = 0u);
     void begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                      const std::string& display_name,
                                      std::optional<VehiclePreset> preset = std::nullopt,
-                                     bool spawn_beside = false, std::optional<bool> addon_seat = std::nullopt);
+                                     bool spawn_beside = false, uint32_t factory_preset = 0u,
+                                     std::optional<bool> addon_seat = std::nullopt);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
@@ -1182,31 +1472,78 @@ private:
                                 vise::Vec3& out_hit, vise::NativeHandle& out_entity,
                                 vise::Vec3* out_forward = nullptr) const;
     void try_swap_protagonist_path_a(uint32_t target_perschar_hash);
+    void refresh_relationship_snapshot();
 
     // Menu page builders.
     MenuPage build_main_page();
     MenuPage build_self_page();
     MenuPage build_protagonist_page();
+    MenuPage build_criminal_profile_page();
+    MenuPage build_self_relationship_page();
     MenuPage build_bodyguards_page();
+    MenuPage build_bodyguard_spawn_hub_page();
+    MenuPage build_bodyguard_spawn_quick_picks_page();
+    MenuPage build_bodyguard_spawn_all_page();
+    MenuPage build_bodyguard_spawn_category_page(std::size_t category_idx);
     MenuPage build_wanted_page();
+    MenuPage build_wanted_record_page();
     MenuPage build_vehicle_page();
     MenuPage build_vehicle_mods_page();
     MenuPage build_vehicle_extras_page();
+    MenuPage build_vehicle_handling_page();
+    MenuPage build_garage_page(const std::string& menu_id);
+    MenuPage build_prop_sets_page(const std::string& menu_id);
+    void ensure_installed_addons_loaded();
+    void reload_installed_addons();
     MenuPage build_vehicle_spawner_page();
-    MenuPage build_vehicle_spawner_page(const forge_index::Snapshot& index);
+    MenuPage build_vehicle_versions_page(const std::string& id);
     MenuPage build_vehicle_favorites_page();
     MenuPage build_vehicle_recent_page();
     MenuPage build_vehicle_search_page();
     MenuPage build_vehicle_presets_page();
     MenuPage build_vehicle_category_page(const std::string& category_id);
     MenuPage build_vehicle_spawn_opts_page();
-    MenuRow make_vehicle_spawn_row(const std::string& model, const std::string& display, bool is_fav);
+    MenuRow make_vehicle_spawn_row(const std::string& model, const std::string& display,
+                                   bool is_fav, uint32_t factory_preset = 0u);
     MenuPage build_weapon_page();
     MenuPage build_weapon_loadouts_page();
     MenuPage build_weapon_give_page();
     MenuPage build_weapon_category_page(const std::string& category_id);
     MenuPage build_teleport_page();
     MenuPage build_teleport_presets_page();
+    MenuPage build_teleport_pois_page();
+    MenuPage build_teleport_pois_all_page();
+    MenuPage build_teleport_poi_category_page(const std::string& category_id);
+    MenuPage build_self_scenarios_page();
+    MenuPage build_self_scenarios_all_page();
+    MenuPage build_self_scenario_category_page(const std::string& category_id);
+    MenuPage build_self_animations_page();
+    MenuPage build_self_anim_custom_page();
+    MenuPage build_self_anim_zcd_page(const std::string& menu_id);
+    void append_streamed_pack_controls(MenuPage& page);
+    MenuPage build_self_anim_favorites_page();
+    MenuPage build_self_anim_all_page();
+    MenuPage build_self_anim_category_page(const std::string& category_id);
+    MenuPage build_self_core_stats_page();
+    MenuPage build_training_page(const std::string& menu_id);
+    MenuPage build_sandbox_page(const std::string& menu_id);
+    MenuPage build_world_missions_page();
+    void add_story_flow_catalog_rows(MenuPage& page);
+    [[nodiscard]] bool try_build_story_flow_page(const std::string& menu_id, MenuPage& out);
+    MenuPage build_story_flow_page(int chapter);
+    MenuPage build_story_flow_detail(std::size_t index);
+    MenuPage build_story_flow_active_page();
+    MenuPage build_story_flow_active_node_detail(uint32_t node);
+    void refresh_story_flow_active_snapshot(bool force_core_refresh);
+    void notify_story_flow_refreshed();
+    void request_pass_active_story_node(uint32_t node, const std::string& label);
+    void advance_story_flow_status();
+    [[nodiscard]] bool story_flow_pending() const;
+    void add_save_protection_rows(MenuPage& page);
+    void advance_save_protection(vise::NativeHandle ped, double dt_sec);
+    [[nodiscard]] bool model_change_blocked_by_save() const;
+    MenuPage build_world_missions_list_page(bool verified_only);
+    MenuPage build_mission_detail_page(std::size_t mission_idx);
     MenuPage build_saved_locations_page();
     MenuPage build_saved_positions_page();
     MenuPage build_saved_bookmarks_delete_page();
@@ -1220,18 +1557,27 @@ private:
     MenuPage build_water_page();
     MenuPage build_world_fx_page();
     MenuPage build_world_pop_page();
+    MenuPage build_world_chaos_page();
     MenuPage build_time_page();
     MenuPage build_luau_scripts_page();
     MenuPage build_luau_examples_page();
     MenuPage build_extensions_page();
     MenuPage build_extension_submenu_page(const std::string& page_id);
+    MenuRow make_extension_row(const ExtItemSnapshot& item, std::string description);
     MenuPage build_misc_page();
     MenuPage build_live_diagnostics_page();
     MenuPage build_loadouts_page();
     MenuPage build_loadouts_delete_page();
     MenuPage build_settings_page();
+    MenuPage build_settings_diagnostics_page();
+    MenuPage build_settings_perf_page();
+    MenuPage build_settings_key_bindings_page();
+    // One flag per binding: does its row still exist (and is it bindable)?
+    [[nodiscard]] std::vector<bool> row_bindings_availability(const std::vector<RowKeyBinding>& items);
+    void on_row_key_bindings_changed();
     MenuPage build_object_spawner_page();
     MenuPage build_object_verified_page();
+    MenuPage build_prop_catalog_page(const std::string& id);
     MenuPage build_object_live_page();
     MenuPage build_object_manage_page();
     MenuPage build_object_inspector_page(std::size_t idx);
@@ -1293,6 +1639,7 @@ private:
     mutable std::mutex state_mutex_;
     SelfState self_{};
     WantedState wanted_{};
+    CriminalProfileState criminal_{};
     VehicleState vehicle_{};
     WeaponState weapon_{};
     TeleportState teleport_{};
@@ -1301,10 +1648,22 @@ private:
     CameraState camera_{};
     VisualFxState fx_{};
     PopulationState pop_{};
+    chaos_logic::Config chaos_{};
     BodyguardState bodyguard_cfg_{};
     MiscState misc_{};
+    scarlett::GamePause game_pause_;
     MenuSettings settings_{};
+    // -1 until Settings reads vise.ini. 0 off, 1 on.
+    mutable std::atomic<int> update_reminder_cache_{-1};
     QuickHotkeyBindings quick_hotkeys_{};
+    RowKeyBindingSet row_bindings_{};
+    std::atomic<std::uint64_t> row_bindings_rev_{1u};
+    // Whether each bound row still exists. Each answer is refreshed after a few
+    // seconds, at most one stale page per Key Bindings page build, so an open
+    // Key Bindings page never rebuilds every bound page in one frame.
+    std::mutex row_binding_avail_mutex_;
+    RowAvailabilityCache row_binding_avail_;
+    std::chrono::steady_clock::time_point row_bindings_clear_armed_until_{};
     MenuSettingsStore settings_store_{};
     bool auto_save_enabled_ = false;
     bool save_toggles_enabled_ = true;
@@ -1326,12 +1685,16 @@ private:
     bool wardrobe_inventory_loaded_ = false;
     bool wardrobe_is_male_ = true;
     std::unordered_map<uint32_t, bool> wardrobe_owned_map_;
+    uint32_t wardrobe_random_lock_mask_ = 0u;
+    int wardrobe_random_slot_choice_ = 0;
     uint64_t cached_player_model_hash_ = 0u;
     VehicleFavoritesStore favorites_{};
     std::filesystem::path favorites_path_override_;
     SavedLocationStore saved_locations_{};
     std::filesystem::path saved_locations_path_override_;
     LoadoutPresetStore loadouts_{};
+    GarageStore garage_{};
+    PropSetStore prop_sets_{};
     std::filesystem::path loadouts_path_override_;
     std::vector<uint32_t> saved_weapon_loadout_;
     uint32_t saved_weapon_loadout_active_ = 0u;
@@ -1339,9 +1702,15 @@ private:
     vise::Vec3 last_pre_swap_pos_{};
     float last_pre_swap_hdg_ = 0.0f;
     VehicleSearchFilter vehicle_search_{};
+    // Vehicle Forge index. Read on the overlay thread; Refresh reloads it.
+    std::vector<forge_index::AddonPackage> installed_addons_;
+    bool installed_addons_loaded_ = false;
     std::string last_spawned_model_;
     std::vector<uint32_t> cached_weather_hashes_;
     uint32_t cached_protagonist_hash_ = 0u;
+    int32_t relationship_target_ = relationship::kDefaultTarget;
+    relationship::Snapshot relationship_snap_{};
+    std::chrono::steady_clock::time_point relationship_lock_confirm_until_{};
     uint32_t cached_radio_station_hash_ = 0u;
     int cached_radio_station_cursor_ = 0;
     LuauScriptManager luau_mgr_{};
@@ -1349,10 +1718,40 @@ private:
     bool luau_snapshot_loaded_ = false;
     std::chrono::steady_clock::time_point luau_last_scan_{};
 
+    // Animation Player, Mission Replay / Stage Launcher, and Protagonist Core Stats state (guarded by state_mutex_).
+    anims::AnimPlaybackOptions anim_opts_{};
+    anims::AnimFavorites anim_favorites_{};
+    std::string anim_custom_dict_input_;
+    std::string anim_custom_clip_input_;
+    std::string anim_last_played_label_;
+    stats::CoreStatsState core_stats_{};
+    stats::CoreStatsSnapshot core_stats_snap_{};
+    training::TrainingState training_state_{};
+    sandbox::SandboxConfig sandbox_cfg_{};
+    bool mission_allow_risky_ = false;
+    missions::StageSelectionMode mission_stage_mode_ = missions::StageSelectionMode::Stage1;
+    uint32_t mission_custom_stage_hash_ = 0u;
+    std::string mission_custom_stage_label_;
+    bool mission_flag_live_ = false;
+    bool mission_flag_readable_ = false;
+    double mission_teardown_cooldown_sec_ = 0.0;
+    std::vector<missions::ActiveMissionThread> active_mission_threads_cache_;
+    missions::ScriptProgramInfo last_inspected_mission_prog_{};
+    bool story_flow_available_ = false;
+    bool story_flow_running_live_ = false;
+    std::vector<uint32_t> active_story_nodes_cache_;
+    uint32_t story_pass_confirm_node_ = 0u;
+    std::chrono::steady_clock::time_point story_pass_confirm_until_{};
+
     // Thread-safe HUD & live diagnostics snapshots.
     mutable std::mutex hud_mutex_;
     HudState hud_{};
     LiveDiagnosticsSnapshot diag_{};
+    GamepadKind active_gamepad_kind_ = GamepadKind::None;
+    GamepadBackend active_gamepad_backend_ = GamepadBackend::None;
+    std::string active_gamepad_name_{};
+    NativeGamepadPoller freecam_sdl3_pad_{};
+    GamepadBackend freecam_last_pad_backend_ = GamepadBackend::None;
 
     // Script-thread-only runtime state.
     bool logged_first_live_tick_ = false;
@@ -1374,6 +1773,7 @@ private:
     bool prev_crimes_no_stars_ = false;
     bool prev_police_ignore_ = false;
     bool prev_everyone_ignore_ = false;
+    bool prev_suppress_witness_reports_ = false;
     bool prev_veh_god_ = false;
     bool prev_veh_no_grav_ = false;
     bool prev_veh_burnout_ = false;
@@ -1382,6 +1782,21 @@ private:
     bool prev_seatbelt_ = false;
     bool prev_prevent_auto_shuffle_ = false;
     bool prev_space_down_ = false;
+    bool prev_animal_space_ = false;
+    bool prev_animal_land_ = false;
+    bool prev_animal_attack_ = false;
+    bool animal_latched_ = false;
+    bool animal_task_held_ = false;
+    bool animal_bite_valid_ = false;
+    std::atomic<bool> animal_attack_pulse_{false};
+    animal_controls::Session animal_session_{};
+    animal_controls::Classification animal_cls_{};
+    animal_controls::Vec3 animal_bite_from_{};
+    vise::NativeHandle animal_ped_{};
+    vise::NativeHandle animal_target_{};
+    uint64_t animal_model_hash_ = 0u;
+    uint64_t animal_named_hash_ = 0u;
+    std::string animal_model_name_;
     bool prev_hk_noclip_down_ = false;
     bool prev_hk_freecam_down_ = false;
     bool prev_hk_waypoint_down_ = false;
@@ -1389,6 +1804,9 @@ private:
     bool prev_hk_firstperson_down_ = false;
     uint32_t last_proofs_mask_ = 0u;
     float last_fast_run_mult_ = 1.0f;
+    std::atomic<bool> fast_run_reset_pending_{true};
+    double focus_refresh_timer_ = 0.0;
+    fast_run::FastRunEngine fast_run_engine_{};
     float last_veh_density_cap_ = 1.0f;
     std::optional<int32_t> orig_ms_per_game_minute_;
     std::optional<OriginalWeatherState> orig_weather_;
@@ -1396,12 +1814,18 @@ private:
     double super_jump_cooldown_ = 0.0;
     float prev_ped_vel_z_ = 0.0f;
     double special_ammo_cooldown_ = 0.0;
+    // Vehicle Cannon only. Other fun guns keep special_ammo_cooldown_.
+    double cannon_shot_cooldown_sec_ = 0.0;
     double veh_repair_timer_ = 0.0;
     double veh_flip_timer_ = 0.0;
     double veh_burnout_timer_ = 0.0;
     double veh_rainbow_timer_ = 0.0;
     std::size_t veh_rainbow_index_ = 0u;
     std::vector<scarlett::PaintModItem> cached_paint_catalog_;
+    std::vector<scarlett::PaintModItem> vehicle_paint_catalog_;
+    vise::NativeHandle paint_catalog_vehicle_{};
+    double next_paint_catalog_scan_ = 0.0;
+    double next_vehicle_paint_scan_ = 0.0;
     double breath_timer_ = 0.0;
     double time_scale_timer_ = 0.0;
     double hud_clock_timer_ = 15.0;
@@ -1414,6 +1838,7 @@ private:
     bool noclip_has_pos_ = false;
     bool noclip_force_release_ = false;
     int noclip_release_ticks_ = 0;
+    bool noclip_lock_has_tid_ = false;
     int32_t noclip_lock_thread_id_ = 0;
     vise::NativeHandle noclip_locked_ent_{};
     bool noclip_locked_is_ped_ = false;
@@ -1425,16 +1850,29 @@ private:
     int32_t freecam_handle_ = -1;
     vise::Vec3 freecam_pos_{};
     vise::Vec3 freecam_rot_{};
+    vise::Vec3 freecam_vel_{};
     bool prev_freecam_ = false;
     bool freecam_has_state_ = false;
     float last_freecam_fov_ = 60.0f;
     float last_freecam_blur_ = 0.0f;
+    float last_freecam_roll_deg_ = 0.0f;
+    bool freecam_mouse_dragging_ = false;
+    int freecam_last_mouse_x_ = 0;
+    int freecam_last_mouse_y_ = 0;
+    bool freecam_photo_hid_hud_ = false;
+    bool freecam_photo_froze_clock_ = false;
     vise::NativeHandle freecam_frozen_ent_{};
+    bool freecam_lock_has_tid_ = false;
+    int32_t freecam_lock_tid_ = 0;
+    TrainerPerfProfiler perf_profiler_{};
+    double last_fps_native_sample_sec_ = -1.0;
 
     int32_t fp_cam_handle_ = -1;
     bool prev_first_person_ = false;
     bool fp_using_script_cam_ = false;
     float last_fp_fov_ = 75.0f;
+    vise::Vec3 last_fp_pos_{};
+    vise::Vec3 last_fp_rot_{};
     double fp_clock_sec_ = 0.0;
     double keep_area_clear_timer_ = 0.0;
     CarryRuntime carry_rt_{};
@@ -1445,9 +1883,15 @@ private:
     std::vector<TrackedBodyguard> bodyguards_;
     std::size_t bodyguard_model_cursor_ = 0u;
     std::atomic<std::size_t> bodyguard_count_cached_{0u};
+    std::atomic<uint32_t> law_pursuers_cached_{0u};
+    double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
-    TrackedAddon addon_{};
+    tracker_logic::TrackerStripQueue tracker_strip_queue_{};
+    vise::NativeHandle addon_handle_{};
+    uint64_t addon_hash_{};
+    double addon_delete_until_{};
+    scarlett::AsyncEntityTask vehicle_spawn_task_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
     std::string pending_kit_name_;
@@ -1458,16 +1902,46 @@ private:
     AsyncPedMorph pending_ped_morph_{};
     AsyncBodyguardSpawn pending_bg_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
+    HoverPreview hover_preview_;
+    std::vector<DeferredOutfitCollection> deferred_outfit_collections_{};
+    HoverPreviewSelection hover_preview_selection_{}; // Protected by state_mutex_.
     PendingOutfitStrip pending_outfit_strip_{};
+    PendingLiveDressCleanup pending_live_dress_cleanup_{};
+    PendingProtagBring pending_protag_bring_{};
     std::vector<uint32_t> live_dressed_items_;
+    // Random outfit equips, issued one item at a time from the script tick (issue #42).
+    struct PendingRandomOutfit {
+        std::vector<std::pair<uint32_t, std::string>> items;
+        std::size_t next = 0u;
+        int cooldown_ticks = 0;
+        uint32_t protagonist_hash = 0u; // cancel if the player switches protagonist mid-roll
+    };
+    PendingRandomOutfit pending_random_outfit_{};
+    wardrobe_random::RandomLastPicks wardrobe_random_last_picks_{};
+    wardrobe_random::WardrobeRng wardrobe_random_rng_{static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
     uint32_t live_dressed_protag_ = 0u;
     AsyncCannonVehicle pending_cannon_veh_{};
+    // Separate from pending_cannon_veh_ so clearing the shot cannot leak a pin.
+    scarlett::AsyncEntityTask cannon_spawn_task_{};
     QueuedCannonShot queued_cannon_shot_{};
     std::vector<CannonImpulse> cannon_impulses_;
     uint64_t cannon_preloaded_model_ = 0u;
     std::vector<TrackedBookmarkBlip> bookmark_blips_;
     std::vector<TrackedVehicleBlip> spawned_vehicle_blips_;
     std::vector<SpawnedObjectEntry> spawned_objects_;
+    SaveProtection save_protection_{};
+    bool save_protection_enabled_ = true;
+    SaveWarning save_warning_ = SaveWarning::none;
+    SaveWarningBannerClock save_warning_banner_{};
+    uint32_t watched_story_node_ = 0;
+    bool watched_story_is_pass_ = false;
+    std::chrono::steady_clock::time_point next_story_active_poll_{};
+    PropSetPlayback prop_set_playback_;
+    std::vector<GarageHandling> garage_handling_;
+    vise::NativeHandle active_garage_vehicle_{};
+    VehicleHandlingTuning previous_handling_{};
+    float previous_top_speed_mult_ = 1.0f;
     vise::NativeHandle original_protagonist_ped_{};
     uint64_t original_protagonist_model_hash_ = 0u;
     uint32_t original_protagonist_perschar_hash_ = 0u;
@@ -1477,12 +1951,54 @@ private:
     uint32_t saved_outfit_collection_ = kInvalidOutfitCollection;
     bool facial_mood_applied_ = false;
 
+    // Script-thread-only runtime state for Animation Player, Mission Replay, and Core Stats.
+    anims::AnimRequestState anim_request_{};
+    custom_anims::CustomAnimCatalog custom_anim_catalog_{};
+    vise_handle_t anim_registered_event_{};
+    // Pause menu Quit Game row. The mutex only guards the handle and the confirm gate;
+    // host calls are never made while it is held (an unregister drains in-flight selects).
+    std::mutex pause_quit_mutex_;
+    vise_handle_t pause_quit_handle_{};
+    pause_quit::ConfirmGate pause_quit_gate_{};
+    std::atomic<bool> pause_quit_exiting_{false};
+    double pause_quit_next_attempt_ = 0.0; // script thread only
+    bool pause_quit_warned_ = false;       // script thread only
+    vise_handle_t anim_catalog_event_{};
+    missions::MissionStreamState mission_stream_{};
+    double mission_poll_timer_sec_ = 0.0;
+    double core_stats_poll_timer_sec_ = 0.0;
+    training::TrainingRuntime training_rt_{};
+    sandbox::SandboxRuntime sandbox_rt_{};
+    // Script-thread only. Toggles live in chaos_ under state_mutex_.
+    chaos_logic::Runtime chaos_rt_{};
+    std::array<scarlett::AsyncEntityTask, 4> chaos_gives_{};
+
     double uptime_seconds_ = 0.0;
     bool crash_guard_active_ = false;
     std::atomic<bool> shutting_down_{false};
     std::atomic<bool> menu_open_{false};
+    std::string open_menu_page_; // Guarded by state_mutex_. Empty when the menu is closed.
+    std::atomic<uint64_t> script_tick_count_{0};
+    std::atomic<std::chrono::steady_clock::time_point> last_script_tick_{};
+    std::atomic<bool> warned_waiting_for_script_{false};
     std::atomic<bool> menu_search_active_{false};
     bool menu_control_suppressed_ = false;
+    struct DevStateSnapshot {
+        HoverPreview::DebugState hover{};
+        bool ped_valid = false;
+        uint32_t protagonist_hash = 0u;
+        bool outfit_read_ok = false;
+        std::vector<uint32_t> outfit_items{};
+        bool live_dress_cleanup_active = false;
+        bool outfit_strip_active = false;
+        bool wardrobe_op_active = false;
+    };
+    mutable std::mutex dev_state_mutex_;
+    DevStateSnapshot dev_state_snapshot_{};
+    double dev_outfit_poll_timer_sec_ = 0.0;
+    uint64_t dev_outfit_last_event_sig_ = 0u;
+    std::atomic<int64_t> dev_state_requested_until_ns_{0};
+    bool prev_hud_menu_open_ = false;
 
     friend struct TrainerTestAccess;
 };

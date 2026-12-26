@@ -312,6 +312,150 @@ inline void append_metaped_categories_for_wardrobe_category(
     }
 }
 
+// Appends ONLY the conflicting *other* MetaPed category hashes for a wardrobe catalog
+// category (never the target item's own category hash). Used in Phase 2 post-stream
+// cleanup so cross-category swaps (e.g. Tanktop -> Shirt, Shorts -> Pants) clear the
+// previous layer cleanly after the new piece is streamed without any naked flash frame.
+inline void append_conflicting_other_metaped_categories(
+    uint16_t cat,
+    std::vector<uint32_t>& out) {
+    auto add_triplet = [&](uint32_t base_h, uint32_t alt_h, uint32_t proxy_h) {
+        auto push_unique = [&](uint32_t h) {
+            if (h == 0u) return;
+            for (const uint32_t e : out) {
+                if (e == h) return;
+            }
+            out.push_back(h);
+        };
+        push_unique(base_h);
+        push_unique(alt_h);
+        push_unique(proxy_h);
+    };
+    auto add_tshirts_tanks = [&]() {
+        add_triplet(0xB7174333u, 0x2530336Du, 0x1D36A415u); // tshirts
+        add_triplet(0x3F50F104u, 0xCDC8E407u, 0xC18815D6u); // tanktops
+    };
+    auto add_shirts = [&]() {
+        add_triplet(0x1B3E549Cu, 0xD0C4E8D3u, 0xC4F25EB5u); // shirts
+    };
+    auto add_sweatshirts = [&]() {
+        add_triplet(0x690FFEE0u, 0x2CAA4535u, 0x332E92D8u); // sweatshirts
+    };
+    auto add_hoodies = [&]() {
+        add_triplet(0x70D4BE6Au, 0x0818A780u, 0x7C3C43E7u); // hoodies
+    };
+    auto add_dress = [&]() {
+        add_triplet(0xE067789Fu, 0xF6DA9DB6u, 0x98647411u); // dress
+    };
+    auto add_swimsuit = [&]() {
+        add_triplet(0x1FA32872u, 0x12E116B2u, 0xDBF778A1u); // swimsuit
+    };
+    auto add_costume = [&]() {
+        add_triplet(0x596DBAB8u, 0xF6D4976Du, 0u);          // costume / cycling
+    };
+    auto add_pants = [&]() {
+        add_triplet(0x1D4C528Au, 0xC9A23663u, 0xAED56539u); // pants
+    };
+    auto add_shorts = [&]() {
+        add_triplet(0x917311A8u, 0x49C12CE0u, 0xF5D208E9u); // shorts
+    };
+    auto add_skirts = [&]() {
+        add_triplet(0xA0E3AB7Fu, 0xDAB87ACEu, 0xFC364CF7u); // skirts
+    };
+    auto add_bras = [&]() {
+        add_triplet(0xA997270Cu, 0x05028601u, 0xF8B760F6u); // bras
+        add_triplet(0xB26E035Du, 0x156C4292u, 0x8BE5B104u); // lingerie
+    };
+    switch (cat) {
+        case 0u: // T-Shirts & Tops
+            add_shirts(); add_sweatshirts(); add_hoodies(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 1u: // Shirts
+            add_tshirts_tanks(); add_sweatshirts(); add_hoodies(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 2u: // Sweatshirts
+            add_tshirts_tanks(); add_shirts(); add_hoodies(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 3u: // Hoodies
+            add_tshirts_tanks(); add_shirts(); add_sweatshirts(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 6u: // Bras & Bikini Tops
+            add_tshirts_tanks(); add_shirts(); add_sweatshirts(); add_hoodies(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 7u: // Bodysuits & Swimsuits
+            add_tshirts_tanks(); add_shirts(); add_sweatshirts(); add_hoodies(); add_dress(); add_costume();
+            add_pants(); add_shorts(); add_skirts(); add_bras();
+            break;
+        case 8u: // Dresses & Jumpsuits
+            add_tshirts_tanks(); add_shirts(); add_sweatshirts(); add_hoodies(); add_swimsuit(); add_costume();
+            add_pants(); add_shorts(); add_skirts();
+            break;
+        case 9u: // Coveralls & Unitards
+            add_tshirts_tanks(); add_shirts(); add_sweatshirts(); add_hoodies(); add_dress(); add_swimsuit();
+            add_pants(); add_shorts(); add_skirts();
+            break;
+        case 10u: // Pants
+            add_shorts(); add_skirts(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 11u: // Shorts
+            add_pants(); add_skirts(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 12u: // Skirts
+            add_pants(); add_shorts(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        case 13u: // Bikini Bottoms & Leggings
+        case 14u: // Leggings
+            add_pants(); add_shorts(); add_skirts(); add_dress(); add_swimsuit(); add_costume();
+            break;
+        default:
+            break;
+    }
+}
+
+// Appends ONLY the target category's own MetaPed category hashes (never other conflicting
+// categories in the same body slot). Used when cancelling a live wardrobe hover preview so
+// e.g. exiting a Hoodie preview strips ONLY `hoodies` without wiping `tshirts`/`tanktops`.
+inline void append_own_metaped_categories_for_wardrobe_category(
+    uint16_t cat,
+    std::vector<uint32_t>& out) {
+    auto add_triplet = [&](uint32_t base_h, uint32_t alt_h, uint32_t proxy_h) {
+        auto push_unique = [&](uint32_t h) {
+            if (h == 0u) return;
+            for (const uint32_t e : out) {
+                if (e == h) return;
+            }
+            out.push_back(h);
+        };
+        push_unique(base_h);
+        push_unique(alt_h);
+        push_unique(proxy_h);
+    };
+    switch (cat) {
+        case 0u:
+            add_triplet(0xB7174333u, 0x2530336Du, 0x1D36A415u); // tshirts
+            add_triplet(0x3F50F104u, 0xCDC8E407u, 0xC18815D6u); // tanktops
+            break;
+        case 1u: add_triplet(0x1B3E549Cu, 0xD0C4E8D3u, 0xC4F25EB5u); break; // shirts
+        case 2u: add_triplet(0x690FFEE0u, 0x2CAA4535u, 0x332E92D8u); break; // sweatshirts
+        case 3u: add_triplet(0x70D4BE6Au, 0x0818A780u, 0x7C3C43E7u); break; // hoodies
+        case 6u:
+            add_triplet(0xA997270Cu, 0x05028601u, 0xF8B760F6u); // bras
+            add_triplet(0xB26E035Du, 0x156C4292u, 0x8BE5B104u); // lingerie
+            break;
+        case 7u: add_triplet(0x1FA32872u, 0x12E116B2u, 0xDBF778A1u); break; // swimsuit
+        case 8u: add_triplet(0xE067789Fu, 0xF6DA9DB6u, 0x98647411u); break; // dress
+        case 9u: add_triplet(0x596DBAB8u, 0xF6D4976Du, 0u); break;          // costume / cycling
+        case 10u: add_triplet(0x1D4C528Au, 0xC9A23663u, 0xAED56539u); break; // pants
+        case 11u: add_triplet(0x917311A8u, 0x49C12CE0u, 0xF5D208E9u); break; // shorts
+        case 12u: add_triplet(0xA0E3AB7Fu, 0xDAB87ACEu, 0xFC364CF7u); break; // skirts
+        case 13u:
+        case 14u: add_triplet(0x768BC00Au, 0x3E3E663Eu, 0xC78A7E1Bu); break; // undies/leggings
+        default:
+            append_metaped_categories_for_wardrobe_category(cat, out);
+            break;
+    }
+}
+
 // Updates a session-tracked live-dressed item list and constructs the deduplicated piece list
 // to pass to live MetaPed dressing (0x02772770 + 0x027993D0).
 template <typename WornItemRange, typename CategoryLookup>
@@ -351,7 +495,8 @@ template <typename WornItemRange, typename CategoryLookup>
     }
     session_live_items = std::move(next_session);
 
-    // Combine session live items (priority first) with non-conflicting worn inventory items.
+    // Combine non-conflicting worn inventory items FIRST and session live items LAST
+    // so newly selected target_item_hash is always passed to LookFillItem last and wins.
     std::vector<uint32_t> pieces;
     pieces.reserve(session_live_items.size() + 16u);
     auto push_unique = [&](uint32_t h) {
@@ -366,9 +511,6 @@ template <typename WornItemRange, typename CategoryLookup>
         pieces.push_back(h);
     };
 
-    for (const uint32_t h : session_live_items) {
-        push_unique(h);
-    }
     for (const auto& inv_item : inventory_items) {
         if (!inv_item.worn || is_wardrobe_body_item(inv_item.item_hash)) {
             continue;
@@ -378,12 +520,12 @@ template <typename WornItemRange, typename CategoryLookup>
         }
         bool blocked_by_session = false;
         const std::optional<uint16_t> inv_cat = lookup_category(inv_item.item_hash);
-        if (inv_cat.has_value()) {
-            for (const uint32_t sh : session_live_items) {
-                if (sh == inv_item.item_hash) {
-                    blocked_by_session = true;
-                    break;
-                }
+        for (const uint32_t sh : session_live_items) {
+            if (sh == inv_item.item_hash) {
+                blocked_by_session = true;
+                break;
+            }
+            if (inv_cat.has_value()) {
                 const std::optional<uint16_t> scat = lookup_category(sh);
                 if (scat.has_value() && wardrobe_categories_conflict(*inv_cat, *scat)) {
                     blocked_by_session = true;
@@ -394,6 +536,9 @@ template <typename WornItemRange, typename CategoryLookup>
         if (!blocked_by_session) {
             push_unique(inv_item.item_hash);
         }
+    }
+    for (const uint32_t h : session_live_items) {
+        push_unique(h);
     }
     return pieces;
 }

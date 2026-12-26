@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-#include "../offline_plugin.hpp"
+#include <vise/offline_plugin.hpp>
 
 namespace {
 
@@ -140,41 +140,6 @@ int run()
     std::puts("VISE smoke: ABI rejection, init, tick, stop, and failed-init cleanup passed");
     return 0;
 }
-
-#ifdef _WIN32
-int run_vehicle_runtime(const std::filesystem::path& path)
-{
-    FixtureLogs logs;
-    Core core(log, &logs);
-    OfflineModule module(path);
-    const auto init = module.symbol<vise_plugin_entry_fn>("vise_plugin_init");
-    if (!init || !module.symbol<vise_plugin_shutdown_fn>("vise_plugin_shutdown"))
-        return fail("Vehicle Forge Runtime exports missing");
-
-    vise_host_api_v1 incompatible{};
-    incompatible.size = sizeof(incompatible);
-    incompatible.abi_major = static_cast<uint16_t>(VISE_ABI_MAJOR + 1);
-    vise_plugin_info_v1 info{};
-    if (init(&incompatible, &info) != VISE_ERR_ABI_MISMATCH)
-        return fail("Vehicle Forge Runtime accepted an incompatible host ABI");
-
-    Core::Plugin session(core);
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        const auto diag = vise::offline::start_offline_plugin(module, session);
-        if (diag.error != PluginLoadError::none || diag.status != VISE_OK) {
-            std::fprintf(stderr, "Vehicle Forge Runtime init failed: %s\n", diag.message.c_str());
-            return 1;
-        }
-        const auto* plugin = session.info();
-        if (!plugin || !plugin->name.data || vise::view(plugin->name) != "vehicle-sdk")
-            return fail("unexpected runtime plugin identity");
-        session.stop();
-    }
-
-    std::puts("Vehicle Forge Runtime: ABI rejection, initialization, shutdown and second initialization passed");
-    return 0;
-}
-#endif
 
 int run_c_abi()
 {
@@ -463,10 +428,6 @@ int main(int argc, char** argv)
         return run_diagnostics();
     if (argc == 2 && std::string_view(argv[1]) == "ui_fixture")
         return run_ui_fixture();
-#ifdef _WIN32
-    if (argc == 3 && std::string_view(argv[1]) == "vehicle_runtime")
-        return run_vehicle_runtime(std::filesystem::path(argv[2]));
-#endif
     if (argc != 1)
         return fail("fixture paths are supplied by the build");
     return run();

@@ -1,4 +1,6 @@
 #include "fidevice_hook.hpp"
+#include "xml_patch_store.hpp"
+#include "../../scarlett_image.hpp"
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define VISE_VFS_WIN64 1
@@ -9,6 +11,7 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+#  include "hook_memory.hpp"
 #else
 #  define VISE_VFS_WIN64 0
 #endif
@@ -17,8 +20,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <mutex>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 namespace vise_vfs {
 
@@ -30,6 +38,7 @@ const char* hook_result_name(HookInstallResult r) noexcept {
         case HookInstallResult::LocalDeviceNotReady: return "local_device_not_ready";
         case HookInstallResult::PrologueMismatch:    return "prologue_mismatch";
         case HookInstallResult::ProtectFailed:       return "protect_failed";
+        case HookInstallResult::PatchBusy:           return "patch_busy";
         case HookInstallResult::UnsupportedPlatform: return "unsupported_platform";
         default:                                     return "unknown";
     }
@@ -37,11 +46,16 @@ const char* hook_result_name(HookInstallResult r) noexcept {
 
 namespace {
 
-#if VISE_VFS_WIN64
+void set_detail(std::string* out, const char* message) noexcept {
+    if (out != nullptr && message != nullptr) {
+        try {
+            *out = message;
+        } catch (...) {
+        }
+    }
+}
 
-// Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) fingerprint & RVAs.
-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
+#if VISE_VFS_WIN64
 
 constexpr uintptr_t kRvaGetDeviceThunk    = 0x00968480u; // 16-byte jmp thunk + int3 pad
 constexpr uintptr_t kRvaGetDeviceBody     = 0x00968490u; // real GetDevice body
@@ -56,16 +70,175 @@ constexpr std::array<uint8_t, 16u> kExpectedGetDeviceThunk = {
 
 using GetDeviceFn = FiDeviceObject* (*)(const char* filename, uint8_t read_only);
 
+namespace hook_memory = vise::core::hook_memory;
+constexpr std::size_t kDeviceJumpSize = 5u;
+
 struct HookState {
+    std::mutex admission{};
     std::atomic<bool> installed{false};
     std::atomic<uint32_t> in_flight{0u};
-    uintptr_t game_base = 0u;
-    void* patch_addr = nullptr;
+    uint8_t* patch_addr = nullptr;
     GetDeviceFn original_body = nullptr;
-    std::array<uint8_t, 16u> saved_bytes{};
+    std::array<uint8_t, kDeviceJumpSize> jump{};
+    FiDeviceHook* owner = nullptr;
     VfsIndex* index = nullptr;
+    XmlPatchStore* patch_store = nullptr;
     LooseFileDevice loose_device{};
 };
+
+thread_local bool g_in_stock_read = false;
+
+// Separate from HookState::admission. The detour loads `enabled` once and, only
+// when it is true, invokes the observer outside the admission lock.
+std::atomic<bool> g_meta_log_enabled{false};
+std::atomic<FiDeviceHook::MetaPathObserveFn> g_meta_observe{nullptr};
+std::atomic<void*> g_meta_observe_user{nullptr};
+
+void note_meta_path(const char* filename) noexcept {
+    if (filename == nullptr ||
+        !g_meta_log_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const FiDeviceHook::MetaPathObserveFn fn =
+        g_meta_observe.load(std::memory_order_acquire);
+    void* const user = g_meta_observe_user.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        return;
+    }
+    try {
+        fn(filename, user);
+    } catch (...) {
+    }
+}
+
+struct StockReadGuard {
+    explicit StockReadGuard() noexcept { g_in_stock_read = true; }
+    ~StockReadGuard() noexcept { g_in_stock_read = false; }
+    StockReadGuard(const StockReadGuard&) = delete;
+    StockReadGuard& operator=(const StockReadGuard&) = delete;
+};
+
+constexpr uint64_t kInvalidHandle = ~uint64_t{0};
+
+using OpenFn = uint64_t (*)(FiDeviceObject*, const char*, uint8_t);
+using SizeFn = uint32_t (*)(FiDeviceObject*, uint64_t);
+using Size64Fn = uint64_t (*)(FiDeviceObject*, uint64_t);
+using ReadFn = int32_t (*)(FiDeviceObject*, uint64_t, uint64_t, void*, int32_t);
+using CloseFn = int32_t (*)(FiDeviceObject*, uint64_t);
+
+bool read_loose_base(const std::string& utf8_path, std::string& out) {
+    out.clear();
+    const std::filesystem::path path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(utf8_path.data()), utf8_path.size()));
+    std::error_code ec;
+    if (std::filesystem::is_symlink(path, ec) && !ec) {
+        return false;
+    }
+    ec.clear();
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize > kMaxXmlBytes) {
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    out.assign(static_cast<std::size_t>(fsize), '\0');
+    if (fsize > 0u) {
+        in.read(out.data(), static_cast<std::streamsize>(fsize));
+        if (in.gcount() != static_cast<std::streamsize>(fsize)) {
+            out.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_stock_base(GetDeviceFn original, const char* filename, std::string& out) {
+    out.clear();
+    if (original == nullptr || filename == nullptr) {
+        return false;
+    }
+    StockReadGuard guard;
+    FiDeviceObject* dev = original(filename, 1u);
+    if (dev == nullptr || dev->vtable == nullptr) {
+        return false;
+    }
+    const auto open = reinterpret_cast<OpenFn>(dev->vtable[fi_slot::kOpen]);
+    const auto size64 = reinterpret_cast<Size64Fn>(dev->vtable[fi_slot::kSize64]);
+    const auto size32 = reinterpret_cast<SizeFn>(dev->vtable[fi_slot::kSize]);
+    const auto read = reinterpret_cast<ReadFn>(dev->vtable[fi_slot::kRead]);
+    const auto close = reinterpret_cast<CloseFn>(dev->vtable[fi_slot::kClose]);
+    if (open == nullptr || read == nullptr) {
+        return false;
+    }
+    const uint64_t handle = open(dev, filename, 1u);
+    struct Closer {
+        FiDeviceObject* device;
+        CloseFn fn;
+        uint64_t handle;
+        ~Closer() {
+            if (handle != kInvalidHandle && fn != nullptr && device != nullptr) {
+                (void)fn(device, handle);
+            }
+        }
+    } closer{dev, close, handle};
+    if (handle == kInvalidHandle || size64 == nullptr) {
+        return false;
+    }
+    uint64_t nbytes = size64(dev, handle);
+    if (nbytes == 0u || nbytes > kMaxXmlBytes) {
+        const uint32_t narrow = size32 != nullptr ? size32(dev, handle) : 0u;
+        if (narrow == 0u || static_cast<uint64_t>(narrow) > kMaxXmlBytes) {
+            return false;
+        }
+        nbytes = narrow;
+    }
+    out.resize(static_cast<std::size_t>(nbytes));
+    uint64_t off = 0u;
+    while (off < nbytes) {
+        const uint64_t remain = nbytes - off;
+        const int32_t want = static_cast<int32_t>(remain > (1ull << 20) ? (1ull << 20) : remain);
+        const int32_t got = read(dev, handle, off, out.data() + static_cast<std::size_t>(off), want);
+        if (got < 0) {
+            out.clear();
+            return false;
+        }
+        if (got == 0) {
+            break;
+        }
+        off += static_cast<uint32_t>(got);
+    }
+    out.resize(static_cast<std::size_t>(off));
+    return !out.empty();
+}
+
+bool materialize_target(VfsIndex* index, XmlPatchStore* patches, GetDeviceFn original, const char* filename) {
+    if (index == nullptr || patches == nullptr || filename == nullptr) {
+        return false;
+    }
+    const std::shared_ptr<std::mutex> gate = patches->materialize_mutex(filename);
+    std::lock_guard gate_lock(*gate);
+    if (patches->action_for(filename) != PatchTargetAction::Materialize) {
+        return index->has_override(filename, false);
+    }
+    std::string base;
+    const char* label = "stock";
+    std::string loose_path;
+    if (index->loose_override_path(filename, loose_path)) {
+        label = "loose";
+        if (!read_loose_base(loose_path, base)) {
+            patches->note_give_up(filename, "[vise-vfs] xml patch skipped: loose base unreadable");
+            return false;
+        }
+    } else if (!read_stock_base(original, filename, base)) {
+        patches->note_give_up(filename, "[vise-vfs] xml patch skipped: stock base unreadable");
+        return false;
+    }
+    const PatchPublishResult published = patches->publish_merged(
+        patches->mods_root(), *index, filename, base, label);
+    return published.status == PatchPublishStatus::Published;
+}
 
 HookState g_hook{};
 
@@ -96,126 +269,77 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
         return false;
     }
 #else
-    std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
-    return true;
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len, &got) != 0 &&
+           got == len;
 #endif
 }
 
-bool match_scarlett_image_at(uintptr_t base) noexcept {
-    IMAGE_DOS_HEADER dos{};
-    if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
-    }
-    if (dos.e_lfanew <= 0 || dos.e_lfanew > 0x4000) {
-        return false;
-    }
-    IMAGE_NT_HEADERS64 nt{};
-    if (!safe_read_bytes(base + static_cast<uintptr_t>(dos.e_lfanew), &nt, sizeof(nt))) {
-        return false;
-    }
-    if (nt.Signature != IMAGE_NT_SIGNATURE ||
-        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return false;
-    }
-    return nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
-}
-
-uintptr_t find_scarlett_game_base() noexcept {
-    // Fast path: check canonical Xbox/Scarlett load address first
-    constexpr uintptr_t kDefaultBase = 0x140000000ULL;
-    if (match_scarlett_image_at(kDefaultBase)) {
-        return kDefaultBase;
-    }
-
-    // Fallback: scan committed allocation bases via VirtualQuery
-    uintptr_t cursor = 0x10000u;
-    constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFF0000ULL;
-    while (cursor < kMaxUserAddr) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
-            break;
-        }
-        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t next = region_base + mbi.RegionSize;
-        if (next <= cursor) {
-            break;
-        }
-        if (mbi.State == MEM_COMMIT &&
-            reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region_base &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u) {
-            if (match_scarlett_image_at(region_base)) {
-                return region_base;
-            }
-        }
-        cursor = next;
-    }
-    return 0u;
-}
-
 FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
-    struct InFlightGuard {
-        std::atomic<uint32_t>& counter;
-        explicit InFlightGuard(std::atomic<uint32_t>& c) noexcept : counter(c) {
-            counter.fetch_add(1u, std::memory_order_acquire);
-        }
-        ~InFlightGuard() noexcept {
-            counter.fetch_sub(1u, std::memory_order_release);
-        }
-    };
+    if (g_in_stock_read) {
+        const GetDeviceFn original = g_hook.original_body;
+        return original != nullptr ? original(filename, read_only) : nullptr;
+    }
 
-    InFlightGuard guard(g_hook.in_flight);
+    GetDeviceFn original = nullptr;
+    VfsIndex* index = nullptr;
+    XmlPatchStore* patches = nullptr;
+    {
+        std::lock_guard lock(g_hook.admission);
+        original = g_hook.original_body;
+        if (filename != nullptr && g_hook.installed.load(std::memory_order_relaxed)) {
+            index = g_hook.index;
+            patches = g_hook.patch_store;
+            g_hook.in_flight.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
 
-    if (filename != nullptr && g_hook.index != nullptr &&
-        g_hook.installed.load(std::memory_order_acquire) &&
-        g_hook.index->has_active_overrides()) {
+    if (index != nullptr) {
+        struct InFlightGuard {
+            ~InFlightGuard() noexcept {
+                g_hook.in_flight.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        } guard;
+        note_meta_path(filename);
         try {
-            if (g_hook.index->has_override(filename, true)) {
-                return g_hook.loose_device.as_device();
+            if (index->enabled()) {
+                const PatchTargetAction action =
+                    patches != nullptr ? patches->action_for(filename) : PatchTargetAction::None;
+                if (action == PatchTargetAction::Materialize &&
+                    materialize_target(index, patches, original, filename) &&
+                    index->has_override(filename, true)) {
+                    return g_hook.loose_device.as_device();
+                }
+                if (index->has_active_overrides() && index->has_override(filename, true)) {
+                    return g_hook.loose_device.as_device();
+                }
             }
         } catch (...) {
-            // Fall through cleanly to the native RAGE device resolver
+            // Fall through to the native device resolver.
         }
     }
-
-    return g_hook.original_body(filename, read_only);
-}
-
-void write_abs_jmp16(uint8_t* dst, uintptr_t target) noexcept {
-    // FF 25 00 00 00 00 <u64> 90 90  (16 bytes exact)
-    dst[0] = 0xFFu;
-    dst[1] = 0x25u;
-    dst[2] = 0x00u;
-    dst[3] = 0x00u;
-    dst[4] = 0x00u;
-    dst[5] = 0x00u;
-    const uint64_t addr64 = static_cast<uint64_t>(target);
-    std::memcpy(dst + 6u, &addr64, sizeof(addr64));
-    dst[14] = 0x90u;
-    dst[15] = 0x90u;
+    return original != nullptr ? original(filename, read_only) : nullptr;
 }
 
 #endif // VISE_VFS_WIN64
 
 } // namespace
 
-uintptr_t verified_title_base() noexcept { return find_scarlett_game_base(); }
-
 FiDeviceHook::~FiDeviceHook() noexcept {
-    uninstall();
+    (void)uninstall();
 }
 
-HookInstallResult FiDeviceHook::install(VfsIndex* index,
+HookInstallResult FiDeviceHook::install(uintptr_t base,
+                                        VfsIndex* index,
                                         RedirectLogFn log_fn,
                                         void* log_user,
                                         std::string* out_detail) noexcept {
 #if !VISE_VFS_WIN64
+    (void)base;
     (void)index;
     (void)log_fn;
     (void)log_user;
-    if (out_detail != nullptr) {
-        *out_detail = "Win64 host required for live RAGE9 fiDevice hook";
-    }
+    set_detail(out_detail, "Win64 host required for live RAGE9 fiDevice hook");
     return HookInstallResult::UnsupportedPlatform;
 #else
     if (g_hook.installed.load(std::memory_order_acquire)) {
@@ -225,11 +349,8 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
         return HookInstallResult::LocalDeviceNotReady;
     }
 
-    const uintptr_t base = find_scarlett_game_base();
     if (base == 0u) {
-        if (out_detail != nullptr) {
-            *out_detail = "GTA VI 1.0.2.1 (game_scarlett_master.exe) image not mapped yet";
-        }
+        set_detail(out_detail, "GTA VI 1.0.2.1 (game_scarlett_master.exe) image not mapped yet");
         return HookInstallResult::GameImageNotFound;
     }
 
@@ -239,106 +360,141 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
     uintptr_t observed_vt = 0u;
     if (!safe_read_bytes(local_inst_addr, &observed_vt, sizeof(observed_vt)) ||
         observed_vt != expected_vt) {
-        if (out_detail != nullptr) {
-            *out_detail = "fiDeviceLocal::sm_Instance vtable not initialized yet";
-        }
+        set_detail(out_detail, "fiDeviceLocal::sm_Instance vtable not initialized yet");
         return HookInstallResult::LocalDeviceNotReady;
     }
 
     // Verify all 81 vtable slots of fiDeviceLocal are readable
     std::array<void*, kFiDeviceVtableSlotCount> vt_probe{};
     if (!safe_read_bytes(expected_vt, vt_probe.data(), sizeof(vt_probe))) {
-        if (out_detail != nullptr) {
-            *out_detail = "fiDeviceLocal vtable unreadable";
-        }
+        set_detail(out_detail, "fiDeviceLocal vtable unreadable");
         return HookInstallResult::LocalDeviceNotReady;
     }
 
     // Verify exact 16-byte GetDevice thunk prologue before patching
     const uintptr_t thunk_addr = base + kRvaGetDeviceThunk;
     std::array<uint8_t, 16u> observed_thunk{};
-    if (!safe_read_bytes(thunk_addr, observed_thunk.data(), observed_thunk.size()) ||
+    if (!vise::scarlett::executable_code_at(thunk_addr) ||
+        !safe_read_bytes(thunk_addr, observed_thunk.data(), observed_thunk.size()) ||
         observed_thunk != kExpectedGetDeviceThunk) {
-        if (out_detail != nullptr) {
-            *out_detail = "fiDevice::GetDevice thunk prologue mismatch at RVA 0x00968480";
-        }
+        set_detail(out_detail, "fiDevice::GetDevice thunk prologue mismatch at RVA 0x00968480");
         return HookInstallResult::PrologueMismatch;
     }
 
-    // Bind our 81-slot LooseFileDevice wrapper to fiDeviceLocal::sm_Instance
-    auto* local_dev = reinterpret_cast<FiDeviceObject*>(local_inst_addr);
-    if (!g_hook.loose_device.bind(local_dev, index, log_fn, log_user)) {
-        if (out_detail != nullptr) {
-            *out_detail = "failed to bind LooseFileDevice to fiDeviceLocal";
-        }
-        return HookInstallResult::LocalDeviceNotReady;
+    std::lock_guard lock(g_hook.admission);
+    if (g_hook.installed.load(std::memory_order_relaxed)) {
+        return HookInstallResult::AlreadyInstalled;
+    }
+    if (g_hook.owner != nullptr || g_hook.in_flight.load(std::memory_order_acquire) != 0u) {
+        return HookInstallResult::PatchBusy;
     }
 
-    g_hook.game_base = base;
-    g_hook.patch_addr = reinterpret_cast<void*>(thunk_addr);
-    g_hook.original_body = reinterpret_cast<GetDeviceFn>(base + kRvaGetDeviceBody);
-    g_hook.saved_bytes = observed_thunk;
-    g_hook.index = index;
-
-    DWORD old_protect = 0u;
-    if (!VirtualProtect(g_hook.patch_addr, g_hook.saved_bytes.size(),
-                        PAGE_EXECUTE_READWRITE, &old_protect)) {
-        g_hook.loose_device.unbind();
-        if (out_detail != nullptr) {
-            *out_detail = "VirtualProtect(RWX) failed on fiDevice::GetDevice thunk";
-        }
+    hook_memory::ExecutableBlock relay(thunk_addr);
+    int32_t displacement = 0;
+    if (relay.data() == nullptr ||
+        !hook_memory::rel32(thunk_addr + kDeviceJumpSize,
+                            reinterpret_cast<uintptr_t>(relay.data()), displacement)) {
+        set_detail(out_detail, "could not allocate a near GetDevice relay");
+        return HookInstallResult::ProtectFailed;
+    }
+    const auto detour = reinterpret_cast<uintptr_t>(&get_device_detour);
+    hook_memory::write_abs_jmp64(relay.data(), detour);
+    HMODULE module = nullptr;
+    if (!relay.make_executable() ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(detour), &module)) {
+        set_detail(out_detail, "could not prepare the GetDevice detour");
         return HookInstallResult::ProtectFailed;
     }
 
-    g_hook.installed.store(true, std::memory_order_release);
-    write_abs_jmp16(static_cast<uint8_t*>(g_hook.patch_addr),
-                    reinterpret_cast<uintptr_t>(&get_device_detour));
-    (void)FlushInstructionCache(GetCurrentProcess(),
-                                g_hook.patch_addr,
-                                g_hook.saved_bytes.size());
-
-    DWORD restore_unused = 0u;
-    (void)VirtualProtect(g_hook.patch_addr, g_hook.saved_bytes.size(),
-                         old_protect, &restore_unused);
-
-    if (out_detail != nullptr) {
-        *out_detail = "hooked rage::fiDevice::GetDevice (RVA 0x00968480 -> body 0x00968490)";
+    auto* const local_dev = reinterpret_cast<FiDeviceObject*>(local_inst_addr);
+    if (!g_hook.loose_device.bind(local_dev, index, log_fn, log_user)) {
+        set_detail(out_detail, "failed to bind LooseFileDevice to fiDeviceLocal");
+        return HookInstallResult::LocalDeviceNotReady;
     }
+
+    std::array<uint8_t, kDeviceJumpSize> jump{0xE9u};
+    std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
+    auto* const target = reinterpret_cast<uint8_t*>(thunk_addr);
+    const auto patch = hook_memory::patch_code(target, kExpectedGetDeviceThunk, 0u, jump);
+    if (!patch.committed) {
+        (void)g_hook.loose_device.unbind();
+        set_detail(out_detail, patch.error);
+        return patch.differs_at == hook_memory::no_difference
+                   ? HookInstallResult::PatchBusy
+                   : HookInstallResult::PrologueMismatch;
+    }
+
+    // A caller can still be in the relay after entry restoration.
+    relay.retain();
+    g_hook.patch_addr = target;
+    g_hook.original_body = reinterpret_cast<GetDeviceFn>(base + kRvaGetDeviceBody);
+    g_hook.jump = jump;
+    g_hook.index = index;
+    g_hook.owner = this;
+    g_hook.installed.store(true, std::memory_order_release);
+    set_detail(out_detail, patch.error != nullptr ? patch.error :
+               "hooked rage::fiDevice::GetDevice (RVA 0x00968480 -> body 0x00968490)");
     return HookInstallResult::Installed;
 #endif
 }
 
-void FiDeviceHook::uninstall() noexcept {
+bool FiDeviceHook::uninstall() noexcept {
 #if VISE_VFS_WIN64
-    if (!g_hook.installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-    if (g_hook.patch_addr != nullptr) {
-        DWORD old_protect = 0u;
-        if (VirtualProtect(g_hook.patch_addr, g_hook.saved_bytes.size(),
-                           PAGE_EXECUTE_READWRITE, &old_protect)) {
-            std::memcpy(g_hook.patch_addr, g_hook.saved_bytes.data(), g_hook.saved_bytes.size());
-            (void)FlushInstructionCache(GetCurrentProcess(),
-                                        g_hook.patch_addr,
-                                        g_hook.saved_bytes.size());
-            DWORD restore_unused = 0u;
-            (void)VirtualProtect(g_hook.patch_addr, g_hook.saved_bytes.size(),
-                                 old_protect, &restore_unused);
+    bool restored = false;
+    {
+        std::lock_guard lock(g_hook.admission);
+        if (g_hook.owner != this) {
+            return true;
         }
+        g_hook.patch_store = nullptr;
+        g_hook.installed.store(false, std::memory_order_release);
+        const auto result = hook_memory::patch_code(
+            g_hook.patch_addr, g_hook.jump, 0u,
+            std::span(kExpectedGetDeviceThunk).first<kDeviceJumpSize>());
+        restored = result.committed;
     }
 
-    // Drain any in-flight GetDevice detour calls (bounded wait)
-    for (int i = 0; i < 100 && g_hook.in_flight.load(std::memory_order_acquire) > 0u; ++i) {
+    for (int i = 0; i < 100 && g_hook.in_flight.load(std::memory_order_acquire) != 0u; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    g_hook.loose_device.unbind();
-    g_hook.patch_addr = nullptr;
-    if (g_hook.in_flight.load(std::memory_order_acquire) == 0u) {
-        g_hook.original_body = nullptr;
-        g_hook.index = nullptr;
+    const bool wrapper_drained = g_hook.loose_device.unbind();
+    if (restored) {
+        std::lock_guard lock(g_hook.admission);
+        g_hook.patch_addr = nullptr;
+        g_hook.owner = nullptr;
     }
-    g_hook.game_base = 0u;
+    return restored && wrapper_drained && g_hook.in_flight.load(std::memory_order_acquire) == 0u;
+#else
+    return true;
+#endif
+}
+
+void FiDeviceHook::set_meta_path_observer(bool enabled, MetaPathObserveFn fn, void* user) noexcept {
+#if VISE_VFS_WIN64
+    if (!enabled || fn == nullptr) {
+        g_meta_log_enabled.store(false, std::memory_order_release);
+        g_meta_observe.store(nullptr, std::memory_order_release);
+        g_meta_observe_user.store(nullptr, std::memory_order_release);
+        return;
+    }
+    g_meta_observe_user.store(user, std::memory_order_release);
+    g_meta_observe.store(fn, std::memory_order_release);
+    g_meta_log_enabled.store(true, std::memory_order_release);
+#else
+    (void)enabled;
+    (void)fn;
+    (void)user;
+#endif
+}
+
+void FiDeviceHook::set_patch_store(XmlPatchStore* store) noexcept {
+#if VISE_VFS_WIN64
+    std::lock_guard lock(g_hook.admission);
+    g_hook.patch_store = store;
+#else
+    (void)store;
 #endif
 }
 
@@ -347,14 +503,6 @@ bool FiDeviceHook::installed() const noexcept {
     return g_hook.installed.load(std::memory_order_acquire);
 #else
     return false;
-#endif
-}
-
-uintptr_t FiDeviceHook::game_image_base() const noexcept {
-#if VISE_VFS_WIN64
-    return g_hook.game_base;
-#else
-    return 0u;
 #endif
 }
 

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -17,9 +18,13 @@ namespace {
 
 constexpr std::size_t max_native_map_json_bytes = 16u * 1024u * 1024u;
 constexpr std::size_t max_json_depth = 32u;
+constexpr std::size_t max_json_values = 262144u;
 constexpr std::string_view expected_native_map_schema = "vise.native_map.v1";
 
 struct JsonValue {
+    using Array = std::vector<JsonValue>;
+    using Object = std::vector<std::pair<std::string, JsonValue>>;
+
     enum class Kind {
         null_value,
         boolean,
@@ -32,9 +37,52 @@ struct JsonValue {
     Kind kind = Kind::null_value;
     bool bool_val = false;
     std::string str_val;
-    std::vector<JsonValue> array_val;
-    std::vector<std::pair<std::string, JsonValue>> object_val;
+    std::unique_ptr<Array> array_storage;
+    std::unique_ptr<Object> object_storage;
+
+    JsonValue() noexcept;
+    ~JsonValue() noexcept;
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(JsonValue&&) noexcept;
+    JsonValue(const JsonValue&) = delete;
+    JsonValue& operator=(const JsonValue&) = delete;
+
+    Array& array();
+    const Array& array() const noexcept;
+    Object& object();
+    const Object& object() const noexcept;
 };
+
+JsonValue::JsonValue() noexcept = default;
+JsonValue::~JsonValue() noexcept = default;
+JsonValue::JsonValue(JsonValue&&) noexcept = default;
+JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+JsonValue::Array& JsonValue::array()
+{
+    if (!array_storage)
+        array_storage = std::make_unique<Array>();
+    return *array_storage;
+}
+
+const JsonValue::Array& JsonValue::array() const noexcept
+{
+    static const Array empty;
+    return array_storage ? *array_storage : empty;
+}
+
+JsonValue::Object& JsonValue::object()
+{
+    if (!object_storage)
+        object_storage = std::make_unique<Object>();
+    return *object_storage;
+}
+
+const JsonValue::Object& JsonValue::object() const noexcept
+{
+    static const Object empty;
+    return object_storage ? *object_storage : empty;
+}
 
 bool is_json_whitespace(char ch) noexcept
 {
@@ -85,6 +133,15 @@ public:
         if (input_.size() > max_native_map_json_bytes) {
             error_message = "native map JSON exceeds maximum supported size";
             return false;
+        }
+
+        pos_ = 0u;
+        parsed_values_ = 0u;
+        if (input_.size() >= 3u &&
+            static_cast<unsigned char>(input_[0]) == 0xEFu &&
+            static_cast<unsigned char>(input_[1]) == 0xBBu &&
+            static_cast<unsigned char>(input_[2]) == 0xBFu) {
+            pos_ = 3u;
         }
 
         skip_whitespace();
@@ -182,6 +239,10 @@ private:
                 uint16_t unit = 0;
                 if (!parse_hex4(unit)) {
                     error_message = "invalid \\uXXXX escape in JSON string";
+                    return false;
+                }
+                if (unit == 0u) {
+                    error_message = "embedded NUL character in JSON string";
                     return false;
                 }
                 if (unit >= 0xDC00u && unit <= 0xDFFFu) {
@@ -303,7 +364,7 @@ private:
             JsonValue element;
             if (!parse_value(element, depth + 1u, error_message))
                 return false;
-            out.array_val.push_back(std::move(element));
+            out.array().push_back(std::move(element));
 
             skip_whitespace();
             if (pos_ >= input_.size()) {
@@ -339,16 +400,15 @@ private:
             return true;
         }
 
+        std::unordered_set<std::string> seen_keys;
         while (true) {
             std::string key;
             if (!parse_string(key, error_message))
                 return false;
 
-            for (const auto& existing : out.object_val) {
-                if (existing.first == key) {
-                    error_message = "duplicate JSON object key '" + key + "'";
-                    return false;
-                }
+            if (!seen_keys.insert(key).second) {
+                error_message = "duplicate JSON object key '" + key + "'";
+                return false;
             }
 
             skip_whitespace();
@@ -362,7 +422,7 @@ private:
             JsonValue value;
             if (!parse_value(value, depth + 1u, error_message))
                 return false;
-            out.object_val.emplace_back(std::move(key), std::move(value));
+            out.object().emplace_back(std::move(key), std::move(value));
 
             skip_whitespace();
             if (pos_ >= input_.size()) {
@@ -384,6 +444,11 @@ private:
 
     bool parse_value(JsonValue& out, std::size_t depth, std::string& error_message)
     {
+        if (++parsed_values_ > max_json_values) {
+            error_message = "JSON value count limit exceeded";
+            return false;
+        }
+
         skip_whitespace();
         if (pos_ >= input_.size()) {
             error_message = "unexpected end of JSON input";
@@ -415,11 +480,12 @@ private:
 
     std::string_view input_;
     std::size_t pos_ = 0;
+    std::size_t parsed_values_ = 0;
 };
 
 const JsonValue* find_member(const JsonValue& object, std::string_view key) noexcept
 {
-    for (const auto& [name, value] : object.object_val) {
+    for (const auto& [name, value] : object.object()) {
         if (name == key)
             return &value;
     }
@@ -534,17 +600,32 @@ vise_status_t NativeRegistry::register_native(uint64_t hash, NativeHandler handl
 
     std::size_t slot_index = 0;
     bool reused_slot = false;
+    bool appended_slot = false;
     if (!free_slots_.empty()) {
         slot_index = free_slots_.back();
         reused_slot = true;
     } else {
+        free_slots_.reserve(descriptors_.size() + 1u);
         slot_index = descriptors_.size();
         descriptors_.emplace_back();
+        appended_slot = true;
     }
 
-    hash_index_.emplace(hash, slot_index);
-    if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
-        name_index_.emplace(desc.name, hash);
+    bool inserted_hash = false;
+    try {
+        hash_index_.emplace(hash, slot_index);
+        inserted_hash = true;
+        if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
+            name_index_.emplace(desc.name, hash);
+        if (!desc.name.empty())
+            index_joaat_name(desc.name, hash);
+    } catch (...) {
+        if (inserted_hash)
+            hash_index_.erase(hash);
+        if (appended_slot)
+            descriptors_.pop_back();
+        throw;
+    }
 
     if (reused_slot)
         free_slots_.pop_back();
@@ -573,19 +654,38 @@ vise_status_t NativeRegistry::register_interface_method(InterfaceMethodKey key,
 
     std::size_t slot_index = 0;
     bool reused_slot = false;
+    bool appended_slot = false;
     if (!free_slots_.empty()) {
         slot_index = free_slots_.back();
         reused_slot = true;
     } else {
+        free_slots_.reserve(descriptors_.size() + 1u);
         slot_index = descriptors_.size();
         descriptors_.emplace_back();
+        appended_slot = true;
     }
 
-    interface_index_.emplace(key, slot_index);
-    if (alias_hash != 0) {
-        hash_index_.emplace(alias_hash, slot_index);
-        if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
-            name_index_.emplace(desc.name, alias_hash);
+    bool inserted_interface = false;
+    bool inserted_hash = false;
+    try {
+        interface_index_.emplace(key, slot_index);
+        inserted_interface = true;
+        if (alias_hash != 0) {
+            hash_index_.emplace(alias_hash, slot_index);
+            inserted_hash = true;
+            if (!desc.name.empty() && name_index_.find(desc.name) == name_index_.end())
+                name_index_.emplace(desc.name, alias_hash);
+            if (!desc.name.empty())
+                index_joaat_name(desc.name, alias_hash);
+        }
+    } catch (...) {
+        if (inserted_hash)
+            hash_index_.erase(alias_hash);
+        if (inserted_interface)
+            interface_index_.erase(key);
+        if (appended_slot)
+            descriptors_.pop_back();
+        throw;
     }
 
     if (reused_slot)
@@ -611,8 +711,8 @@ void NativeRegistry::remove_entry(std::size_t slot_index)
         interface_index_.erase(*removed_interface);
 
     slot.reset();
-    free_slots_.push_back(slot_index);
     --active_count_;
+    free_slots_.push_back(slot_index);
 
     if (removed_hash != 0 && !removed_name.empty()) {
         const auto name_it = name_index_.find(removed_name);
@@ -626,7 +726,55 @@ void NativeRegistry::remove_entry(std::size_t slot_index)
                 }
             }
         }
+        unindex_joaat_name(removed_name, removed_hash);
     }
+}
+
+void NativeRegistry::index_joaat_name(std::string_view name, uint64_t hash)
+{
+    if (name.empty() || hash == 0)
+        return;
+    const uint32_t full_hash = joaat(name);
+    if (joaat_name_index_.find(full_hash) == joaat_name_index_.end())
+        joaat_name_index_.emplace(full_hash, hash);
+    const std::size_t sep = name.rfind("::");
+    if (sep != std::string_view::npos && sep + 2u < name.size()) {
+        const std::string_view bare = name.substr(sep + 2u);
+        const uint32_t bare_hash = joaat(bare);
+        if (joaat_name_index_.find(bare_hash) == joaat_name_index_.end())
+            joaat_name_index_.emplace(bare_hash, hash);
+    }
+}
+
+void NativeRegistry::unindex_joaat_name(std::string_view name, uint64_t hash)
+{
+    if (name.empty() || hash == 0)
+        return;
+    const auto erase_and_refill = [&](uint32_t key) {
+        const auto it = joaat_name_index_.find(key);
+        if (it == joaat_name_index_.end() || it->second != hash)
+            return;
+        joaat_name_index_.erase(it);
+        for (const auto& candidate : descriptors_) {
+            if (!candidate.has_value() || candidate->hash == 0 || candidate->name.empty())
+                continue;
+            const std::string_view cname = candidate->name;
+            if (joaat(cname) == key) {
+                joaat_name_index_.emplace(key, candidate->hash);
+                return;
+            }
+            const std::size_t sep = cname.rfind("::");
+            if (sep != std::string_view::npos && sep + 2u < cname.size() &&
+                joaat(cname.substr(sep + 2u)) == key) {
+                joaat_name_index_.emplace(key, candidate->hash);
+                return;
+            }
+        }
+    };
+    erase_and_refill(joaat(name));
+    const std::size_t sep = name.rfind("::");
+    if (sep != std::string_view::npos && sep + 2u < name.size())
+        erase_and_refill(joaat(name.substr(sep + 2u)));
 }
 
 vise_status_t NativeRegistry::unregister_native(uint64_t hash)
@@ -672,15 +820,21 @@ vise_status_t NativeRegistry::invoke(uint64_t hash, NativeCallContext& ctx) cons
 {
     if (hash == 0)
         return VISE_ERR_NOT_FOUND;
-    const auto it = hash_index_.find(hash);
-    if (it == hash_index_.end())
-        return VISE_ERR_NOT_FOUND;
+    decltype(NativeDescriptor::handler) handler = nullptr;
+    void* user = nullptr;
+    {
+        const auto it = hash_index_.find(hash);
+        if (it == hash_index_.end())
+            return VISE_ERR_NOT_FOUND;
 
-    const auto& slot = descriptors_[it->second];
-    if (!slot.has_value() || slot->handler == nullptr)
-        return VISE_ERR_NOT_FOUND;
+        const auto& slot = descriptors_[it->second];
+        if (!slot.has_value() || slot->handler == nullptr)
+            return VISE_ERR_NOT_FOUND;
+        handler = slot->handler;
+        user = slot->user;
+    }
 
-    return slot->handler(slot->user, ctx);
+    return handler(user, ctx);
 }
 
 vise_status_t NativeRegistry::invoke_interface(InterfaceMethodKey key,
@@ -688,15 +842,21 @@ vise_status_t NativeRegistry::invoke_interface(InterfaceMethodKey key,
 {
     if (key.type_id == 0)
         return VISE_ERR_NOT_FOUND;
-    const auto it = interface_index_.find(key);
-    if (it == interface_index_.end())
-        return VISE_ERR_NOT_FOUND;
+    decltype(NativeDescriptor::handler) handler = nullptr;
+    void* user = nullptr;
+    {
+        const auto it = interface_index_.find(key);
+        if (it == interface_index_.end())
+            return VISE_ERR_NOT_FOUND;
 
-    const auto& slot = descriptors_[it->second];
-    if (!slot.has_value() || slot->handler == nullptr)
-        return VISE_ERR_NOT_FOUND;
+        const auto& slot = descriptors_[it->second];
+        if (!slot.has_value() || slot->handler == nullptr)
+            return VISE_ERR_NOT_FOUND;
+        handler = slot->handler;
+        user = slot->user;
+    }
 
-    return slot->handler(slot->user, ctx);
+    return handler(user, ctx);
 }
 
 std::optional<uint64_t> NativeRegistry::find_hash_by_name(std::string_view name) const noexcept
@@ -705,6 +865,14 @@ std::optional<uint64_t> NativeRegistry::find_hash_by_name(std::string_view name)
         return std::nullopt;
     const auto it = name_index_.find(name);
     if (it == name_index_.end())
+        return std::nullopt;
+    return it->second;
+}
+
+std::optional<uint64_t> NativeRegistry::find_hash_by_joaat(uint32_t name_joaat) const noexcept
+{
+    const auto it = joaat_name_index_.find(name_joaat);
+    if (it == joaat_name_index_.end())
         return std::nullopt;
     return it->second;
 }
@@ -738,6 +906,7 @@ void NativeRegistry::clear() noexcept
     hash_index_.clear();
     interface_index_.clear();
     name_index_.clear();
+    joaat_name_index_.clear();
     active_count_ = 0;
 }
 
@@ -770,7 +939,7 @@ NativeMapParseResult parse_native_map_json(std::string_view json)
         "natives",
     };
 
-    for (const auto& entry : root.object_val) {
+    for (const auto& entry : root.object()) {
         if (std::find(allowed_top_level.begin(), allowed_top_level.end(), entry.first) ==
             allowed_top_level.end()) {
             return make_map_error(NativeMapError::unknown_field,
@@ -815,31 +984,40 @@ NativeMapParseResult parse_native_map_json(std::string_view json)
         result.notes = notes_val->str_val;
     }
 
-    static constexpr std::array<std::string_view, 5> allowed_entry_fields = {
+    static constexpr std::array<std::string_view, 6> allowed_entry_fields = {
         "hash",
         "name",
         "rva",
         "interface_type_id",
         "method_slot",
+        "verified_x64_sig",
     };
 
     std::unordered_set<uint64_t> seen_hashes;
     std::set<InterfaceMethodKey> seen_interfaces;
-    result.entries.reserve(natives_val->array_val.size());
+    result.entries.reserve(natives_val->array().size());
 
-    for (std::size_t idx = 0; idx < natives_val->array_val.size(); ++idx) {
-        const auto& item = natives_val->array_val[idx];
+    for (std::size_t idx = 0; idx < natives_val->array().size(); ++idx) {
+        const auto& item = natives_val->array()[idx];
         if (item.kind != JsonValue::Kind::object) {
             return make_map_error(NativeMapError::invalid_field,
                                   "native map entry must be an object");
         }
 
-        for (const auto& member : item.object_val) {
+        for (const auto& member : item.object()) {
             if (std::find(allowed_entry_fields.begin(), allowed_entry_fields.end(), member.first) ==
                 allowed_entry_fields.end()) {
                 return make_map_error(NativeMapError::unknown_field,
                                       "unknown native entry field '" + member.first + "'");
             }
+        }
+
+        // Tooling metadata only. The runtime still marshals each caller's signature.
+        if (const auto* sig = find_member(item, "verified_x64_sig")) {
+            if (sig->kind != JsonValue::Kind::string || sig->str_val.size() > 256u ||
+                sig->str_val.find("->") == std::string::npos)
+                return make_map_error(NativeMapError::invalid_field,
+                                      "entry 'verified_x64_sig' must be an ABI signature");
         }
 
         NativeMapEntry entry{};

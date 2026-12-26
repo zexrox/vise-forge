@@ -1,179 +1,264 @@
 #pragma once
-#include "natives.hpp"
 
-#include <charconv>
-#include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <istream>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <system_error>
+#include <utility>
 #include <vector>
 
+// Vehicle Forge install index. Portable C++20: no Windows headers.
+// Column layout is id<TAB>16-lowercase-hex<TAB>display name.
 namespace forge_index {
 
-inline constexpr std::size_t max_packages = 256;
+inline constexpr std::size_t kMaxAddonPackages = 256;
+inline constexpr std::size_t kMaxAddonIdLength = 48;
+inline constexpr std::size_t kMaxAddonNameLength = 400;
 
-enum class Source { current, legacy };
-enum class Status { missing, unreadable, empty, invalid, partial, mismatch, ready };
-
-struct Package {
-    std::string id, name;
-    uint64_t hash;
+struct AddonPackage {
+    std::string id;
+    std::string name;
+    std::uint64_t hash = 0;
 };
 
-struct Snapshot {
-    Status status;
-    std::vector<Package> packages;
-    Source source = Source::current;
-};
-
-inline bool valid_id(std::string_view id, Source source = Source::current) {
-    if (id.empty() || id.size() > 48 ||
-        id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != id.npos) return false;
-    // Vehicle Forge requires [a-z][a-z0-9_]{1,47}. Preserve the old reader for legacy lists.
-    return source == Source::legacy || (id.size() >= 2 && id.front() >= 'a' && id.front() <= 'z');
-}
-
-// Validate UTF-8 without depending on the system code page or a Windows-only API.
-inline bool valid_name(std::string_view name) {
-    if (name.size() > 400 || name.find_first_not_of(' ') == name.npos) return false;
-    for (std::size_t i = 0; i < name.size();) {
-        const auto first = static_cast<unsigned char>(name[i++]);
-        if (first < 0x20 || first == 0x7f) return false;
-        if (first < 0x80) continue;
-        if (first < 0xc2 || first > 0xf4) return false;
-        const unsigned extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
-        if (name.size() - i < extra) return false;
-        // Exclude overlong encodings, UTF-16 surrogates and values above U+10FFFF.
-        const auto second = static_cast<unsigned char>(name[i]);
-        if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
-            (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90)) return false;
-        for (unsigned j = 0; j < extra; ++j) {
-            if ((static_cast<unsigned char>(name[i++]) & 0xc0) != 0x80) return false;
-        }
-    }
-    return true;
-}
-
-inline bool matches_hash(std::string_view text, size_t digits, uint64_t expected) {
-    if (!expected || text.size() != digits ||
-        text.find_first_not_of("0123456789abcdef") != text.npos) return false;
-    uint64_t value{};
-    return std::from_chars(text.data(), text.data() + digits, value, 16).ec == std::errc{} &&
-           value == expected;
-}
-
-// Vehicle Forge supplies VISE_STARTUP_RESOURCES for the staged session.
-// Only compare complete, recognizable sets. File age and legacy paths prove nothing.
-inline bool startup_differs(const std::filesystem::path& path, const std::vector<Package>& packages, bool* verified = nullptr) {
-    if (verified) *verified = false;
-    namespace fs = std::filesystem;
+[[nodiscard]] inline std::ifstream open(const std::filesystem::path& local) {
+    // An empty current index is authoritative. Never fall back on read errors.
     std::error_code ec;
-    // At most five resources per model, each under 100 bytes in the writer's format.
-    constexpr auto max_manifest_bytes = max_packages * 5 * 100;
-    if (!path.is_absolute() || !fs::is_regular_file(fs::symlink_status(path, ec)) ||
-        fs::file_size(path, ec) > max_manifest_bytes || ec) return false;
+    const auto current = local / "VehicleForge" / "addons.tsv";
+    const auto state = std::filesystem::symlink_status(current, ec);
+    if (state.type() == std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory)) {
+        return std::ifstream(local / "VehicleSDKStudio" / "addons.tsv");
+    }
+    if (ec || !std::filesystem::is_regular_file(state)) {
+        return {};
+    }
+    return std::ifstream(current);
+}
 
-    std::ifstream input(path, std::ios::binary);
-    std::unordered_set<std::string> files, models;
-    constexpr std::string_view info = "_vehicleinfostr.zmt";
-    std::string line;
-    while (std::getline(input, line)) {
-        if (line.ends_with('\r')) line.pop_back();
-        const auto tab = line.find('\t');
-        if (tab == line.npos || tab < 5 || tab > 80) return false;
-        const auto file = line.substr(0, tab);
-        const auto stem = file.substr(0, tab - 4);
-        const auto hex = std::string_view(line).substr(tab + 1);
-        // The producer reserves each stem across both fragment and metadata files.
-        const bool fragment = file.ends_with(".zft");
-        if (!files.insert(file).second || files.contains(stem + (fragment ? ".zmt" : ".zft"))) return false;
-        if (fragment) {
-            if (!matches_hash(hex, 16, vise_menu::natives::model_hash64(stem))) return false;
-        } else if (file.ends_with(info) || file.ends_with("_handlinginfo.zmt")) {
-            if (!matches_hash(hex, 8, vise_menu::natives::joaat32(stem))) return false;
-            if (file.ends_with(info)) models.insert(file.substr(0, file.size() - info.size()));
+[[nodiscard]] inline bool addon_id_ok(std::string_view id) noexcept {
+    if (id.empty() || id.size() > kMaxAddonIdLength) {
+        return false;
+    }
+    return id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string_view::npos;
+}
+
+[[nodiscard]] inline std::optional<std::uint64_t> parse_hex64(std::string_view hex) noexcept {
+    if (hex.size() != 16) {
+        return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    for (const char ch : hex) {
+        const auto c = static_cast<unsigned char>(ch);
+        std::uint64_t digit = 0;
+        if (c >= static_cast<unsigned char>('0') && c <= static_cast<unsigned char>('9')) {
+            digit = static_cast<std::uint64_t>(c - static_cast<unsigned char>('0'));
+        } else if (c >= static_cast<unsigned char>('a') && c <= static_cast<unsigned char>('f')) {
+            digit = static_cast<std::uint64_t>(c - static_cast<unsigned char>('a')) + 10u;
         } else {
-            return false;
+            return std::nullopt;
         }
+        value = (value << 4u) | digit;
     }
-    if (input.bad() || !input.eof() || models.empty()) return false;
-    // Consume each resource exactly once, even when one ID looks like another model's tier.
-    for (const auto& id : models) {
-        if (!valid_id(id) || !files.erase(id + ".zft") || !files.erase(id + "_hi.zft") ||
-            !files.erase(id + "_mid.zft") || !files.erase(id + "_vehicleinfostr.zmt")) return false;
-        files.erase(id + "_handlinginfo.zmt");
-    }
-    if (!files.empty()) return false;
-
-    std::unordered_set<std::string> listed;
-    for (const auto& package : packages) {
-        if (!valid_id(package.id)) return false; // Legacy-only IDs have no current startup equivalent.
-        listed.insert(package.id);
-    }
-    if (verified) *verified = listed == models;
-    return listed != models;
+    return value;
 }
 
-inline Snapshot load(const std::filesystem::path& local, const std::filesystem::path& resources = {}) {
-    namespace fs = std::filesystem;
-    if (local.empty()) return {Status::unreadable, {}};
-    auto source = Source::current;
-    auto path = local / "VehicleForge" / "addons.tsv";
-    const auto missing = [](fs::file_status state, std::error_code ec) {
-        return state.type() == fs::file_type::not_found &&
-               (!ec || ec == std::errc::no_such_file_or_directory);
-    };
-    std::error_code ec;
-    auto state = fs::symlink_status(path, ec);
-    // Only absence permits fallback. An empty current index is authoritative.
-    if (missing(state, ec)) {
-        source = Source::legacy;
-        path = local / "VehicleSDKStudio" / "addons.tsv";
-        state = fs::symlink_status(path, ec);
-        if (missing(state, ec)) return {Status::missing, {}};
+[[nodiscard]] inline unsigned char ascii_lower_byte(unsigned char c) noexcept {
+    if (c >= static_cast<unsigned char>('A') && c <= static_cast<unsigned char>('Z')) {
+        return static_cast<unsigned char>(c - static_cast<unsigned char>('A') + static_cast<unsigned char>('a'));
     }
-    if (ec || !fs::is_regular_file(state)) return {Status::unreadable, {}, source};
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return {Status::unreadable, {}, source};
+    return c;
+}
 
-    Snapshot result{Status::empty, {}, source};
-    bool rejected = false;
+[[nodiscard]] inline int ascii_icase_cmp(std::string_view left, std::string_view right) noexcept {
+    const std::size_t n = left.size() < right.size() ? left.size() : right.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char a = ascii_lower_byte(static_cast<unsigned char>(left[i]));
+        const unsigned char b = ascii_lower_byte(static_cast<unsigned char>(right[i]));
+        if (a < b) {
+            return -1;
+        }
+        if (a > b) {
+            return 1;
+        }
+    }
+    if (left.size() < right.size()) {
+        return -1;
+    }
+    if (left.size() > right.size()) {
+        return 1;
+    }
+    return 0;
+}
+
+[[nodiscard]] inline bool ascii_contains(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) {
+        return true;
+    }
+    if (needle.size() > haystack.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (ascii_lower_byte(static_cast<unsigned char>(haystack[i + j])) !=
+                ascii_lower_byte(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool is_ascii_whitespace(unsigned char c) noexcept {
+    return c == static_cast<unsigned char>(' ') || c == static_cast<unsigned char>('\t') ||
+           c == static_cast<unsigned char>('\n') || c == static_cast<unsigned char>('\r') ||
+           c == static_cast<unsigned char>('\f') || c == static_cast<unsigned char>('\v');
+}
+
+[[nodiscard]] inline std::string_view trim_ascii_whitespace(std::string_view text) noexcept {
+    while (!text.empty() && is_ascii_whitespace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1u);
+    }
+    while (!text.empty() && is_ascii_whitespace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1u);
+    }
+    return text;
+}
+
+inline void format_hash_hex16(std::uint64_t hash, char* out) noexcept {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    for (int i = 15; i >= 0; --i) {
+        out[i] = kDigits[static_cast<std::size_t>(hash & 0xFu)];
+        hash >>= 4u;
+    }
+}
+
+// Latest row for an id wins. Display order is ASCII case-insensitive name, then id.
+inline void normalize_addons(std::vector<AddonPackage>& packages) {
+    std::vector<AddonPackage> unique;
+    unique.reserve(packages.size());
+    for (auto& package : packages) {
+        const auto existing = std::find_if(unique.begin(), unique.end(),
+                                            [&](const AddonPackage& row) { return row.id == package.id; });
+        if (existing == unique.end()) {
+            unique.push_back(std::move(package));
+        } else {
+            *existing = std::move(package);
+        }
+    }
+    std::sort(unique.begin(), unique.end(), [](const AddonPackage& a, const AddonPackage& b) {
+        const int by_name = ascii_icase_cmp(a.name, b.name);
+        if (by_name != 0) {
+            return by_name < 0;
+        }
+        return a.id < b.id;
+    });
+    packages = std::move(unique);
+}
+
+// Malformed rows are skipped by the caller. A matching model hash is required so a
+// hand-edited hex column cannot point at a different vehicle than the id.
+template <typename HashFn>
+[[nodiscard]] inline std::optional<AddonPackage> parse_addon_line(std::string_view line, HashFn&& hash_fn) {
+    constexpr std::size_t kMaxLine = kMaxAddonIdLength + kMaxAddonNameLength + 32u;
+    std::string copy(line);
+    while (!copy.empty() && copy.back() == '\r') {
+        copy.pop_back();
+    }
+    if (copy.empty() || copy.size() > kMaxLine) {
+        return std::nullopt;
+    }
+    const auto tab1 = copy.find('\t');
+    if (tab1 == std::string::npos) {
+        return std::nullopt;
+    }
+    const auto tab2 = copy.find('\t', tab1 + 1u);
+    if (tab2 == std::string::npos) {
+        return std::nullopt;
+    }
+    const std::string id = copy.substr(0u, tab1);
+    const std::string hex = copy.substr(tab1 + 1u, tab2 - tab1 - 1u);
+    std::string name = copy.substr(tab2 + 1u);
+    if (!addon_id_ok(id) || name.empty() || name.size() > kMaxAddonNameLength) {
+        return std::nullopt;
+    }
+    const auto hex_hash = parse_hex64(hex);
+    if (!hex_hash.has_value()) {
+        return std::nullopt;
+    }
+    const auto hash = static_cast<std::uint64_t>(hash_fn(std::string_view(id)));
+    if (hash == 0u || hash != *hex_hash) {
+        return std::nullopt;
+    }
+    return AddonPackage{id, std::move(name), hash};
+}
+
+template <typename HashFn>
+[[nodiscard]] inline std::vector<AddonPackage> load_addons(std::istream& in, HashFn hash_fn,
+                                                           std::size_t limit = kMaxAddonPackages) {
+    std::vector<AddonPackage> result;
+    if (limit == 0u) {
+        return result;
+    }
     std::string line;
-    while (result.packages.size() < max_packages && std::getline(input, line)) {
-        if (line.ends_with('\r')) line.pop_back();
-        if (line.size() > 48 + 16 + 400 + 2) {
-            rejected = true;
+    while (std::getline(in, line)) {
+        auto parsed = parse_addon_line(line, hash_fn);
+        if (!parsed) {
             continue;
         }
-        std::istringstream row(line);
-        std::string id, hex, name;
-        if (!std::getline(row, id, '\t') || !std::getline(row, hex, '\t') ||
-            !std::getline(row, name) || !valid_id(id, source) || !valid_name(name)) {
-            rejected = true;
+        const auto existing = std::find_if(result.begin(), result.end(),
+                                            [&](const AddonPackage& row) { return row.id == parsed->id; });
+        if (existing != result.end()) {
+            *existing = std::move(*parsed);
             continue;
         }
-        const auto hash = vise_menu::natives::model_hash64(id);
-        if (!matches_hash(hex, 16, hash)) {
-            rejected = true;
-            continue;
+        if (result.size() < limit) {
+            result.push_back(std::move(*parsed));
         }
-        result.packages.push_back({id, name, hash});
     }
-    // Do not compare a capped subset against the entire startup session.
-    const bool complete = input.peek() == std::char_traits<char>::eof();
-    if (input.bad()) return {Status::unreadable, {}, source};
-    if (rejected) {
-        result.status = result.packages.empty() ? Status::invalid : Status::partial;
-    } else if (complete && startup_differs(resources, result.packages)) {
-        result.status = Status::mismatch;
-    } else if (!result.packages.empty()) {
-        result.status = Status::ready;
-    }
+    normalize_addons(result);
     return result;
+}
+
+// Empty or all-whitespace query returns every package. Otherwise a case-insensitive
+// ASCII substring match against the display name, model id, or 16-char lowercase hash.
+[[nodiscard]] inline std::vector<AddonPackage> filter_addons(const std::vector<AddonPackage>& packages,
+                                                             std::string_view query) {
+    const std::string_view needle = trim_ascii_whitespace(query);
+    if (needle.empty()) {
+        return packages;
+    }
+    std::vector<AddonPackage> matches;
+    matches.reserve(packages.size());
+    for (const AddonPackage& package : packages) {
+        char hex[16]{};
+        format_hash_hex16(package.hash, hex);
+        const std::string_view hex_view(hex, 16u);
+        if (ascii_contains(package.name, needle) || ascii_contains(package.id, needle) ||
+            ascii_contains(hex_view, needle)) {
+            matches.push_back(package);
+        }
+    }
+    return matches;
+}
+
+template <typename HashFn>
+[[nodiscard]] inline std::vector<AddonPackage> load_index(const std::filesystem::path& local, HashFn hash_fn) {
+    auto in = open(local);
+    if (!in) {
+        return {};
+    }
+    return load_addons(in, std::move(hash_fn));
 }
 
 } // namespace forge_index

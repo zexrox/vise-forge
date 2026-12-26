@@ -7,19 +7,20 @@ function(vise_offline_warnings target)
 endfunction()
 
 if(BUILD_TESTING)
-    if(WIN32)
-        add_subdirectory("${PROJECT_SOURCE_DIR}/adapters/startup" startup)
-    endif()
-
     add_executable(vise_offline_core_tests core_tests.cpp)
     target_link_libraries(vise_offline_core_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_offline_core_tests)
 
-    foreach(scenario IN ITEMS registration dispatch lifecycle shutdown deferred_stop diagnostics ui_overlay)
+    foreach(scenario IN ITEMS registration dispatch lifecycle shutdown deferred_stop diagnostics ui_overlay natives_abi events_abi sdk_14 callback_drain pause_menu_abi log_read_abi)
         add_test(NAME vise.offline.core.${scenario}
                  COMMAND vise_offline_core_tests ${scenario})
         set_tests_properties(vise.offline.core.${scenario} PROPERTIES TIMEOUT 15)
     endforeach()
+
+    add_executable(vise_ped_holder_tests ped_holder_tests.cpp)
+    target_link_libraries(vise_ped_holder_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_ped_holder_tests)
+    add_test(NAME vise.offline.core.ped_holders COMMAND vise_ped_holder_tests)
 
     add_executable(vise_scanner_tests scanner_tests.cpp)
     target_link_libraries(vise_scanner_tests PRIVATE vise::offline_core)
@@ -28,7 +29,7 @@ if(BUILD_TESTING)
     set_tests_properties(vise.offline.core.scanner PROPERTIES TIMEOUT 15)
 
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/profile_fixture_config.hpp"
-        CONTENT "#pragma once\nconstexpr auto sample_profile_path = u8R\"vise(${VISE_PROFILE_INPUT}/1.0.2.1.json)vise\";\n")
+        CONTENT "#pragma once\nconstexpr auto sample_profile_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/1.0.2.1.json)vise\";\n")
 
     add_executable(vise_profile_tests profile_tests.cpp)
     target_include_directories(vise_profile_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
@@ -37,14 +38,39 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.profiles COMMAND vise_profile_tests)
     set_tests_properties(vise.offline.core.profiles PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_game_watchdog_tests game_watchdog_tests.cpp)
+    target_include_directories(vise_game_watchdog_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+    target_link_libraries(vise_game_watchdog_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_game_watchdog_tests)
+    add_test(NAME vise.offline.core.game_watchdog COMMAND vise_game_watchdog_tests)
+    set_tests_properties(vise.offline.core.game_watchdog PROPERTIES TIMEOUT 15)
+
     add_executable(vise_core_config_tests core_config_tests.cpp)
     target_link_libraries(vise_core_config_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_core_config_tests)
     add_test(NAME vise.offline.core.config COMMAND vise_core_config_tests)
     set_tests_properties(vise.offline.core.config PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_dev_bridge_tests dev_bridge_tests.cpp)
+    target_link_libraries(vise_dev_bridge_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_dev_bridge_tests)
+    add_test(NAME vise.offline.core.dev_bridge COMMAND vise_dev_bridge_tests)
+    set_tests_properties(vise.offline.core.dev_bridge PROPERTIES TIMEOUT 20)
+
+    add_executable(vise_shop_catalog_tests shop_catalog_tests.cpp)
+    target_link_libraries(vise_shop_catalog_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_shop_catalog_tests)
+    add_test(NAME vise.offline.core.shop_catalog COMMAND vise_shop_catalog_tests)
+    set_tests_properties(vise.offline.core.shop_catalog PROPERTIES TIMEOUT 15)
+
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/native_map_fixture_config.hpp"
-        CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${VISE_PROFILE_INPUT}/natives.1.0.2.1.json)vise\";\n")
+        CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json)vise\";\n")
+
+    add_executable(vise_native_tracer_tests native_tracer_tests.cpp)
+    target_link_libraries(vise_native_tracer_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_native_tracer_tests)
+    add_test(NAME vise.offline.core.native_tracer COMMAND vise_native_tracer_tests)
+    set_tests_properties(vise.offline.core.native_tracer PROPERTIES TIMEOUT 30)
 
     add_executable(vise_native_registry_tests native_registry_tests.cpp)
     target_include_directories(vise_native_registry_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
@@ -80,11 +106,58 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.native_abi_regression COMMAND vise_native_abi_regression_tests)
     set_tests_properties(vise.offline.core.native_abi_regression PROPERTIES TIMEOUT 20)
 
+    foreach(hook IN ITEMS call_hook entry_hook jump_hook plugin_hook)
+        add_executable(vise_${hook}_tests ${hook}_tests.cpp)
+        target_link_libraries(vise_${hook}_tests PRIVATE vise::offline_core)
+        vise_offline_warnings(vise_${hook}_tests)
+        add_test(NAME vise.offline.core.${hook} COMMAND vise_${hook}_tests)
+        set_tests_properties(vise.offline.core.${hook} PROPERTIES TIMEOUT 15)
+    endforeach()
+    # Each patch snapshots system threads before suspending the other threads
+    # in the test process. Repeated patches take longer on hosts with many threads.
+    set_tests_properties(vise.offline.core.call_hook vise.offline.core.jump_hook
+                         vise.offline.core.plugin_hook PROPERTIES TIMEOUT 90)
+    set_tests_properties(vise.offline.core.entry_hook PROPERTIES TIMEOUT 150)
+
     add_executable(vise_inline_hook_tests inline_hook_tests.cpp)
     target_link_libraries(vise_inline_hook_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_inline_hook_tests)
     add_test(NAME vise.offline.core.inline_hook COMMAND vise_inline_hook_tests)
-    set_tests_properties(vise.offline.core.inline_hook PROPERTIES TIMEOUT 15)
+    set_tests_properties(vise.offline.core.inline_hook PROPERTIES TIMEOUT 90)
+
+    add_executable(vise_vtable_hook_portable_tests vtable_hook_portable_tests.cpp)
+    target_link_libraries(vise_vtable_hook_portable_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_vtable_hook_portable_tests)
+    add_test(NAME vise.offline.core.vtable_hook COMMAND vise_vtable_hook_portable_tests)
+    set_tests_properties(vise.offline.core.vtable_hook PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_game_ui_tests game_ui_tests.cpp)
+    target_link_libraries(vise_game_ui_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_game_ui_tests)
+    add_test(NAME vise.offline.core.game_ui COMMAND vise_game_ui_tests)
+
+    add_executable(vise_map_shapes_tests map_shapes_tests.cpp)
+    target_link_libraries(vise_map_shapes_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_map_shapes_tests)
+    add_test(NAME vise.offline.core.map_shapes COMMAND vise_map_shapes_tests)
+    set_tests_properties(vise.offline.core.map_shapes PROPERTIES TIMEOUT 15)
+    set_tests_properties(vise.offline.core.game_ui PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_swf_raster_tests swf_raster_tests.cpp)
+    target_link_libraries(vise_swf_raster_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_swf_raster_tests)
+    add_test(NAME vise.offline.core.swf_raster COMMAND vise_swf_raster_tests)
+    set_tests_properties(vise.offline.core.swf_raster PROPERTIES TIMEOUT 60)
+
+    add_executable(vise_swf_dump swf_dump.cpp)
+    target_link_libraries(vise_swf_dump PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_swf_dump)
+
+    add_executable(vise_game_files_tests game_files_tests.cpp)
+    target_link_libraries(vise_game_files_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_game_files_tests)
+    add_test(NAME vise.offline.core.game_files COMMAND vise_game_files_tests)
+    set_tests_properties(vise.offline.core.game_files PROPERTIES TIMEOUT 15)
 
     add_executable(vise_hud_hint_tests hud_hint_tests.cpp)
     target_link_libraries(vise_hud_hint_tests PRIVATE vise::offline_core)
@@ -98,11 +171,92 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.interaction_text COMMAND vise_interaction_text_tests)
     set_tests_properties(vise.offline.core.interaction_text PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_outfit_collections_tests outfit_collections_tests.cpp)
+    target_link_libraries(vise_outfit_collections_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_outfit_collections_tests)
+    add_test(NAME vise.offline.core.outfit_collections COMMAND vise_outfit_collections_tests)
+    set_tests_properties(vise.offline.core.outfit_collections PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_model_outfits_tests model_outfits_tests.cpp)
+    target_link_libraries(vise_model_outfits_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_model_outfits_tests)
+    add_test(NAME vise.offline.core.model_outfits COMMAND vise_model_outfits_tests)
+    set_tests_properties(vise.offline.core.model_outfits PROPERTIES TIMEOUT 15)
+    add_executable(vise_outfit_items_tests outfit_items_tests.cpp)
+    target_link_libraries(vise_outfit_items_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_outfit_items_tests)
+    add_test(NAME vise.offline.core.outfit_items COMMAND vise_outfit_items_tests)
+    set_tests_properties(vise.offline.core.outfit_items PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_timecycle_vars_tests timecycle_vars_tests.cpp)
+    target_link_libraries(vise_timecycle_vars_tests PRIVATE vise::offline_core)
+
+    add_executable(vise_anim_pose_tests anim_pose_tests.cpp)
+    target_link_libraries(vise_anim_pose_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_anim_pose_tests)
+    add_test(NAME vise.offline.core.anim_pose COMMAND vise_anim_pose_tests)
+    set_tests_properties(vise.offline.core.anim_pose PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_perf_budget_tests perf_budget_tests.cpp)
+    target_link_libraries(vise_perf_budget_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_perf_budget_tests)
+    add_test(NAME vise.offline.core.perf_budget COMMAND vise_perf_budget_tests)
+    set_tests_properties(vise.offline.core.perf_budget PROPERTIES TIMEOUT 15)
+    vise_offline_warnings(vise_timecycle_vars_tests)
+    add_test(NAME vise.offline.core.timecycle_vars COMMAND vise_timecycle_vars_tests)
+    set_tests_properties(vise.offline.core.timecycle_vars PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_vehicle_create_tests vehicle_create_tests.cpp)
+    target_link_libraries(vise_vehicle_create_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_vehicle_create_tests)
+    add_test(NAME vise.offline.core.vehicle_create COMMAND vise_vehicle_create_tests)
+    set_tests_properties(vise.offline.core.vehicle_create PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_spawn_intercept_tests spawn_intercept_tests.cpp)
+    target_link_libraries(vise_spawn_intercept_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_spawn_intercept_tests)
+    add_test(NAME vise.offline.core.spawn_intercept COMMAND vise_spawn_intercept_tests)
+    set_tests_properties(vise.offline.core.spawn_intercept PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_objective_text_tests objective_text_tests.cpp)
+    target_link_libraries(vise_objective_text_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_objective_text_tests)
+    add_test(NAME vise.offline.core.objective_text COMMAND vise_objective_text_tests)
+    set_tests_properties(vise.offline.core.objective_text PROPERTIES TIMEOUT 15)
+    add_executable(vise_gps_route_tests gps_route_tests.cpp)
+    target_link_libraries(vise_gps_route_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_gps_route_tests)
+    add_test(NAME vise.offline.core.gps_route COMMAND vise_gps_route_tests)
+    set_tests_properties(vise.offline.core.gps_route PROPERTIES TIMEOUT 15)
+    add_executable(vise_frag_breaking_tests frag_breaking_tests.cpp)
+    target_link_libraries(vise_frag_breaking_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_frag_breaking_tests)
+    add_test(NAME vise.offline.core.frag_breaking COMMAND vise_frag_breaking_tests)
+    set_tests_properties(vise.offline.core.frag_breaking PROPERTIES TIMEOUT 15)
+    add_executable(vise_cash_tests cash_tests.cpp)
+    target_link_libraries(vise_cash_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_cash_tests)
+    add_test(NAME vise.offline.core.cash COMMAND vise_cash_tests)
+    set_tests_properties(vise.offline.core.cash PROPERTIES TIMEOUT 15)
+    add_executable(vise_save_blob_tests save_blob_tests.cpp)
+    target_link_libraries(vise_save_blob_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_save_blob_tests)
+    add_test(NAME vise.offline.core.save_blob COMMAND vise_save_blob_tests)
+    set_tests_properties(vise.offline.core.save_blob PROPERTIES TIMEOUT 15)
+
     add_executable(vise_text_labels_tests text_labels_tests.cpp)
     target_link_libraries(vise_text_labels_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_text_labels_tests)
     add_test(NAME vise.offline.core.text_labels COMMAND vise_text_labels_tests)
     set_tests_properties(vise.offline.core.text_labels PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_text_messages_tests text_messages_tests.cpp)
+    target_link_libraries(vise_text_messages_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_text_messages_tests)
+    add_test(NAME vise.offline.core.text_messages COMMAND vise_text_messages_tests)
+    # Every call walks the whole 4 MiB fake heap, word by word, a few times:
+    # under a second in Release, but over 11 s in an MSVC Debug build.
+    set_tests_properties(vise.offline.core.text_messages PROPERTIES TIMEOUT 60)
 
     add_executable(vise_code_locator_tests code_locator_tests.cpp)
     target_include_directories(vise_code_locator_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
@@ -131,6 +285,30 @@ if(BUILD_TESTING)
     vise_offline_warnings(vise_fault_guard_tests)
     add_test(NAME vise.offline.core.fault_guard COMMAND vise_fault_guard_tests)
     set_tests_properties(vise.offline.core.fault_guard PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_sorted_table_tests sorted_table_tests.cpp)
+    target_link_libraries(vise_sorted_table_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_sorted_table_tests)
+    add_test(NAME vise.offline.core.sorted_table COMMAND vise_sorted_table_tests)
+    set_tests_properties(vise.offline.core.sorted_table PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_store_redirect_tests store_redirect_tests.cpp)
+    target_link_libraries(vise_store_redirect_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_store_redirect_tests)
+    add_test(NAME vise.offline.core.store_redirect COMMAND vise_store_redirect_tests)
+    set_tests_properties(vise.offline.core.store_redirect PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_native_stub_tests native_stub_tests.cpp)
+    target_link_libraries(vise_native_stub_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_native_stub_tests)
+    add_test(NAME vise.offline.core.native_stub COMMAND vise_native_stub_tests)
+    set_tests_properties(vise.offline.core.native_stub PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_hardening_regression_tests hardening_regression_tests.cpp)
+    target_link_libraries(vise_hardening_regression_tests PRIVATE vise::offline_core ${CMAKE_DL_LIBS})
+    vise_offline_warnings(vise_hardening_regression_tests)
+    add_test(NAME vise.offline.hardening_regression COMMAND vise_hardening_regression_tests)
+    set_tests_properties(vise.offline.hardening_regression PROPERTIES TIMEOUT 15)
 
     if(TARGET vise_linux_preload_portable)
         add_executable(vise_runtime_stress_tests runtime_stress_tests.cpp)
@@ -238,6 +416,15 @@ if(TARGET hello_asi)
     )
     vise_offline_warnings(vise_fault_tick_fixture)
 
+    add_library(vise_hook_fixture SHARED hook_fixture.cpp)
+    target_link_libraries(vise_hook_fixture PRIVATE vise::sdk_cpp)
+    set_target_properties(vise_hook_fixture PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "hook-fixture"
+        SUFFIX ".asi"
+    )
+    vise_offline_warnings(vise_hook_fixture)
+
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/fixtures.hpp" CONTENT [=[
 #pragma once
 constexpr auto hello_fixture = u8R"vise($<TARGET_FILE:hello_asi>)vise";
@@ -247,6 +434,7 @@ constexpr auto missing_export_fixture = u8R"vise($<TARGET_FILE:vise_missing_expo
 constexpr auto incompatible_abi_fixture = u8R"vise($<TARGET_FILE:vise_incompatible_abi_fixture>)vise";
 constexpr auto incompatible_minor_fixture = u8R"vise($<TARGET_FILE:vise_incompatible_minor_fixture>)vise";
 constexpr auto ui_fixture = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
+constexpr auto hook_fixture = u8R"vise($<TARGET_FILE:vise_hook_fixture>)vise";
 ]=])
 
     add_executable(vise_offline_smoke main.cpp)
@@ -284,10 +472,38 @@ constexpr auto ui_fixture = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
             vise_c_abi_fixture
             vise_missing_export_fixture
             vise_incompatible_abi_fixture
+            vise_hook_fixture
         )
         vise_offline_warnings(vise_plugin_manager_tests)
         add_test(NAME vise.offline.plugin_manager COMMAND vise_plugin_manager_tests)
         set_tests_properties(vise.offline.plugin_manager PROPERTIES TIMEOUT 15)
+
+        foreach(generation IN ITEMS old new fault)
+            set(fixture vise_reload_${generation}_fixture)
+            add_library(${fixture} SHARED reload_fixture.cpp)
+            target_link_libraries(${fixture} PRIVATE vise::sdk_cpp)
+            target_compile_definitions(${fixture} PRIVATE VISE_RELOAD_VERSION="${generation}")
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                target_link_options(${fixture} PRIVATE -Wl,--hash-style=both)
+            endif()
+            vise_offline_warnings(${fixture})
+        endforeach()
+        target_compile_definitions(vise_reload_fault_fixture PRIVATE VISE_RELOAD_FAULT)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/reload_fixtures.hpp" CONTENT [=[
+#pragma once
+constexpr auto reload_old = u8R"vise($<TARGET_FILE:vise_reload_old_fixture>)vise";
+constexpr auto reload_new = u8R"vise($<TARGET_FILE:vise_reload_new_fixture>)vise";
+constexpr auto reload_fault = u8R"vise($<TARGET_FILE:vise_reload_fault_fixture>)vise";
+]=])
+        target_sources(vise_plugin_manager_tests PRIVATE plugin_reload_tests.cpp)
+        add_dependencies(vise_plugin_manager_tests
+            vise_reload_old_fixture vise_reload_new_fixture vise_reload_fault_fixture vise_rejected_fixture
+        )
+        foreach(scenario IN ITEMS swap settle recovery hardening)
+            add_test(NAME vise.offline.plugin_reload.${scenario}
+                     COMMAND vise_plugin_manager_tests ${scenario})
+            set_tests_properties(vise.offline.plugin_reload.${scenario} PROPERTIES TIMEOUT 15)
+        endforeach()
 
         file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/fault_isolation_config.hpp" CONTENT [=[
 #pragma once
@@ -340,6 +556,8 @@ constexpr auto ui_fixture_path = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
 
     if(VISE_ENABLE_IMGUI_OVERLAY)
         add_executable(vise_dx12_imgui_overlay_tests dx12_imgui_overlay_tests.cpp)
+        target_compile_definitions(vise_dx12_imgui_overlay_tests PRIVATE
+            "VISE_IMAGE_TEST_ROOT=\"${PROJECT_SOURCE_DIR}/docs/assets\"")
         target_include_directories(vise_dx12_imgui_overlay_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
         target_link_libraries(vise_dx12_imgui_overlay_tests PRIVATE vise::dx12_overlay user32)
         add_dependencies(vise_dx12_imgui_overlay_tests vise_ui_fixture)
@@ -350,12 +568,20 @@ constexpr auto ui_fixture_path = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
 endif()
 
 if(WIN32 AND BUILD_TESTING AND TARGET vise_adapter_xinput1_4 AND TARGET vise_core_dll AND TARGET hello_asi)
+    add_library(vise_slow_boot_core_fixture SHARED slow_boot_core_fixture.cpp)
+    target_include_directories(vise_slow_boot_core_fixture PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
+    target_compile_definitions(vise_slow_boot_core_fixture PRIVATE VISE_BUILDING_CORE_DLL)
+    target_link_libraries(vise_slow_boot_core_fixture PRIVATE vise::sdk)
+    vise_offline_warnings(vise_slow_boot_core_fixture)
+
     set(vise_adapter_boot_config_content [=[
 #pragma once
 constexpr auto adapter_xinput_path = u8R"vise($<TARGET_FILE:vise_adapter_xinput1_4>)vise";
 constexpr auto core_dll_path = u8R"vise($<TARGET_FILE:vise_core_dll>)vise";
 constexpr auto hello_fixture = u8R"vise($<TARGET_FILE:hello_asi>)vise";
+constexpr auto c_fixture = u8R"vise($<TARGET_FILE:vise_c_abi_fixture>)vise";
 constexpr auto missing_export_fixture = u8R"vise($<TARGET_FILE:vise_missing_export_fixture>)vise";
+constexpr auto slow_boot_core_fixture = u8R"vise($<TARGET_FILE:vise_slow_boot_core_fixture>)vise";
 ]=])
     if(TARGET vise_luau_plugin)
         string(APPEND vise_adapter_boot_config_content [=[
@@ -373,7 +599,9 @@ constexpr auto luau_fixture = u8R"vise($<TARGET_FILE:vise_luau_plugin>)vise";
         vise_adapter_xinput1_4
         vise_core_dll
         hello_asi
+        vise_c_abi_fixture
         vise_missing_export_fixture
+        vise_slow_boot_core_fixture
     )
     if(TARGET vise_luau_plugin)
         add_dependencies(vise_adapter_boot_tests vise_luau_plugin)

@@ -58,6 +58,32 @@ inline constexpr float  kCarrySmoothRate  = 18.0f;
     return true;
 }
 
+// What to do with the ped PLAYER::_CHANGE_PLAYER_TO_PED just swapped away from.
+// The story protagonist is parked so a later restore can bring them back.
+// Every other replaced player ped is a temporary morph and must be deleted.
+enum class ReplacedPedAction : std::uint8_t {
+    None = 0,
+    ParkStoryProtagonist,
+    DeleteMorphedPed,
+};
+
+[[nodiscard]] inline ReplacedPedAction classify_replaced_player_ped(
+    bool old_valid,
+    bool same_as_new_player,
+    bool is_preserved_story) noexcept {
+    if (!old_valid || same_as_new_player) {
+        return ReplacedPedAction::None;
+    }
+    if (is_preserved_story) {
+        return ReplacedPedAction::ParkStoryProtagonist;
+    }
+    return ReplacedPedAction::DeleteMorphedPed;
+}
+
+// Cold script-task token scans walk up to 200k records. One script tick may
+// only consume this many 64-record batches; the cursor resumes next tick.
+inline constexpr std::uint32_t kScriptTokenScanBatchesPerCall = 24u;
+
 struct TokenCacheEntry {
     std::uintptr_t prog = 0u;
     std::uintptr_t tab = 0u;

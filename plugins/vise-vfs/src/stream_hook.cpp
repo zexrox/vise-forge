@@ -1,10 +1,8 @@
-#include <filesystem>
-#include <fstream>
-#include <sstream>
-#include <unordered_set>
-#include <vector>
-#include <cstdlib>
 #include "stream_hook.hpp"
+#include "../../scarlett_image.hpp"
+
+#include "readable_regions.hpp"
+#include <vector>
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define VISE_VFS_STREAM_WIN64 1
@@ -15,6 +13,8 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+#  include <vise/call_hook.hpp>
+#  include "hook_memory.hpp"
 #else
 #  define VISE_VFS_STREAM_WIN64 0
 #endif
@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <thread>
 
 namespace vise_vfs {
@@ -38,6 +39,7 @@ const char* stream_hook_result_name(StreamHookInstallResult r) noexcept {
         case StreamHookInstallResult::PrologueMismatch:      return "prologue_mismatch";
         case StreamHookInstallResult::TrampolineAllocFailed: return "trampoline_alloc_failed";
         case StreamHookInstallResult::ProtectFailed:         return "protect_failed";
+        case StreamHookInstallResult::PatchBusy:            return "patch_busy";
         case StreamHookInstallResult::UnsupportedPlatform:   return "unsupported_platform";
         default:                                             return "unknown";
     }
@@ -57,21 +59,29 @@ void set_detail_msg(std::string* out_detail, const char* msg) noexcept {
 
 #if VISE_VFS_STREAM_WIN64
 
-// Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) fingerprint & RVAs.
-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
-
 constexpr uintptr_t kRvaRawStreamerInstancePtr      = 0x07BC7FC0u; // RawStreamer* global
 constexpr uintptr_t kRvaRawStreamerVtable           = 0x0631CDD0u; // RawStreamer primary vtable
+constexpr uintptr_t kRvaRawIsResource               = 0x000F63B0u;
+constexpr uintptr_t kRvaRawGetResourceInfo          = 0x02A89A40u;
+constexpr uintptr_t kRvaPackIsResource              = 0x05523DB0u;
+constexpr uintptr_t kRvaPackGetResourceInfo         = 0x04EFCA60u;
 constexpr uintptr_t kRvaFiCollectionRegistryPtr     = 0x098D4B30u; // fiCollection registry global ptr
 constexpr uintptr_t kRvaGetCollection               = 0x04EFC9F0u; // fiCollection::GetCollection
 constexpr uintptr_t kRvaRegisterStreamingFile       = 0x0258E220u; // strPackfileManager::RegisterStreamingFile
-constexpr uintptr_t kRvaRegisterStreamingFileResume = 0x0258E230u; // +0x10 (49 89 CE ...)
 constexpr uintptr_t kRvaGetStreamingModuleByTypeId  = 0x055AEC90u;
 constexpr uintptr_t kRvaMakeStrIndex                = 0x04D9EDB0u;
 constexpr uintptr_t kRvaIsLoaded                    = 0x04E51F40u;
 constexpr uintptr_t kRvaSetObjectHandle             = 0x05561790u;
 constexpr uintptr_t kRvaSetResourceFlag             = 0x055AEC40u;
+constexpr uintptr_t kRvaMapTypesStore               = 0x07C21AC8u;
+constexpr uintptr_t kRvaMapTypesVtable              = 0x061D0ED0u;
+// The static initializer at 0x05BB1EA0 runs the constructor (0x05BB1EE0, which
+// stores the base vtable 0x061D0ED0) and then stores the final MapTypesStore
+// vtable 0x061CEEA0 over it, so the live store carries the latter.
+constexpr uintptr_t kRvaMapTypesVtableFinal         = 0x061CEEA0u;
+constexpr uintptr_t kRvaStreamingManagerPtr         = 0x0764B240u;
+constexpr uintptr_t kRvaGetModuleSlot               = 0x04DA24A0u;
+constexpr uintptr_t kRvaRequestPermanentMapTypes    = 0x01A24810u;
 
 // RawStreamer / fiCollection shared virtual table byte offsets.
 constexpr std::size_t kVtableOffGetEntryIndex   = 0x2A8u;
@@ -79,10 +89,12 @@ constexpr std::size_t kVtableOffGetHash32       = 0x2B0u;
 constexpr std::size_t kVtableOffGetHash64       = 0x2B8u;
 constexpr std::size_t kVtableOffGetFileTypeId   = 0x2C0u;
 constexpr std::size_t kVtableOffIsResource      = 0x308u;
+constexpr std::size_t kVtableOffGetResourceInfo = 0x318u;
 constexpr std::size_t kRawStreamerProbeSlots    = 100u; // 0x320 bytes (covers through +0x318)
 
 // strStreamingModule field & vtable byte offsets.
 constexpr std::size_t kModOffBaseIndex          = 0x08u;
+constexpr std::size_t kModOffPoolId             = 0x0Cu;
 constexpr std::size_t kModVtableOffFindSlot     = 0x10u;
 constexpr std::size_t kModVtableOffUsesHash64   = 0xC8u;
 constexpr uint32_t kLookupKindHash32            = 3u;
@@ -107,6 +119,7 @@ using GetHash32Fn             = uint32_t (*)(void* self, uint32_t handle);
 using GetHash64Fn             = uint64_t (*)(void* self, uint32_t handle);
 using GetFileTypeIdFn         = uint32_t (*)(void* self, uint32_t handle);
 using IsResourceFn            = uint8_t  (*)(void* self, uint32_t handle);
+using GetResourceInfoFn       = void*    (*)(void* self, uint32_t* out_info, uint32_t handle);
 using GetCollectionFn         = void*    (*)(void* registry, uint32_t handle);
 using RegisterStreamingFileFn = uint32_t* (*)(uint32_t* out_str_index, uint32_t handle);
 using GetStreamingModuleFn    = void*    (*)(uint32_t type_id);
@@ -117,15 +130,31 @@ using IsLoadedFn              = uint8_t  (*)(uint32_t str_index);
 using SetObjectHandleFn       = void     (*)(uint32_t* str_index, uint32_t handle);
 using SetResourceFlagFn       = void     (*)(uint32_t str_index, uint8_t is_resource);
 
+struct MapTypesRequestLookup {
+    uintptr_t table = 0u;
+    uint32_t capacity = 0u;
+    uint32_t slot = 0u;
+    uint8_t inserted = 0xFFu;
+};
+static_assert(offsetof(MapTypesRequestLookup, inserted) == 0x10u);
+using GetModuleSlotFn = uint8_t* (*)(void* mod, uint32_t local_index);
+using RequestPermanentMapTypesFn = void (*)(MapTypesRequestLookup*,
+                                             const uint32_t* store_index,
+                                             const uint32_t* stream_index,
+                                             const uint16_t* request_flags);
+
+namespace hook_memory = vise::core::hook_memory;
+constexpr std::size_t kStreamJumpSize = 5u;
+constexpr std::size_t kMovedPrologueSize = 6u; // Three complete push instructions.
+
 struct StreamHookState {
+    SRWLOCK admission = SRWLOCK_INIT;
     std::atomic<bool> installed{false};
     std::atomic<uint32_t> in_flight{0u};
     uintptr_t game_base = 0u;
-    void* patch_addr = nullptr;
-    void* trampoline = nullptr;
-    std::array<uint8_t, 16u> saved_bytes{};
-
-    RegisterStreamingFileFn original_register = nullptr;
+    uint8_t* patch_addr = nullptr;
+    std::array<uint8_t, kStreamJumpSize> jump{};
+    std::atomic<void*> trampoline{nullptr};
     GetCollectionFn fn_get_collection = nullptr;
     GetStreamingModuleFn fn_get_module = nullptr;
     MakeStrIndexFn fn_make_str_index = nullptr;
@@ -136,9 +165,44 @@ struct StreamHookState {
     StreamIndex* index = nullptr;
     StreamLogFn log_fn = nullptr;
     void* log_user = nullptr;
+    StreamHook* owner = nullptr;
+    bool bind_at_mount = true;
+    bool early_addons = false;
+    EarlyAddonRetry early_retry{};
 };
 
 StreamHookState g_stream_hook{};
+
+// Admission closes before restoring the entry point. A call that already
+// branched to the detour can always use the retained original trampoline.
+class StreamCall {
+public:
+    explicit StreamCall(const StreamHook* expected_owner = nullptr) noexcept {
+        AcquireSRWLockShared(&g_stream_hook.admission);
+        original_ = g_stream_hook.trampoline.load(std::memory_order_acquire);
+        admitted_ = g_stream_hook.installed.load(std::memory_order_relaxed) &&
+                    (expected_owner == nullptr || expected_owner == g_stream_hook.owner);
+        if (admitted_) {
+            g_stream_hook.in_flight.fetch_add(1u, std::memory_order_relaxed);
+        }
+        ReleaseSRWLockShared(&g_stream_hook.admission);
+    }
+
+    ~StreamCall() noexcept {
+        if (admitted_) {
+            g_stream_hook.in_flight.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    explicit operator bool() const noexcept { return admitted_; }
+    void* original() const noexcept { return original_; }
+    StreamCall(const StreamCall&) = delete;
+    StreamCall& operator=(const StreamCall&) = delete;
+
+private:
+    void* original_ = nullptr;
+    bool admitted_ = false;
+};
 
 template <typename Fn>
 Fn addr_to_fn(uintptr_t addr) noexcept {
@@ -148,26 +212,74 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
     return fn;
 }
 
-template <typename Fn>
-Fn vtable_slot_fn(uintptr_t vtable_addr, std::size_t byte_offset) noexcept {
-    uintptr_t slot_addr = 0u;
-    std::memcpy(&slot_addr, reinterpret_cast<const void*>(vtable_addr + byte_offset), sizeof(slot_addr));
-    return addr_to_fn<Fn>(slot_addr);
+// Preserve packfile external texture dependency metadata for loose .zdr drawable
+// overrides (1.0.2.1): RawStreamer returns -1 for collection virtual +0x1D8 (type 9),
+// so RegisterStreamingFile skips marking dependency bits and later dependency lookup
+// at 0x0528F310 reads the RawStreamer handle instead of the stock RPF handle.
+constexpr uint32_t kDrawableType = 2u;
+constexpr uintptr_t kRvaDependencyReadCall = 0x0528F310u;
+constexpr uintptr_t kRvaRegisterDependencies = 0x0518C3E0u;
+
+using GetHandleFn = void (*)(uint32_t*, uint32_t);
+using RegisterDependenciesFn = void (*)(uint32_t, uint32_t, void*);
+
+vise::core::CallHook g_dependency_hook;
+std::atomic<void*> g_original_get_handle{nullptr};
+
+// Indexed by matched_raw_idx (< 0xFFFF): high 32 bits = assigned_str_idx, low 32 bits = stock RPF handle.
+std::array<std::atomic<uint64_t>, 0xFFFFu> g_stock_handles{};
+
+void dependency_get_handle_detour(uint32_t* out, uint32_t slot) noexcept {
+    auto original = addr_to_fn<GetHandleFn>(
+        reinterpret_cast<uintptr_t>(g_original_get_handle.load(std::memory_order_acquire)));
+    if (original == nullptr) {
+        return;
+    }
+    original(out, slot);
+    const StreamCall call;
+    if (!call || out == nullptr || *out >= g_stock_handles.size()) {
+        return;
+    }
+    const uint64_t saved = g_stock_handles[*out].load(std::memory_order_acquire);
+    if (static_cast<uint32_t>(saved >> 32u) == slot && (static_cast<uint32_t>(saved) >> 16u) != 0u) {
+        *out = static_cast<uint32_t>(saved);
+    }
+}
+
+void seh_register_stock_dependencies(uintptr_t game_base,
+                                     uint32_t assigned_str_idx,
+                                     uint32_t stock_handle,
+                                     void* stock_collection) noexcept {
+    if (game_base == 0u || stock_collection == nullptr) {
+        return;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        const auto register_deps = addr_to_fn<RegisterDependenciesFn>(game_base + kRvaRegisterDependencies);
+        register_deps(assigned_str_idx, stock_handle, stock_collection);
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+#endif
+}
+
+// The detour reads from the same few game structures for every file the game
+// registers; see ReadableRegions for why their regions are remembered.
+ReadableRegions g_readable_regions;
+
+RegionAnswer query_region(uintptr_t addr) noexcept {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
+        return {};
+    }
+    const auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    return {mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u, base,
+            base + mbi.RegionSize};
 }
 
 bool is_readable_region(uintptr_t addr, size_t bytes) noexcept {
-    if (addr == 0u || bytes == 0u || addr > std::numeric_limits<uintptr_t>::max() - bytes) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
-        return false;
-    }
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (addr + bytes) <= region_end;
+    return g_readable_regions.check(addr, bytes, GetTickCount64(), query_region);
 }
 
 bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
@@ -179,11 +291,17 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
         std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_readable_regions.forget();
         return false;
     }
 #else
-    std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
-    return true;
+    SIZE_T got = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len, &got) != 0 &&
+        got == len) {
+        return true;
+    }
+    g_readable_regions.forget();
+    return false;
 #endif
 }
 
@@ -192,73 +310,50 @@ bool safe_read_ptr(uintptr_t addr, uintptr_t& out) noexcept {
     return safe_read_bytes(addr, &out, sizeof(out));
 }
 
+template <typename Fn>
+Fn vtable_slot_fn(uintptr_t vtable_addr, std::size_t byte_offset) noexcept {
+    uintptr_t slot_addr = 0u;
+    if (vtable_addr > std::numeric_limits<uintptr_t>::max() - byte_offset ||
+        !safe_read_ptr(vtable_addr + byte_offset, slot_addr)) {
+        return nullptr;
+    }
+    return addr_to_fn<Fn>(slot_addr);
+}
+
 bool safe_read_u32(uintptr_t addr, uint32_t& out) noexcept {
     out = 0u;
     return safe_read_bytes(addr, &out, sizeof(out));
 }
 
-bool match_scarlett_image_at(uintptr_t base) noexcept {
-    IMAGE_DOS_HEADER dos{};
-    if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
-    }
-    if (dos.e_lfanew <= 0 || dos.e_lfanew > 0x4000) {
-        return false;
-    }
-    IMAGE_NT_HEADERS64 nt{};
-    if (!safe_read_bytes(base + static_cast<uintptr_t>(dos.e_lfanew), &nt, sizeof(nt))) {
-        return false;
-    }
-    if (nt.Signature != IMAGE_NT_SIGNATURE ||
-        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return false;
-    }
-    return nt.OptionalHeader.SizeOfImage == kScarlettImageSize &&
-           nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
-}
+// The trampoline pushes nonvolatile registers before resuming the original
+// prologue. Register unwind codes for the instructions executed in this block.
+struct StreamTrampoline {
+    RUNTIME_FUNCTION function;
+    std::array<uint8_t, 12u> unwind;
+    std::array<uint8_t, 32u> original;
+    std::array<uint8_t, 16u> relay;
+};
+static_assert(offsetof(StreamTrampoline, unwind) % 4u == 0u);
 
-uintptr_t find_scarlett_game_base() noexcept {
-    constexpr uintptr_t kDefaultBase = 0x140000000ULL;
-    if (match_scarlett_image_at(kDefaultBase)) {
-        return kDefaultBase;
-    }
-
-    uintptr_t cursor = 0x10000u;
-    constexpr uintptr_t kMaxUserAddr = 0x00007FFFFFFF0000ULL;
-    while (cursor < kMaxUserAddr) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
-            break;
-        }
-        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t next = region_base + mbi.RegionSize;
-        if (next <= cursor) {
-            break;
-        }
-        if (mbi.State == MEM_COMMIT &&
-            reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region_base &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u) {
-            if (match_scarlett_image_at(region_base)) {
-                return region_base;
-            }
-        }
-        cursor = next;
-    }
-    return 0u;
-}
-
-void write_abs_jmp16(uint8_t* dst, uintptr_t target) noexcept {
-    // FF 25 00 00 00 00 <u64> 90 90  (16 bytes exact)
-    dst[0] = 0xFFu;
-    dst[1] = 0x25u;
-    dst[2] = 0x00u;
-    dst[3] = 0x00u;
-    dst[4] = 0x00u;
-    dst[5] = 0x00u;
-    const uint64_t addr64 = static_cast<uint64_t>(target);
-    std::memcpy(dst + 6u, &addr64, sizeof(addr64));
-    dst[14] = 0x90u;
-    dst[15] = 0x90u;
+bool prepare_trampoline(StreamTrampoline& code, uintptr_t target, uintptr_t detour) noexcept {
+    code.function.BeginAddress = offsetof(StreamTrampoline, original);
+    constexpr std::array<uint8_t, 3u> jump_r11{0x41u, 0xFFu, 0xE3u};
+    constexpr std::array<uint8_t, 2u> move_r11{0x49u, 0xBBu};
+    constexpr std::size_t resume_size = move_r11.size() + sizeof(uintptr_t) + jump_r11.size();
+    code.function.EndAddress = code.function.BeginAddress + kMovedPrologueSize + resume_size;
+    code.function.UnwindData = offsetof(StreamTrampoline, unwind);
+    // UNWIND_INFO v1, three UWOP_PUSH_NONVOL slots ordered by descending offset.
+    code.unwind = {1u, 6u, 3u, 0u, 6u, 0xD0u, 4u, 0xE0u, 2u, 0xF0u, 0u, 0u};
+    std::memcpy(code.original.data(), kExpectedRegisterPrologue.data(), kMovedPrologueSize);
+    // A register jump avoids being interpreted as an epilogue with an already
+    // restored stack. R11 is volatile and unused by the overwritten pushes.
+    auto* const resume = code.original.data() + kMovedPrologueSize;
+    const uintptr_t resume_addr = target + kMovedPrologueSize;
+    std::memcpy(resume, move_r11.data(), move_r11.size());
+    std::memcpy(resume + move_r11.size(), &resume_addr, sizeof(resume_addr));
+    std::memcpy(resume + move_r11.size() + sizeof(resume_addr), jump_r11.data(), jump_r11.size());
+    hook_memory::write_abs_jmp64(code.relay.data(), detour);
+    return RtlAddFunctionTable(&code.function, 1u, reinterpret_cast<DWORD64>(&code)) != 0;
 }
 
 bool read_verified_raw_streamer(uintptr_t game_base,
@@ -342,16 +437,21 @@ bool seh_bind_raw_file(void* raw_streamer,
 }
 
 bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
-                                uintptr_t reg_ptr_addr,
+                                uintptr_t game_base,
                                 uint32_t handle,
-                                StreamAssetMeta* out_meta) noexcept {
+                                StreamAssetMeta* out_meta,
+                                bool read_resource_version = false,
+                                void** out_collection = nullptr) noexcept {
     *out_meta = StreamAssetMeta{};
-    if (fn_get_collection == nullptr || reg_ptr_addr == 0u) {
+    if (out_collection != nullptr) {
+        *out_collection = nullptr;
+    }
+    if (fn_get_collection == nullptr || game_base == 0u) {
         return false;
     }
 
     uintptr_t reg_addr = 0u;
-    if (!safe_read_ptr(reg_ptr_addr, reg_addr) || reg_addr == 0u) {
+    if (!safe_read_ptr(game_base + kRvaFiCollectionRegistryPtr, reg_addr) || reg_addr == 0u) {
         return false;
     }
 
@@ -363,8 +463,7 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
             return false;
         }
         uintptr_t col_vt = 0u;
-        std::memcpy(&col_vt, col, sizeof(col_vt));
-        if (col_vt == 0u) {
+        if (!safe_read_ptr(reinterpret_cast<uintptr_t>(col), col_vt) || col_vt == 0u) {
             return false;
         }
         auto fn_get_type_id = vtable_slot_fn<GetFileTypeIdFn>(col_vt, kVtableOffGetFileTypeId);
@@ -381,6 +480,30 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
         out_meta->file_type_id = type_id;
         out_meta->hash32 = fn_get_hash32(col, handle);
         out_meta->hash64 = fn_get_hash64(col, handle);
+        if (read_resource_version) {
+            const bool packfile = (handle >> 16u) != 0u;
+            const auto fn_is_resource = vtable_slot_fn<IsResourceFn>(col_vt, kVtableOffIsResource);
+            const auto fn_resource_info = vtable_slot_fn<GetResourceInfoFn>(
+                col_vt, kVtableOffGetResourceInfo);
+            const auto expected_is_resource = addr_to_fn<IsResourceFn>(
+                game_base + (packfile ? kRvaPackIsResource : kRvaRawIsResource));
+            const auto expected_resource_info = addr_to_fn<GetResourceInfoFn>(
+                game_base + (packfile ? kRvaPackGetResourceInfo : kRvaRawGetResourceInfo));
+            if (fn_is_resource != expected_is_resource || fn_resource_info != expected_resource_info) {
+                return false;
+            }
+            if (fn_is_resource(col, handle) != 0u) {
+                uint32_t info[2]{};
+                fn_resource_info(col, info, handle);
+                // RegisterStreamingFile takes the high and low version nibbles
+                // from the virtual and physical size words respectively.
+                out_meta->is_resource = (info[0] & 0x7FFFFFF0u) != 0u;
+                out_meta->resource_version = ((info[0] & 0xFu) << 4u) | (info[1] & 0xFu);
+            }
+        }
+        if (out_collection != nullptr) {
+            *out_collection = col;
+        }
         return true;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -497,6 +620,57 @@ bool seh_register_addon(RegisterStreamingFileFn fn_original_register,
 #endif
 }
 
+MapTypesRequestResult seh_request_map_types(uintptr_t base, GetStreamingModuleFn get_module,
+                                           uint32_t str_index) noexcept {
+#if defined(_MSC_VER)
+    __try {
+#endif
+        uintptr_t manager = 0u;
+        if (!safe_read_ptr(base + kRvaStreamingManagerPtr, manager) || manager == 0u) {
+            return MapTypesRequestResult::NotReady;
+        }
+        void* const mod = get_module(kMapTypesFileTypeId);
+        if (mod == nullptr) {
+            return MapTypesRequestResult::NotReady;
+        }
+        const auto mod_addr = reinterpret_cast<uintptr_t>(mod);
+        uintptr_t vtable = 0u;
+        uint32_t base_index = 0u;
+        uint32_t pool_id = 0u;
+        if (mod_addr != base + kRvaMapTypesStore ||
+            !safe_read_ptr(mod_addr, vtable) ||
+            (vtable != base + kRvaMapTypesVtableFinal && vtable != base + kRvaMapTypesVtable) ||
+            !safe_read_u32(mod_addr + kModOffBaseIndex, base_index) ||
+            !safe_read_u32(mod_addr + kModOffPoolId, pool_id) || str_index < base_index) {
+            return MapTypesRequestResult::Failed;
+        }
+        const uint32_t local_index = str_index - base_index;
+        if (local_index >= kInvalidLocalSlot) {
+            return MapTypesRequestResult::Failed;
+        }
+        const auto get_slot = addr_to_fn<GetModuleSlotFn>(base + kRvaGetModuleSlot);
+        const uint32_t store_index = (pool_id & 0x3Fu) << 22u | local_index;
+        uint8_t* const slot = get_slot(mod, store_index);
+        if (slot == nullptr) {
+            return MapTypesRequestResult::Failed;
+        }
+
+        // Stock data-file loader at +0x05807E81 marks the MapTypesStore slot and
+        // acquires a permanent request keyed by its local index. The engine
+        // deduplicates this reference in the same table used by stock mounts.
+        slot[0xCu] |= 1u;
+        constexpr uint16_t request_flags = 2u;
+        MapTypesRequestLookup lookup{};
+        const auto request = addr_to_fn<RequestPermanentMapTypesFn>(base + kRvaRequestPermanentMapTypes);
+        request(&lookup, &store_index, &str_index, &request_flags);
+        return lookup.inserted <= 1u ? MapTypesRequestResult::Requested : MapTypesRequestResult::Failed;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return MapTypesRequestResult::Failed;
+    }
+#endif
+}
+
 bool seh_replace_object_handle(SetObjectHandleFn fn_set_handle,
                                SetResourceFlagFn fn_set_resource,
                                uint32_t str_index,
@@ -563,12 +737,23 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                 continue;
             }
 
+            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index->record_bind_failure();
+                ++fail_count;
+                emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
+                                entry.local_utf8_path.c_str(), rejected);
+                continue;
+            }
+
             uint16_t raw_idx = kInvalidRawEntryIndex;
             StreamAssetMeta meta{};
             const bool call_ok = seh_bind_raw_file(
                 raw_streamer, raw_vtable, entry.local_utf8_path.c_str(), &raw_idx, &meta);
 
-            if (!call_ok || raw_idx == kInvalidRawEntryIndex || meta.file_type_id >= kInvalidFileTypeId) {
+            if (!call_ok || raw_idx == kInvalidRawEntryIndex ||
+                meta.file_type_id >= kInvalidFileTypeId ||
+                (meta.hash32 == 0u && meta.hash64 == 0u)) {
                 index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index->record_bind_failure();
                 ++fail_count;
@@ -576,7 +761,9 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                                          ? "exception while querying RawStreamer"
                                          : (raw_idx == kInvalidRawEntryIndex
                                                 ? "RawStreamer::GetEntryIndex returned 0xFFFF"
-                                                : "unknown RAGE streaming file type ID (0xFF)");
+                                                : (meta.file_type_id >= kInvalidFileTypeId
+                                                       ? "unknown RAGE streaming file type ID (0xFF)"
+                                                       : "RawStreamer asset has zero hash32 and hash64"));
                 emit_stream_log(log_fn, log_user, StreamEventKind::BindFailed,
                                 entry.local_utf8_path.c_str(), reason);
                 continue;
@@ -605,18 +792,47 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
     }
 }
 
-uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handle) {
-    struct InFlightGuard {
-        std::atomic<uint32_t>& counter;
-        explicit InFlightGuard(std::atomic<uint32_t>& c) noexcept : counter(c) {
-            counter.fetch_add(1u, std::memory_order_acquire);
-        }
-        ~InFlightGuard() noexcept {
-            counter.fetch_sub(1u, std::memory_order_release);
-        }
-    };
+StreamSyncSummary sync_stream_entries(StreamIndex& index, RegisterStreamingFileFn original,
+                                      EarlyAddonRetry* early_retry) noexcept;
 
-    InFlightGuard guard(g_stream_hook.in_flight);
+uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handle) {
+    const StreamCall call;
+    const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
+        call.original()));
+    // Admission can fail while the jmp is still the first instruction (uninstall
+    // publishes installed=false before the prologue bytes are restored). A null
+    // trampoline must not be called: that is an instant CTD on the streaming thread.
+    if (original == nullptr) {
+        return out_str_index;
+    }
+    if (!call) {
+        return original(out_str_index, handle);
+    }
+
+    StreamIndex* const index = g_stream_hook.index;
+    if (index == nullptr) {
+        return original(out_str_index, handle);
+    }
+    const StreamLogFn log_fn = g_stream_hook.log_fn;
+    void* const log_user = g_stream_hook.log_user;
+    const GetCollectionFn fn_get_collection = g_stream_hook.fn_get_collection;
+    const uintptr_t game_base = g_stream_hook.game_base;
+    const bool packfile = (handle >> 16u) != 0u;
+
+    // RawStreamer mutations belong on the mount or title thread. In particular,
+    // a watcher that detects the singleton must never bind loose files itself.
+    if (packfile && index->enabled()) {
+        const auto sync = index->try_sync();
+        if (sync) {
+            if (g_stream_hook.early_addons) {
+                const auto summary = sync_stream_entries(*index, original, &g_stream_hook.early_retry);
+                g_stream_hook.early_addons = summary.not_ready != 0u;
+            } else if (g_stream_hook.bind_at_mount) {
+                (void)bind_pending_entries_live(index, game_base, log_fn, log_user);
+                g_stream_hook.bind_at_mount = false;
+            }
+        }
+    }
 
     uint32_t effective_handle = handle;
     bool intercepted = false;
@@ -624,24 +840,18 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     uint64_t matched_gen = 0u;
     uint16_t matched_raw_idx = kInvalidRawEntryIndex;
     uint32_t matched_type_id = kInvalidFileTypeId;
+    void* stock_collection = nullptr;
     std::string matched_path;
 
-    if (g_stream_hook.installed.load(std::memory_order_acquire) &&
-        g_stream_hook.index != nullptr &&
-        g_stream_hook.index->enabled() &&
-        g_stream_hook.index->has_bound_entries()) {
-        g_stream_hook.index->record_register_call();
+    if (index->enabled() && index->has_bound_entries()) {
+        index->record_register_call();
 
         // Only intercept packfile handles (collectionId = handle >> 16 != 0).
-        if ((handle >> 16u) != 0u) {
+        if (packfile) {
             try {
                 StreamAssetMeta meta{};
-                if (seh_query_collection_asset(
-                        g_stream_hook.fn_get_collection,
-                        g_stream_hook.game_base + kRvaFiCollectionRegistryPtr,
-                        handle,
-                        &meta)) {
-                    if (g_stream_hook.index->lookup_override(
+                if (seh_query_collection_asset(fn_get_collection, game_base, handle, &meta)) {
+                    if (index->lookup_override(
                             meta.file_type_id,
                             meta.hash32,
                             meta.hash64,
@@ -650,11 +860,24 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             &matched_path,
                             &matched_gen) &&
                         matched_raw_idx != kInvalidRawEntryIndex) {
-                        effective_handle = static_cast<uint32_t>(matched_raw_idx);
-                        matched_type_id = meta.file_type_id;
-                        intercepted = true;
-                        g_stream_hook.index->mark_entry_state_if_generation(
-                            matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
+                        StreamAssetMeta stock{}, loose{};
+                        if ((meta.file_type_id != kDrawableType && !is_mount_only_stream_type(meta.file_type_id)) ||
+                            (seh_query_collection_asset(fn_get_collection, game_base, handle, &stock, true,
+                                                        &stock_collection) &&
+                             seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&
+                             matches_map_override(stock, loose))) {
+                            effective_handle = matched_raw_idx;
+                            matched_type_id = meta.file_type_id;
+                            intercepted = true;
+                            index->mark_entry_state_if_generation(
+                                matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
+                        } else {
+                            index->mark_entry_state_if_generation(
+                                matched_gen, matched_entry_idx, StreamEntryState::Failed);
+                            emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
+                                            matched_path.c_str(),
+                                            "map/drawable override requires matching stock hash64 and RSC8 version");
+                        }
                     }
                 }
             } catch (...) {
@@ -664,16 +887,34 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
         }
     }
 
-    uint32_t* result = g_stream_hook.original_register(out_str_index, effective_handle);
+    uint32_t* result = original(out_str_index, effective_handle);
 
-    if (intercepted && g_stream_hook.index != nullptr) {
+    if (intercepted && index != nullptr) {
         try {
             const uint32_t* idx_ptr = (out_str_index != nullptr) ? out_str_index : result;
-            const uint32_t assigned_str_idx =
-                (idx_ptr != nullptr) ? *idx_ptr : kInvalidStrIndex;
-            g_stream_hook.index->mark_entry_state_if_generation(
+            uint32_t assigned_str_idx = kInvalidStrIndex;
+            // C++ catch below does not stop an access violation. A bad out-pointer
+            // during an MLO mount burst has to miss, not kill the streaming thread.
+            if (idx_ptr != nullptr &&
+                !safe_read_u32(reinterpret_cast<uintptr_t>(idx_ptr), assigned_str_idx)) {
+                assigned_str_idx = kInvalidStrIndex;
+            }
+            if (!valid_stream_index(assigned_str_idx)) {
+                index->mark_entry_state_if_generation(
+                    matched_gen, matched_entry_idx, StreamEntryState::Failed);
+                emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
+                                matched_path.c_str(), "mount override returned an invalid streaming index");
+                return result;
+            }
+            if (matched_type_id == kDrawableType && stock_collection != nullptr &&
+                matched_raw_idx < g_stock_handles.size()) {
+                const uint64_t saved = (uint64_t{assigned_str_idx} << 32u) | uint64_t{handle};
+                g_stock_handles[matched_raw_idx].store(saved, std::memory_order_release);
+                seh_register_stock_dependencies(game_base, assigned_str_idx, handle, stock_collection);
+            }
+            index->mark_entry_state_if_generation(
                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
-            g_stream_hook.index->record_mount_intercept();
+            index->record_mount_intercept();
 
             char detail[160];
             std::snprintf(detail, sizeof(detail),
@@ -682,7 +923,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                           static_cast<unsigned>(matched_raw_idx),
                           static_cast<unsigned>(matched_type_id),
                           static_cast<unsigned>(assigned_str_idx));
-            emit_stream_log(g_stream_hook.log_fn, g_stream_hook.log_user,
+            emit_stream_log(log_fn, log_user,
                             StreamEventKind::InterceptedAtMount,
                             matched_path.c_str(), detail);
         } catch (...) {
@@ -701,97 +942,106 @@ bool register_startup_fragments_1021(uintptr_t image, void* provider) noexcept {
     // Owner-thread only, after the provider's outer mount lock has been released.
     void* raw = nullptr;
     uintptr_t table = 0;
-    if (!provider || !read_verified_raw_streamer(image,raw,table)) return false;
-    auto reg = reinterpret_cast<RegisterStreamingFileFn>(image+kRvaRegisterStreamingFile);
-    if (std::memcmp(reinterpret_cast<void*>(reg),kExpectedRegisterPrologue.data(),
-                    kExpectedRegisterPrologue.size())) return false;
-    auto module = reinterpret_cast<GetStreamingModuleFn>(image+kRvaGetStreamingModuleByTypeId);
-    auto make = reinterpret_cast<MakeStrIndexFn>(image+kRvaMakeStrIndex);
-    using Resolve = void* (*)(const char*,uint8_t);
-    auto resolve = reinterpret_cast<Resolve>(image+0x968480);
-    struct File { std::string path; uint64_t expected; uint32_t type; uint16_t entry{}; StreamAssetMeta meta{}; };
+    if (provider == nullptr || !read_verified_raw_streamer(image, raw, table)) return false;
+    auto reg = reinterpret_cast<RegisterStreamingFileFn>(image + kRvaRegisterStreamingFile);
+    if (std::memcmp(reinterpret_cast<void*>(reg), kExpectedRegisterPrologue.data(),
+                    kExpectedRegisterPrologue.size()) != 0) {
+        return false;
+    }
+    auto module = reinterpret_cast<GetStreamingModuleFn>(image + kRvaGetStreamingModuleByTypeId);
+    auto make = reinterpret_cast<MakeStrIndexFn>(image + kRvaMakeStrIndex);
+    using Resolve = void* (*)(const char*, uint8_t);
+    auto resolve = reinterpret_cast<Resolve>(image + 0x968480u);
+    struct File {
+        std::string path;
+        uint64_t expected = 0;
+        uint32_t type = 0;
+        uint16_t entry = 0;
+        StreamAssetMeta meta{};
+    };
     try {
-    std::vector<File> files;
-    wchar_t path[32768]{};
-    auto length=GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES",path,32768);
-    if (!length || length>=32768) return false;
-    std::ifstream input{std::filesystem::path(path)};
-    std::string name,hex;
-    std::unordered_set<std::string> seen;
-    std::string line;
-    while (std::getline(input,line)) {
-        std::istringstream row(line);
-        std::string extra;
-        if (!(row>>name>>hex) || row>>extra || name.size()>80 ||
-            name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.")!=std::string::npos ||
-            name.find('.')!=name.size()-4 || !seen.insert(name).second ||
-            hex.find_first_not_of("0123456789abcdef")!=std::string::npos) return false;
-        const bool meta=name.ends_with("_vehicleinfostr.zmt") || name.ends_with("_handlinginfo.zmt");
-        if ((!meta && !name.ends_with(".zft")) || hex.size()!=(meta?8:16)) return false;
-        files.push_back({"common:/sdk_addons/"+name,std::stoull(hex,nullptr,16),meta?11u:3u});
+        wchar_t path[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
+        if (length == 0u || length >= 32768u) return false;
+        const StartupManifest manifest = load_startup_resource_manifest(std::filesystem::path(path));
+        if (manifest.status != StartupManifestStatus::Ok) return false;
+        std::vector<File> files;
+        files.reserve(manifest.files.size());
+        for (const auto& spec : manifest.files) {
+            File file;
+            file.path = spec.vfs_path;
+            file.expected = spec.expected;
+            file.type = spec.type;
+            files.push_back(std::move(file));
+        }
+        if (files.empty()) return false;
+        uint32_t local = 0;
+        uint32_t index = 0;
+        for (auto& fragment : files) {
+            if (resolve(fragment.path.c_str(), 1) != provider ||
+                !seh_bind_raw_file(raw, table, fragment.path.c_str(), &fragment.entry, &fragment.meta)) {
+                return false;
+            }
+            std::fprintf(stderr, "VISE_PREPARE %s entry=%u type=%u resource=%d hash=%llx\n",
+                         fragment.path.c_str(), static_cast<unsigned>(fragment.entry),
+                         static_cast<unsigned>(fragment.meta.file_type_id),
+                         fragment.meta.is_resource ? 1 : 0,
+                         static_cast<unsigned long long>(fragment.meta.hash64));
+            const uint64_t observed = fragment.type == 11u
+                ? static_cast<uint64_t>(fragment.meta.hash32)
+                : fragment.meta.hash64;
+            if (fragment.entry == kInvalidRawEntryIndex || fragment.meta.file_type_id != fragment.type ||
+                !fragment.meta.is_resource || observed != fragment.expected ||
+                !seh_find_existing_slot(module, make, fragment.type, fragment.meta.hash32,
+                                        fragment.meta.hash64, &local, &index) ||
+                local != kInvalidLocalSlot) {
+                return false;
+            }
+        }
+        for (auto& fragment : files) {
+            uint32_t assigned = kInvalidStrIndex;
+            if (!seh_register_addon(reg, fragment.entry, &assigned) ||
+                !seh_find_existing_slot(module, make, fragment.type, fragment.meta.hash32,
+                                        fragment.meta.hash64, &local, &index)) {
+                return false;
+            }
+            std::fprintf(stderr, "VISE_FRAGMENT %s assigned=%u local=%u lookup=%u\n",
+                         fragment.path.c_str(), assigned, local, index);
+            if (assigned == kInvalidStrIndex || local == kInvalidLocalSlot || index != assigned) return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
-    if (!input.eof() || files.empty()) return false;
-    size_t accounted=0;
-    for (const auto& member:seen) {
-        constexpr std::string_view suffix="_vehicleinfostr.zmt";
-        if (!member.ends_with(suffix)) continue;
-        const auto stem=member.substr(0,member.size()-suffix.size());
-        if (!seen.contains(stem+".zft") || !seen.contains(stem+"_hi.zft") ||
-            !seen.contains(stem+"_mid.zft")) return false;
-        accounted+=4+seen.contains(stem+"_handlinginfo.zmt");
-    }
-    if (accounted!=files.size()) return false;
-    uint32_t local{},index{};
-    for (auto& f: files) {
-        if (resolve(f.path.c_str(),1)!=provider ||
-            !seh_bind_raw_file(raw,table,f.path.c_str(),&f.entry,&f.meta)) return false;
-        std::fprintf(stderr,"VISE_PREPARE %s entry=%u type=%u resource=%d hash=%llx\n",
-            f.path.c_str(),unsigned(f.entry),unsigned(f.meta.file_type_id),int(f.meta.is_resource),
-            static_cast<unsigned long long>(f.meta.hash64));
-        if (f.entry==kInvalidRawEntryIndex || f.meta.file_type_id!=f.type || !f.meta.is_resource ||
-            (f.type==11 ? f.meta.hash32 : f.meta.hash64)!=f.expected ||
-            !seh_find_existing_slot(module,make,f.type,f.meta.hash32,f.meta.hash64,&local,&index) ||
-            local!=kInvalidLocalSlot) return false;
-    }
-    for (auto& f: files) {
-        uint32_t assigned=kInvalidStrIndex;
-        if (!seh_register_addon(reg,f.entry,&assigned) ||
-            !seh_find_existing_slot(module,make,f.type,f.meta.hash32,f.meta.hash64,&local,&index)) return false;
-        std::fprintf(stderr,"VISE_FRAGMENT %s assigned=%u local=%u lookup=%u\n",
-            f.path.c_str(),assigned,local,index);
-        if (assigned==kInvalidStrIndex || local==kInvalidLocalSlot || index!=assigned) return false;
-    }
-    return true;
-    } catch (...) { return false; }
 #else
+    (void)image;
+    (void)provider;
     return false;
 #endif
 }
 
 StreamHook::~StreamHook() noexcept {
-    uninstall();
+    (void)uninstall();
 }
 
-StreamHookInstallResult StreamHook::install(StreamIndex* index,
+StreamHookInstallResult StreamHook::install(uintptr_t base,
+                                            StreamIndex* index,
                                             StreamLogFn log_fn,
                                             void* log_user,
                                             std::string* out_detail) noexcept {
 #if !VISE_VFS_STREAM_WIN64
+    (void)base;
     (void)index;
     (void)log_fn;
     (void)log_user;
     set_detail_msg(out_detail, "Win64 host required for live RAGE9 RawStreamer/RegisterStreamingFile hook");
     return StreamHookInstallResult::UnsupportedPlatform;
 #else
-    if (g_stream_hook.installed.load(std::memory_order_acquire)) {
-        return StreamHookInstallResult::AlreadyInstalled;
-    }
     if (index == nullptr) {
         set_detail_msg(out_detail, "StreamIndex pointer is null");
         return StreamHookInstallResult::RawStreamerNotReady;
     }
 
-    const uintptr_t base = find_scarlett_game_base();
     if (base == 0u) {
         set_detail_msg(out_detail, "GTA VI 1.0.2.1 (game_scarlett_master.exe) image not mapped yet");
         return StreamHookInstallResult::GameImageNotFound;
@@ -810,131 +1060,132 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
     // Verify exact 16-byte position-independent prologue at RVA 0x0258E220
     const uintptr_t target_addr = base + kRvaRegisterStreamingFile;
     std::array<uint8_t, 16u> observed_prologue{};
-    if (!safe_read_bytes(target_addr, observed_prologue.data(), observed_prologue.size()) ||
+    if (!vise::scarlett::executable_code_at(target_addr) ||
+        !safe_read_bytes(target_addr, observed_prologue.data(), observed_prologue.size()) ||
         observed_prologue != kExpectedRegisterPrologue) {
         set_detail_msg(out_detail, "strPackfileManager::RegisterStreamingFile prologue mismatch at RVA 0x0258E220");
         return StreamHookInstallResult::PrologueMismatch;
     }
 
-    // Allocate 64-byte trampoline (RWX -> write 16 orig bytes + abs jmp to +0x10 -> RX)
-    constexpr SIZE_T kTrampolineAllocSize = 64u;
-    constexpr SIZE_T kTrampolineCodeSize = 32u;
-    void* tramp = VirtualAlloc(nullptr, kTrampolineAllocSize,
-                               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (tramp == nullptr) {
-        set_detail_msg(out_detail, "VirtualAlloc failed for RegisterStreamingFile trampoline");
+    struct AdmissionLock {
+        AdmissionLock() noexcept { AcquireSRWLockExclusive(&g_stream_hook.admission); }
+        ~AdmissionLock() noexcept { ReleaseSRWLockExclusive(&g_stream_hook.admission); }
+    } admission;
+    if (g_stream_hook.installed.load(std::memory_order_relaxed)) {
+        return StreamHookInstallResult::AlreadyInstalled;
+    }
+    if (g_stream_hook.patch_addr != nullptr ||
+        g_stream_hook.in_flight.load(std::memory_order_acquire) != 0u) {
+        set_detail_msg(out_detail, "previous stream hook has not retired");
+        return StreamHookInstallResult::PatchBusy;
+    }
+
+    hook_memory::ExecutableBlock block(target_addr);
+    if (block.data() == nullptr) {
+        set_detail_msg(out_detail, "could not allocate a near RegisterStreamingFile trampoline");
         return StreamHookInstallResult::TrampolineAllocFailed;
     }
 
-    auto* tramp_bytes = static_cast<uint8_t*>(tramp);
-    std::memcpy(tramp_bytes, observed_prologue.data(), observed_prologue.size());
-    write_abs_jmp16(tramp_bytes + 16u, base + kRvaRegisterStreamingFileResume);
-    (void)FlushInstructionCache(GetCurrentProcess(), tramp, kTrampolineCodeSize);
-
-    DWORD tramp_old_protect = 0u;
-    if (!VirtualProtect(tramp, kTrampolineAllocSize, PAGE_EXECUTE_READ, &tramp_old_protect)) {
-        (void)VirtualFree(tramp, 0u, MEM_RELEASE);
-        set_detail_msg(out_detail, "VirtualProtect(RX) failed on RegisterStreamingFile trampoline");
+    auto* const code = ::new (block.data()) StreamTrampoline{};
+    const auto detour = reinterpret_cast<uintptr_t>(&register_streaming_file_detour);
+    int32_t displacement = 0;
+    if (!hook_memory::rel32(target_addr + kStreamJumpSize,
+                            reinterpret_cast<uintptr_t>(code->relay.data()), displacement) ||
+        !prepare_trampoline(*code, target_addr, detour)) {
+        set_detail_msg(out_detail, "could not prepare RegisterStreamingFile trampoline");
         return StreamHookInstallResult::TrampolineAllocFailed;
     }
-
-    g_stream_hook.game_base = base;
-    g_stream_hook.patch_addr = reinterpret_cast<void*>(target_addr);
-    g_stream_hook.trampoline = tramp;
-    g_stream_hook.saved_bytes = observed_prologue;
-
-    g_stream_hook.original_register    = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(tramp));
-    g_stream_hook.fn_get_collection    = addr_to_fn<GetCollectionFn>(base + kRvaGetCollection);
-    g_stream_hook.fn_get_module        = addr_to_fn<GetStreamingModuleFn>(base + kRvaGetStreamingModuleByTypeId);
-    g_stream_hook.fn_make_str_index    = addr_to_fn<MakeStrIndexFn>(base + kRvaMakeStrIndex);
-    g_stream_hook.fn_is_loaded         = addr_to_fn<IsLoadedFn>(base + kRvaIsLoaded);
-    g_stream_hook.fn_set_object_handle = addr_to_fn<SetObjectHandleFn>(base + kRvaSetObjectHandle);
-    g_stream_hook.fn_set_resource_flag = addr_to_fn<SetResourceFlagFn>(base + kRvaSetResourceFlag);
-    g_stream_hook.index = index;
-    g_stream_hook.log_fn = log_fn;
-    g_stream_hook.log_user = log_user;
-
-    // Pre-bind all scanned mods/stream/ files into RawStreamer before arming the hook
-    std::size_t bind_failures = 0u;
-    const std::size_t bound_now = bind_pending_entries_live(
-        index, base, log_fn, log_user, &bind_failures);
-
-    DWORD old_protect = 0u;
-    if (!VirtualProtect(g_stream_hook.patch_addr, g_stream_hook.saved_bytes.size(),
-                        PAGE_EXECUTE_READWRITE, &old_protect)) {
-        (void)VirtualFree(tramp, 0u, MEM_RELEASE);
-        g_stream_hook.trampoline = nullptr;
-        g_stream_hook.patch_addr = nullptr;
-        g_stream_hook.original_register = nullptr;
-        g_stream_hook.index = nullptr;
-        g_stream_hook.log_fn = nullptr;
-        g_stream_hook.log_user = nullptr;
-        g_stream_hook.game_base = 0u;
-        set_detail_msg(out_detail, "VirtualProtect(RWX) failed on strPackfileManager::RegisterStreamingFile");
+    if (!block.make_executable()) {
+        (void)RtlDeleteFunctionTable(&code->function);
+        set_detail_msg(out_detail, "could not make RegisterStreamingFile trampoline executable");
         return StreamHookInstallResult::ProtectFailed;
     }
 
-    uintptr_t detour_addr = 0u;
-    auto detour_ptr = &register_streaming_file_detour;
-    std::memcpy(&detour_addr, &detour_ptr, sizeof(detour_addr));
-
-    g_stream_hook.installed.store(true, std::memory_order_release);
-    write_abs_jmp16(static_cast<uint8_t*>(g_stream_hook.patch_addr), detour_addr);
-    (void)FlushInstructionCache(GetCurrentProcess(),
-                                g_stream_hook.patch_addr,
-                                g_stream_hook.saved_bytes.size());
-
-    DWORD restore_unused = 0u;
-    (void)VirtualProtect(g_stream_hook.patch_addr, g_stream_hook.saved_bytes.size(),
-                         old_protect, &restore_unused);
-
-    if (out_detail != nullptr) {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                      "hooked strPackfileManager::RegisterStreamingFile (RVA 0x0258E220); bound %zu stream file(s) (%zu failed)",
-                      bound_now, bind_failures);
-        set_detail_msg(out_detail, buf);
+    // A caller can have branched to the detour before admission closes. Keep
+    // both the ASI and published trampoline mapped for that caller.
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(detour), &module)) {
+        (void)RtlDeleteFunctionTable(&code->function);
+        set_detail_msg(out_detail, "could not pin the streaming detour module");
+        return StreamHookInstallResult::ProtectFailed;
     }
+
+    constexpr std::array<uint8_t, 5> kExpectedDependencyReadCall{0xE8u, 0xDBu, 0x0Eu, 0xBEu, 0xFFu};
+    std::string dep_error;
+    const bool dep_hook_installed = g_dependency_hook.install(
+        reinterpret_cast<void*>(base + kRvaDependencyReadCall),
+        reinterpret_cast<void*>(&dependency_get_handle_detour),
+        kExpectedDependencyReadCall,
+        g_original_get_handle,
+        &dep_error);
+
+    std::array<uint8_t, kStreamJumpSize> jump{0xE9u};
+    std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
+    auto* const target = reinterpret_cast<uint8_t*>(target_addr);
+    const auto patch = hook_memory::patch_code(
+        target, kExpectedRegisterPrologue, 0u, jump, &g_stream_hook.trampoline, code->original.data());
+    if (!patch.committed) {
+        if (dep_hook_installed) {
+            (void)g_dependency_hook.uninstall();
+        }
+        (void)RtlDeleteFunctionTable(&code->function);
+        set_detail_msg(out_detail, patch.error);
+        return patch.differs_at == hook_memory::no_difference
+                   ? StreamHookInstallResult::PatchBusy
+                   : StreamHookInstallResult::PrologueMismatch;
+    }
+
+    block.retain();
+    g_stream_hook.game_base = base;
+    g_stream_hook.patch_addr = target;
+    g_stream_hook.jump = jump;
+    g_stream_hook.fn_get_collection    = addr_to_fn<GetCollectionFn>(base + kRvaGetCollection);
+    g_stream_hook.fn_get_module         = addr_to_fn<GetStreamingModuleFn>(base + kRvaGetStreamingModuleByTypeId);
+    g_stream_hook.fn_make_str_index     = addr_to_fn<MakeStrIndexFn>(base + kRvaMakeStrIndex);
+    g_stream_hook.fn_is_loaded          = addr_to_fn<IsLoadedFn>(base + kRvaIsLoaded);
+    g_stream_hook.fn_set_object_handle  = addr_to_fn<SetObjectHandleFn>(base + kRvaSetObjectHandle);
+    g_stream_hook.fn_set_resource_flag  = addr_to_fn<SetResourceFlagFn>(base + kRvaSetResourceFlag);
+    g_stream_hook.index = index;
+    g_stream_hook.log_fn = log_fn;
+    g_stream_hook.log_user = log_user;
+    g_stream_hook.owner = this;
+    g_stream_hook.bind_at_mount = true;
+    g_stream_hook.early_addons = early_addons_requested_;
+    g_stream_hook.early_retry = {};
+    g_stream_hook.installed.store(true, std::memory_order_release);
+
+    set_detail_msg(out_detail, patch.error != nullptr ? patch.error :
+                   "hooked strPackfileManager::RegisterStreamingFile (RVA 0x0258E220)");
     return StreamHookInstallResult::Installed;
 #endif
 }
 
-StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
-                                                          StreamLogFn log_fn,
-                                                          void* log_user) noexcept {
+#if VISE_VFS_STREAM_WIN64
+namespace {
+
+StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreamingFileFn original,
+                                      EarlyAddonRetry* early_retry) noexcept {
     StreamSyncSummary summary{};
-#if !VISE_VFS_STREAM_WIN64
-    (void)index;
-    (void)log_fn;
-    (void)log_user;
-    return summary;
-#else
-    if (!g_stream_hook.installed.load(std::memory_order_acquire) ||
-        index == nullptr || !index->enabled()) {
-        return summary;
+    auto* const index = &stream_index;
+    const bool early_addons_only = early_retry != nullptr;
+    const auto active_log_fn = g_stream_hook.log_fn;
+    void* const active_log_user = g_stream_hook.log_user;
+    if (!early_addons_only || !early_retry->prepared(stream_index)) {
+        summary.bound_now = bind_pending_entries_live(
+            index, g_stream_hook.game_base, active_log_fn, active_log_user, &summary.failures);
+        g_stream_hook.bind_at_mount = false;
     }
 
-    StreamLogFn active_log_fn = (log_fn != nullptr) ? log_fn : g_stream_hook.log_fn;
-    void* active_log_user = (log_fn != nullptr) ? log_user : g_stream_hook.log_user;
-
-    // Step 1: bind any newly scanned Pending entries (e.g. after hot-rescan) into RawStreamer
-    std::size_t bind_failures = 0u;
-    summary.bound_now = bind_pending_entries_live(
-        index, g_stream_hook.game_base, active_log_fn, active_log_user, &bind_failures);
-    summary.failures += bind_failures;
-
-    // Step 2: reconcile every BoundToRaw entry safely on the title thread
+    // Step 2: reconcile BoundToRaw entries safely on the title/mount thread
     try {
-        uint64_t gen = 0u;
-        const auto snapshot = index->snapshot_entries(&gen);
-        for (std::size_t i = 0u; i < snapshot.size(); ++i) {
-            const auto& entry = snapshot[i];
+        const auto reconcile = [&](uint64_t gen, std::size_t i, const StreamEntry& entry) {
             if (entry.state != StreamEntryState::BoundToRaw ||
                 entry.raw_entry_idx == kInvalidRawEntryIndex ||
-                entry.file_type_id >= kInvalidFileTypeId) {
-                continue;
+                entry.file_type_id >= kInvalidFileTypeId ||
+                is_mount_only_stream_type(entry.file_type_id)) {
+                return false;
             }
-
             uint32_t local_idx = kInvalidLocalSlot;
             uint32_t str_index = kInvalidStrIndex;
             if (!seh_find_existing_slot(
@@ -945,12 +1196,13 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
                     entry.hash64,
                     &local_idx,
                     &str_index)) {
-                // Streaming module not initialized yet; keep BoundToRaw to retry on a later tick
-                continue;
+                // Streaming module not initialized yet; keep BoundToRaw to retry on a later call
+                ++summary.not_ready;
+                return true;
             }
 
             bool loaded = false;
-            if (local_idx != kInvalidLocalSlot) {
+            if (local_idx != kInvalidLocalSlot && str_index != kInvalidStrIndex) {
                 if (!seh_check_is_loaded(g_stream_hook.fn_is_loaded, str_index, &loaded)) {
                     // Fail closed if IsLoaded check faulted
                     loaded = true;
@@ -958,12 +1210,15 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
             }
 
             const StreamSyncPlan plan = plan_stream_sync(local_idx, str_index, loaded);
+            if (early_addons_only && plan.action != StreamSyncAction::RegisterAddon) {
+                return false; // An addon/ file matching a stock slot is left to tick sync
+            }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {
                 uint32_t new_str_index = kInvalidStrIndex;
-                if (seh_register_addon(g_stream_hook.original_register,
+                if (seh_register_addon(original,
                                        static_cast<uint32_t>(entry.raw_entry_idx),
-                                       &new_str_index)) {
+                                       &new_str_index) && valid_stream_index(new_str_index)) {
                     index->mark_entry_state_if_generation(
                         gen, i, StreamEntryState::RegisteredAddon, new_str_index);
                     index->record_addon_registered();
@@ -984,7 +1239,7 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
                     emit_stream_log(active_log_fn, active_log_user,
                                     StreamEventKind::SyncError,
                                     entry.local_utf8_path.c_str(),
-                                    "exception during add-on RegisterStreamingFile");
+                                    "RegisterStreamingFile failed or returned an invalid streaming index");
                 }
             } else if (plan.action == StreamSyncAction::ReplaceLate) {
                 if (seh_replace_object_handle(g_stream_hook.fn_set_object_handle,
@@ -1030,61 +1285,82 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread(StreamIndex* index,
                                 StreamEventKind::SkippedLoaded,
                                 entry.local_utf8_path.c_str(), detail);
             }
+            return false;
+        };
+        if (early_addons_only) {
+            early_retry->reconcile(*index, reconcile);
+        } else {
+            uint64_t gen = 0u;
+            const auto snapshot = index->snapshot_entries(&gen);
+            for (std::size_t i = 0u; i < snapshot.size(); ++i) {
+                reconcile(gen, i, snapshot[i]);
+            }
+            request_registered_map_types(*index, summary,
+                [&](uint32_t str_index) {
+                    return seh_request_map_types(g_stream_hook.game_base, g_stream_hook.fn_get_module, str_index);
+                },
+                [&](StreamEventKind kind, const char* path, const char* detail) {
+                    emit_stream_log(active_log_fn, active_log_user, kind, path, detail);
+                });
         }
     } catch (...) {
     }
 
     return summary;
-#endif
 }
 
-void StreamHook::uninstall() noexcept {
-#if VISE_VFS_STREAM_WIN64
-    if (!g_stream_hook.installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
+} // namespace
+#endif
 
-    if (g_stream_hook.patch_addr != nullptr) {
-        DWORD old_protect = 0u;
-        if (VirtualProtect(g_stream_hook.patch_addr, g_stream_hook.saved_bytes.size(),
-                           PAGE_EXECUTE_READWRITE, &old_protect)) {
-            std::memcpy(g_stream_hook.patch_addr,
-                        g_stream_hook.saved_bytes.data(),
-                        g_stream_hook.saved_bytes.size());
-            (void)FlushInstructionCache(GetCurrentProcess(),
-                                        g_stream_hook.patch_addr,
-                                        g_stream_hook.saved_bytes.size());
-            DWORD restore_unused = 0u;
-            (void)VirtualProtect(g_stream_hook.patch_addr, g_stream_hook.saved_bytes.size(),
-                                 old_protect, &restore_unused);
+StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
+#if VISE_VFS_STREAM_WIN64
+    const StreamCall call(this);
+    if (call && g_stream_hook.index != nullptr && g_stream_hook.index->enabled()) {
+        const auto sync = g_stream_hook.index->try_sync();
+        if (sync) {
+            const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
+                call.original()));
+            return sync_stream_entries(*g_stream_hook.index, original, nullptr);
         }
     }
+#endif
+    return {};
+}
 
-    // Drain any in-flight RegisterStreamingFile detour calls (bounded wait)
-    for (int i = 0; i < 200 && g_stream_hook.in_flight.load(std::memory_order_acquire) > 0u; ++i) {
+bool StreamHook::uninstall() noexcept {
+#if VISE_VFS_STREAM_WIN64
+    AcquireSRWLockExclusive(&g_stream_hook.admission);
+    if (g_stream_hook.owner != this) {
+        ReleaseSRWLockExclusive(&g_stream_hook.admission);
+        return true;
+    }
+    g_stream_hook.installed.store(false, std::memory_order_release);
+    if (g_dependency_hook.installed()) {
+        (void)g_dependency_hook.uninstall();
+    }
+    for (auto& slot : g_stock_handles) {
+        slot.store(0u, std::memory_order_release);
+    }
+    if (g_stream_hook.patch_addr != nullptr) {
+        const auto result = hook_memory::patch_code(
+            g_stream_hook.patch_addr, g_stream_hook.jump, 0u,
+            std::span(kExpectedRegisterPrologue).first<kStreamJumpSize>());
+        if (result.committed) {
+            g_stream_hook.patch_addr = nullptr;
+        }
+    }
+    const bool restored = g_stream_hook.patch_addr == nullptr;
+    if (restored) {
+        g_stream_hook.owner = nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_stream_hook.admission);
+
+    for (int i = 0; i < 200 && g_stream_hook.in_flight.load(std::memory_order_acquire) != 0u; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-
-    const bool drained = (g_stream_hook.in_flight.load(std::memory_order_acquire) == 0u);
-    if (g_stream_hook.trampoline != nullptr && drained) {
-        (void)VirtualFree(g_stream_hook.trampoline, 0u, MEM_RELEASE);
-    }
-
-    g_stream_hook.trampoline = nullptr;
-    g_stream_hook.patch_addr = nullptr;
-    if (drained) {
-        g_stream_hook.original_register = nullptr;
-    }
-    g_stream_hook.fn_get_collection = nullptr;
-    g_stream_hook.fn_get_module = nullptr;
-    g_stream_hook.fn_make_str_index = nullptr;
-    g_stream_hook.fn_is_loaded = nullptr;
-    g_stream_hook.fn_set_object_handle = nullptr;
-    g_stream_hook.fn_set_resource_flag = nullptr;
-    g_stream_hook.index = nullptr;
-    g_stream_hook.log_fn = nullptr;
-    g_stream_hook.log_user = nullptr;
-    g_stream_hook.game_base = 0u;
+    return restored && g_stream_hook.in_flight.load(std::memory_order_acquire) == 0u;
+#else
+    return true;
 #endif
 }
 
@@ -1096,11 +1372,43 @@ bool StreamHook::installed() const noexcept {
 #endif
 }
 
-uintptr_t StreamHook::game_image_base() const noexcept {
-#if VISE_VFS_STREAM_WIN64
-    return g_stream_hook.game_base;
+std::vector<StreamingPoolEntry> snapshot_streaming_pools_1021(uintptr_t base) noexcept {
+#if !VISE_VFS_STREAM_WIN64
+    (void)base;
+    return {};
 #else
-    return 0u;
+    try {
+        constexpr uintptr_t kTableBytes = kStreamingModuleTableCount * sizeof(uintptr_t);
+        if (base == 0u ||
+            base > std::numeric_limits<uintptr_t>::max() - kRvaStreamingModuleTable1021 ||
+            base + kRvaStreamingModuleTable1021 >
+                std::numeric_limits<uintptr_t>::max() - (kTableBytes - 1u)) {
+            return {};
+        }
+        const uintptr_t table = base + kRvaStreamingModuleTable1021;
+        std::vector<StreamingPoolEntry> pools;
+        pools.reserve(48u);
+        for (std::size_t index = 0u; index < kStreamingModuleTableCount; ++index) {
+            const uintptr_t slot = table + index * sizeof(uintptr_t);
+            uintptr_t mod = 0u;
+            if (!safe_read_ptr(slot, mod) || mod == 0u ||
+                mod > std::numeric_limits<uintptr_t>::max() - (kStreamingModuleHeaderSize - 1u)) {
+                continue;
+            }
+            std::array<uint8_t, kStreamingModuleHeaderSize> raw{};
+            if (!safe_read_bytes(mod, raw.data(), raw.size())) {
+                continue;
+            }
+            std::optional<StreamingPoolEntry> parsed = parse_streaming_module_header(
+                raw.data(), raw.size(), static_cast<uint32_t>(index));
+            if (parsed.has_value()) {
+                pools.push_back(std::move(*parsed));
+            }
+        }
+        return pools;
+    } catch (...) {
+        return {};
+    }
 #endif
 }
 

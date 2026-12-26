@@ -1,4 +1,3 @@
-#include <vise_startup_vfs.h>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,6 +8,7 @@
 
 #include <vise/offline_core.hpp>
 #include <vise.hpp>
+#include <vise_startup_vfs.h>
 
 #include <cstdio>
 #include <string_view>
@@ -79,15 +79,16 @@ int main(int argc, char** argv) {
         GetProcAddress(mod, "vise_vfs_on_filesystem_ready_v1"));
     auto query = reinterpret_cast<vise_vfs_startup_query_fn>(
         GetProcAddress(mod, VISE_VFS_STARTUP_QUERY_V1));
-    if (vise_vfs_discover_startup_v1(nullptr) ||
+    if (vise_vfs_discover_startup_v1(nullptr) != nullptr ||
         vise_vfs_discover_startup_v1(query) != ready) {
         FreeLibrary(mod);
         return fail("startup ABI discovery or legacy compatibility");
     }
-    if (!ready || ready() != VISE_VFS_NO_RUNTIME) {
+    if (ready == nullptr || ready() != VISE_VFS_NO_RUNTIME) {
         FreeLibrary(mod);
         return fail("early notification before plugin startup");
     }
+
     SmokeLogState logs{};
     {
         vise::offline::Core core(&smoke_log, &logs, false);
@@ -110,6 +111,7 @@ int main(int argc, char** argv) {
             FreeLibrary(mod);
             return fail("unexpected offline filesystem ready result");
         }
+
         for (int i = 0; i < 65; ++i) {
             if (core.dispatch(1.0 / 60.0) != VISE_OK) {
                 session.stop();
@@ -124,7 +126,10 @@ int main(int argc, char** argv) {
         }
 
         session.stop();
-        if (ready() != VISE_VFS_NO_RUNTIME) return fail("notification after shutdown");
+        if (ready() != VISE_VFS_NO_RUNTIME) {
+            FreeLibrary(mod);
+            return fail("notification after shutdown");
+        }
     }
 
     FreeLibrary(mod);

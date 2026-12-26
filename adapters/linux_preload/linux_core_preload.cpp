@@ -2,15 +2,19 @@
 #  define _GNU_SOURCE
 #endif
 
+#include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
+#include "linux_worker_boot.hpp"
 #include "proc_maps_parser.hpp"
 
 #include <vise/core_config.hpp>
 #include <vise/core_runtime.h>
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/mod_package.hpp>
 #include <vise/offline_core.hpp>
+#include <vise/plugin_worker.hpp>
 #include <vise/profile.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
@@ -40,7 +44,13 @@
 
 #if defined(__linux__)
 #  include <cerrno>
+#  include <cstdio>
 #  include <dlfcn.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <link.h>
+#  include <pthread.h>
+#  include <sched.h>
 #  include <sys/syscall.h>
 #  include <sys/uio.h>
 #  include <unistd.h>
@@ -53,6 +63,75 @@ static_assert(offsetof(vise_core_status_info_t, tick_count) == VISE_CORE_STATUS_
 static_assert(sizeof(vise_core_status_info_t) == 40u);
 static_assert(vise::core::NativeCallContext::max_native_args == VISE_NATIVE_MAX_ARGS);
 static_assert(VISE_NATIVE_MAX_ARGS == 32u);
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define VISE_INTERPOSE __attribute__((visibility("default"), used))
+#else
+#  define VISE_INTERPOSE
+#endif
+
+#if defined(__linux__)
+// dl_iterate_phdr takes a C function pointer. A C++-linkage callback is a
+// pedantic error, and extern "C" inside an anonymous namespace is ill-formed.
+// Keep this callback at global scope. Do not cast the function pointer.
+struct ViseLinuxRuntimeLibs {
+    char asan[4096];
+    char libc[4096];
+    char pthread[4096];
+};
+
+static void vise_linux_copy_runtime_path(char* dest, std::size_t dest_size, const char* src) noexcept
+{
+    if (dest == nullptr || dest_size == 0)
+        return;
+    if (dest[0] != '\0')
+        return;
+    std::size_t i = 0;
+    if (src != nullptr) {
+        for (; i + 1 < dest_size && src[i] != '\0'; ++i)
+            dest[i] = src[i];
+    }
+    dest[i] = '\0';
+}
+
+static bool vise_linux_starts_with(const char* text, const char* prefix) noexcept
+{
+    if (text == nullptr || prefix == nullptr)
+        return false;
+    for (std::size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (text[i] != prefix[i])
+            return false;
+    }
+    return true;
+}
+
+extern "C" __attribute__((visibility("hidden"))) int vise_linux_note_runtime_lib(
+    struct dl_phdr_info* info,
+    size_t,
+    void* raw)
+{
+    if (info == nullptr || raw == nullptr || info->dlpi_name == nullptr || info->dlpi_name[0] == '\0')
+        return 0;
+    auto* libs = static_cast<ViseLinuxRuntimeLibs*>(raw);
+    const char* path = info->dlpi_name;
+    const char* base = path;
+    for (const char* p = path; *p != '\0'; ++p) {
+        if (*p == '/')
+            base = p + 1;
+    }
+    if (vise_linux_starts_with(base, "libasan.so") || vise_linux_starts_with(base, "libclang_rt.asan"))
+        vise_linux_copy_runtime_path(libs->asan, sizeof(libs->asan), path);
+    else if (vise_linux_starts_with(base, "libc.so") || vise_linux_starts_with(base, "libc.musl-"))
+        vise_linux_copy_runtime_path(libs->libc, sizeof(libs->libc), path);
+    else if (vise_linux_starts_with(base, "libpthread.so"))
+        vise_linux_copy_runtime_path(libs->pthread, sizeof(libs->pthread), path);
+    return 0;
+}
+
+// pthread_atfork's child handler is a C function. The body is defined after
+// the anonymous namespace so it can see the passthrough flag.
+extern "C" __attribute__((visibility("hidden"))) void vise_linux_atfork_child_passthrough();
+#endif
 
 namespace {
 
@@ -79,6 +158,7 @@ using Gta6ScriptInterpFn = void(VISE_MS_ABI*)(void*);
 std::atomic<int32_t> g_state{VISE_CORE_STOPPED};
 std::atomic<uint32_t> g_loaded_plugins{0u};
 std::atomic<uint32_t> g_failed_plugins{0u};
+std::atomic<uint32_t> g_reloadable_plugins{0u};
 std::atomic<uint64_t> g_matched_image_base{0u};
 std::atomic<uint64_t> g_tick_count{0u};
 std::atomic<uint32_t> g_luau_watch_active{0u};
@@ -88,16 +168,37 @@ std::mutex g_core_dispatch_mutex{};
 
 struct LiveScriptBridge {
     std::atomic<bool> active{false};
-    std::atomic<uint32_t> in_dispatch{0u};
+    std::atomic<uint32_t> in_detour{0u};
     std::atomic_flag dispatch_lock{};
     std::atomic<void*> original_interp{nullptr};
-    vise::offline::Core* core = nullptr;
+    std::atomic<vise::offline::Core*> core{nullptr};
     std::chrono::steady_clock::duration tick_interval{};
     std::chrono::steady_clock::time_point last_tick{};
     std::chrono::steady_clock::time_point next_tick{};
     std::atomic<uint64_t> total_ticks{0u};
     bool initialized_clock = false;
+    // game_tick = frame: tick once per game frame number instead of at tick_hz.
+    bool every_frame = false;
+    vise::linux_preload::FrameTickState frame_tick{};
 };
+
+constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
+// Script threads of one frame run within a few milliseconds; after the first tick a new
+// frame number only counts once this long has passed since the last tick.
+constexpr auto kMinFrameGap = std::chrono::milliseconds(1);
+
+// The game's frame number through the core's native registry (the live native
+// path is fault-guarded). Empty when the native is not registered or fails.
+std::optional<uint32_t> read_game_frame_count(const vise::offline::Core& core) noexcept
+{
+    const auto* registry = core.native_registry();
+    if (!registry || !registry->contains(kGetFrameCountHash))
+        return std::nullopt;
+    vise::core::NativeCallContext ctx{};
+    if (registry->invoke(kGetFrameCountHash, ctx) != VISE_OK || ctx.return_count < 1u)
+        return std::nullopt;
+    return static_cast<uint32_t>(ctx.returns[0]);
+}
 
 LiveScriptBridge g_script_bridge{};
 
@@ -111,9 +212,11 @@ bool safe_read_self_memory(uint64_t address, void* out, std::size_t length) noex
 {
     if (address == 0u || out == nullptr || length == 0u)
         return false;
+    if (length > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()))
+        return false;
 
 #if defined(__linux__)
-    if (length <= static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
+    {
         struct iovec local_iov{};
         local_iov.iov_base = out;
         local_iov.iov_len = length;
@@ -124,10 +227,13 @@ bool safe_read_self_memory(uint64_t address, void* out, std::size_t length) noex
 
         ssize_t read_bytes = -1;
         do {
+            errno = 0;
             read_bytes = process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0);
         } while (read_bytes < 0 && errno == EINTR);
         if (read_bytes == static_cast<ssize_t>(length))
             return true;
+        if (read_bytes != -1 || (errno != EPERM && errno != ENOSYS))
+            return false;
     }
 #endif
 
@@ -307,13 +413,16 @@ std::vector<DiscoveredLiveHandler> discover_live_pdata_natives(uint64_t image_ba
                     c.cursor.store(idx_cur, std::memory_order_relaxed);
 
                     const uint32_t begin_rva = c.table[idx].begin_address;
-                    if (begin_rva == 0u || begin_rva >= c.image_size)
+                    const uint32_t end_rva = c.table[idx].end_address;
+                    if (begin_rva == 0u || begin_rva >= c.image_size || end_rva <= begin_rva)
                         continue;
 
                     const uint8_t* entry_ptr = c.image_begin + begin_rva;
+                    const uint8_t* function_end =
+                        end_rva < c.image_size ? c.image_begin + end_rva : c.image_end;
                     uint64_t hash = 0u;
                     if (vise::linux_preload::extract_gta6_native_hash_from_stub(
-                            entry_ptr, c.image_begin, c.image_end, 0u, hash)) {
+                            entry_ptr, c.image_begin, c.image_end, 0u, hash, function_end)) {
                         c.out_buffer[out_cur++] = DiscoveredLiveHandler{
                             hash,
                             const_cast<uint8_t*>(entry_ptr),
@@ -347,15 +456,6 @@ std::vector<DiscoveredLiveHandler> discover_live_pdata_natives(uint64_t image_ba
 // -----------------------------------------------------------------------------
 // ABI 1.1 live native trampoline & script-thread inline detour (ms_abi boundary)
 // -----------------------------------------------------------------------------
-
-template <typename FnPtr>
-FnPtr ptr_to_fn(void* ptr) noexcept
-{
-    FnPtr fn = nullptr;
-    static_assert(sizeof(FnPtr) == sizeof(void*));
-    std::memcpy(&fn, &ptr, sizeof(fn));
-    return fn;
-}
 
 template <typename FnPtr>
 void* fn_to_ptr(FnPtr fn) noexcept
@@ -451,6 +551,14 @@ vise_status_t live_gta6_native_trampoline(void* user,
 
 void VISE_MS_ABI script_tick_detour(void* script_thread)
 {
+    g_script_bridge.in_detour.fetch_add(1u, std::memory_order_acq_rel);
+    struct DetourScopeGuard {
+        ~DetourScopeGuard() noexcept
+        {
+            g_script_bridge.in_detour.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    } detour_guard{};
+
     const Gta6ScriptInterpFn orig =
         ptr_to_script_interp(g_script_bridge.original_interp.load(std::memory_order_acquire));
     if (orig)
@@ -466,25 +574,44 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
     if (g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire))
         return;
 
-    g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
     struct DispatchScopeGuard {
         bool& reentrancy_flag;
         ~DispatchScopeGuard() noexcept
         {
             reentrancy_flag = false;
-            g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
             g_script_bridge.dispatch_lock.clear(std::memory_order_release);
         }
     } guard{in_vise_tick};
 
-    if (g_script_bridge.active.load(std::memory_order_acquire) && g_script_bridge.core) {
+    if (g_script_bridge.active.load(std::memory_order_acquire) &&
+        g_script_bridge.core.load(std::memory_order_acquire) != nullptr) {
         const auto now = std::chrono::steady_clock::now();
         if (!g_script_bridge.initialized_clock) {
             g_script_bridge.last_tick = now;
             g_script_bridge.next_tick = now;
             g_script_bridge.initialized_clock = true;
         }
-        if (now >= g_script_bridge.next_tick && has_valid_title_thread_tls()) {
+        bool due = now >= g_script_bridge.next_tick;
+        std::optional<uint32_t> game_frame;
+        // game_tick = frame: due when the game's frame number has moved on since the
+        // last tick, whether or not tick_interval has passed. Without a frame number
+        // (native missing or failed) the tick_interval deadline above still applies.
+        // The first tick reads it too, so a second visit in that frame does not tick.
+        const bool gap_ok = now - g_script_bridge.last_tick >= kMinFrameGap;
+        if (g_script_bridge.every_frame && (gap_ok || !g_script_bridge.frame_tick.frame_known) &&
+            has_valid_title_thread_tls()) {
+            // Under the dispatch mutex, as the dispatch below: shutdown clears `core`
+            // under it, so a detour that outlives shutdown's drain wait never reads
+            // through a released Core. Released before the dispatch block takes it.
+            std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+            if (auto* frame_core = g_script_bridge.core.load(std::memory_order_acquire);
+                g_script_bridge.active.load(std::memory_order_acquire) && frame_core != nullptr) {
+                game_frame = read_game_frame_count(*frame_core);
+                due = vise::linux_preload::frame_tick_due(due, game_frame,
+                                                          g_script_bridge.frame_tick, gap_ok);
+            }
+        }
+        if (due && has_valid_title_thread_tls()) {
             const double raw_dt =
                 std::chrono::duration<double>(now - g_script_bridge.last_tick).count();
             g_script_bridge.last_tick = now;
@@ -493,9 +620,10 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
             in_vise_tick = true;
             try {
                 std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                if (g_script_bridge.active.load(std::memory_order_acquire) &&
-                    g_script_bridge.core) {
-                    (void)g_script_bridge.core->dispatch(dt_seconds);
+                if (auto* active_core = g_script_bridge.core.load(std::memory_order_acquire);
+                    g_script_bridge.active.load(std::memory_order_acquire) &&
+                    active_core != nullptr) {
+                    (void)active_core->dispatch(dt_seconds);
                 }
             } catch (...) {
             }
@@ -505,6 +633,7 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
             g_tick_count.store(ticks, std::memory_order_relaxed);
             g_script_bridge.next_tick = now + g_script_bridge.tick_interval;
+            vise::linux_preload::note_frame_tick(g_script_bridge.frame_tick, game_frame);
         }
     }
 }
@@ -562,25 +691,6 @@ std::string_view log_level_label(vise_log_level_t level) noexcept
     }
 }
 
-char8_t to_ascii_lower(char8_t ch) noexcept
-{
-    if (ch >= u8'A' && ch <= u8'Z')
-        return static_cast<char8_t>(ch - u8'A' + u8'a');
-    return ch;
-}
-
-bool has_extension_ci(const std::filesystem::path& path, std::u8string_view expected)
-{
-    const auto ext = path.extension().u8string();
-    if (ext.size() != expected.size())
-        return false;
-    for (std::size_t i = 0u; i < ext.size(); ++i) {
-        if (to_ascii_lower(ext[i]) != expected[i])
-            return false;
-    }
-    return true;
-}
-
 bool read_text_file_bounded(const std::filesystem::path& path,
                             std::size_t max_bytes,
                             std::string& out_contents,
@@ -605,7 +715,8 @@ bool read_text_file_bounded(const std::filesystem::path& path,
         const std::streamsize count = stream.gcount();
         if (count > 0) {
             const auto chunk_size = static_cast<std::size_t>(count);
-            if (out_contents.size() > max_bytes - chunk_size) {
+            if (chunk_size > max_bytes || out_contents.size() > max_bytes - chunk_size) {
+                out_contents.clear();
                 out_error = "file exceeds maximum supported size";
                 return false;
             }
@@ -614,6 +725,7 @@ bool read_text_file_bounded(const std::filesystem::path& path,
     }
 
     if (stream.bad()) {
+        out_contents.clear();
         out_error = "failed to read file";
         return false;
     }
@@ -623,6 +735,8 @@ bool read_text_file_bounded(const std::filesystem::path& path,
 std::string format_config_summary(const vise::core::CoreConfig& config)
 {
     return "tick_hz=" + std::to_string(config.tick_hz) +
+           " game_tick=" + std::string(config.game_tick == vise::core::GameTick::frame ? "frame" : "fixed") +
+           " enable_plugin_watch=" + (config.enable_plugin_watch ? "true" : "false") +
            " poll_interval_ms=" + std::to_string(config.poll_interval_ms) +
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
            " enable_luau_watch=" + std::string(config.enable_luau_watch ? "true" : "false") +
@@ -649,196 +763,18 @@ std::optional<std::filesystem::path> self_shared_object_directory()
 }
 
 // -----------------------------------------------------------------------------
-// Linux `dlopen` plugin manager for `plugins/*.so`
-// -----------------------------------------------------------------------------
-
-class LinuxPluginManager {
-public:
-    struct LoadFailure {
-        std::string plugin_name;
-        std::string message;
-    };
-
-    struct DirectoryReport {
-        std::size_t loaded = 0u;
-        std::vector<LoadFailure> failures;
-    };
-
-    explicit LinuxPluginManager(vise::offline::Core& core) noexcept : core_(core) {}
-
-    ~LinuxPluginManager()
-    {
-        unload_all();
-    }
-
-    LinuxPluginManager(const LinuxPluginManager&) = delete;
-    LinuxPluginManager& operator=(const LinuxPluginManager&) = delete;
-
-    DirectoryReport load_directory(const std::filesystem::path& directory)
-    {
-        DirectoryReport report{};
-
-        std::error_code ec;
-        std::filesystem::directory_iterator it(directory, ec);
-        if (ec)
-            return report;
-
-        struct Candidate {
-            std::u8string sort_key;
-            std::filesystem::path path;
-        };
-
-        std::vector<Candidate> candidates;
-        const std::filesystem::directory_iterator end;
-        while (it != end) {
-            const auto& entry = *it;
-            std::error_code entry_ec;
-            const bool regular = entry.is_regular_file(entry_ec);
-            if (!entry_ec && regular && has_extension_ci(entry.path(), u8".so")) {
-                candidates.push_back(Candidate{
-                    entry.path().filename().u8string(),
-                    entry.path(),
-                });
-            }
-            it.increment(ec);
-            if (ec)
-                break;
-        }
-
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& lhs, const Candidate& rhs) {
-                      if (lhs.sort_key != rhs.sort_key)
-                          return lhs.sort_key < rhs.sort_key;
-                      return lhs.path.u8string() < rhs.path.u8string();
-                  });
-
-        for (const auto& candidate : candidates) {
-            const std::string display = path_to_utf8(candidate.path.filename());
-#if defined(__linux__)
-            dlerror();
-            void* handle = dlopen(candidate.path.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (!handle) {
-                const char* err = dlerror();
-                report.failures.push_back(LoadFailure{
-                    display,
-                    "failed to dlopen plugin '" + display + "': " +
-                        std::string(err ? err : "unknown error"),
-                });
-                continue;
-            }
-
-            void* init_sym = dlsym(handle, "vise_plugin_init");
-            if (!init_sym) {
-                dlclose(handle);
-                report.failures.push_back(LoadFailure{
-                    display,
-                    "plugin '" + display + "' is missing required export 'vise_plugin_init'",
-                });
-                continue;
-            }
-
-            void* shutdown_sym = dlsym(handle, "vise_plugin_shutdown");
-            const auto init_fn = ptr_to_fn<vise_plugin_entry_fn>(init_sym);
-            const auto shutdown_fn = ptr_to_fn<vise_plugin_shutdown_fn>(shutdown_sym);
-
-            auto session = std::make_unique<vise::offline::Core::Plugin>(core_);
-            const vise_status_t st = session->start(init_fn, shutdown_fn);
-            if (st != VISE_OK) {
-                std::string detail = "plugin '" + display + "' initialization failed (status=" +
-                                     std::string(vise_status_name(st)) + ")";
-                const auto& diag = session->start_diagnostic();
-                if (diag.failure == vise::offline::Core::StartFailure::plugin_faulted &&
-                    diag.fault.faulted) {
-                    detail += ": " + vise::core::format_fault_report(diag.fault);
-                }
-                session->stop();
-                session.reset();
-                dlclose(handle);
-                report.failures.push_back(LoadFailure{
-                    display,
-                    std::move(detail),
-                });
-                continue;
-            }
-
-            LoadedPlugin loaded{};
-            loaded.display_name = display;
-            loaded.handle = handle;
-            loaded.session = std::move(session);
-            plugins_.push_back(std::move(loaded));
-            ++report.loaded;
-#else
-            report.failures.push_back(LoadFailure{
-                display,
-                "dlopen plugin loading is only available on Linux",
-            });
-#endif
-        }
-
-        return report;
-    }
-
-    std::vector<std::string> loaded_names() const
-    {
-        std::vector<std::string> names;
-        names.reserve(plugins_.size());
-        for (const auto& plugin : plugins_)
-            names.push_back(plugin.display_name);
-        return names;
-    }
-
-    template <typename FnPtr>
-    FnPtr find_loaded_symbol(const char* symbol_name) const noexcept
-    {
-#if defined(__linux__)
-        if (!symbol_name || symbol_name[0] == '\0')
-            return nullptr;
-        for (const auto& plugin : plugins_) {
-            if (!plugin.handle)
-                continue;
-            dlerror();
-            if (void* sym = dlsym(plugin.handle, symbol_name))
-                return ptr_to_fn<FnPtr>(sym);
-        }
-#else
-        (void)symbol_name;
-#endif
-        return nullptr;
-    }
-
-    void unload_all() noexcept
-    {
-        for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {
-            if (it->session) {
-                it->session->stop();
-                it->session.reset();
-            }
-        }
-#if defined(__linux__)
-        for (auto it = plugins_.rbegin(); it != plugins_.rend(); ++it) {
-            if (it->handle != nullptr) {
-                (void)dlclose(it->handle);
-                it->handle = nullptr;
-            }
-        }
-#endif
-        plugins_.clear();
-    }
-
-private:
-    struct LoadedPlugin {
-        std::string display_name;
-        void* handle = nullptr;
-        std::unique_ptr<vise::offline::Core::Plugin> session;
-    };
-
-    vise::offline::Core& core_;
-    std::vector<LoadedPlugin> plugins_;
-};
-
-// -----------------------------------------------------------------------------
 // Linux LD_PRELOAD Core Runtime
 // -----------------------------------------------------------------------------
+
+// Armed only when the constructor defers the worker. Explicit bootstrap and
+// the deferred trigger both disarm it under the lifecycle lock.
+vise::linux_preload::DeferredWorkerGate g_worker_gate{};
+
+#if defined(__linux__)
+// Defined with the interposers below. bootstrap calls this before std::thread
+// so a dlopen'd libvise_core.so can find libc pthread_create without RTLD_NEXT.
+void cache_libc_interpose_targets(bool allow_module_lookup) noexcept;
+#endif
 
 class LinuxCoreRuntime {
 public:
@@ -855,7 +791,34 @@ public:
 
     int bootstrap(std::string_view root_override)
     {
+        // Raise the reentrancy depth before any pthread_create. std::thread
+        // below calls pthread_create, and that interposer must not re-enter
+        // bootstrap on this thread (lifecycle_mutex_ is not recursive).
+        struct WorkerBootstrapDepth {
+            bool pushed = false;
+            WorkerBootstrapDepth() noexcept
+            {
+                if (!g_worker_gate.in_bootstrap()) {
+                    g_worker_gate.enter_bootstrap();
+                    pushed = true;
+                }
+            }
+            ~WorkerBootstrapDepth()
+            {
+                if (pushed)
+                    g_worker_gate.leave_bootstrap();
+            }
+        } depth_guard;
+
+#if defined(__linux__)
+        // Resolve the real pthread_create before std::thread runs. Inside this
+        // DSO Clang binds pthread_create to our interposer, and dlsym(RTLD_NEXT)
+        // is NULL when the host dlopen'd us after libc.
+        cache_libc_interpose_targets(true);
+#endif
+
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        g_worker_gate.disarm();
         if (active_)
             return 1;
 
@@ -895,11 +858,11 @@ public:
             return 0;
         }
 
-        if (const char* skip_tls = std::getenv("VISE_LINUX_SKIP_TLS_CHECK");
-            skip_tls != nullptr && std::string_view(skip_tls) == "1") {
-            g_skip_tls_check.store(true, std::memory_order_relaxed);
+        const char* skip_tls = std::getenv("VISE_LINUX_SKIP_TLS_CHECK");
+        const bool skip_tls_enabled = (skip_tls != nullptr && std::string_view(skip_tls) == "1");
+        g_skip_tls_check.store(skip_tls_enabled, std::memory_order_relaxed);
+        if (skip_tls_enabled)
             log(VISE_LOG_WARN, "VISE_LINUX_SKIP_TLS_CHECK=1 active; bypassing GS/TEB TLS probe");
-        }
 
         log(VISE_LOG_INFO, "libvise_core.so bootstrap started; root=" + path_to_utf8(root_path));
 
@@ -915,9 +878,10 @@ public:
                     "vise.ini not found; using defaults: " + format_config_summary(config));
             }
         } else {
+            config = config_result.config; // every line that did parse; defaults for the rest
             log(VISE_LOG_WARN,
-                "failed to parse 'vise.ini' (" + config_result.error +
-                    "); falling back to defaults: " + format_config_summary(config));
+                "problem in 'vise.ini' (" + config_result.error +
+                    "); using: " + format_config_summary(config));
         }
         min_log_level_.store(static_cast<int32_t>(config.min_log_level),
                              std::memory_order_relaxed);
@@ -926,6 +890,7 @@ public:
 
         g_loaded_plugins.store(0u, std::memory_order_relaxed);
         g_failed_plugins.store(0u, std::memory_order_relaxed);
+        g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
@@ -934,6 +899,7 @@ public:
         {
             std::lock_guard<std::mutex> wait_lock(wait_mutex_);
             stop_requested_ = false;
+            plugin_reload_requests_.clear();
         }
 
         try {
@@ -951,6 +917,25 @@ public:
         }
 
         active_ = true;
+        return 1;
+    }
+
+    int request_plugin_reload(const char* name_or_path)
+    {
+        auto path = name_or_path ? utf8_to_path(name_or_path) : std::filesystem::path{};
+        {
+            std::lock_guard lock(wait_mutex_);
+            if (stop_requested_ || g_state.load(std::memory_order_acquire) != VISE_CORE_ACTIVE)
+                return 0;
+            if (std::find(plugin_reload_requests_.begin(), plugin_reload_requests_.end(), path) !=
+                plugin_reload_requests_.end()) {
+                return 1;
+            }
+            if (plugin_reload_requests_.size() >= 32u)
+                return 0;
+            plugin_reload_requests_.push_back(std::move(path));
+        }
+        wait_cv_.notify_all();
         return 1;
     }
 
@@ -978,9 +963,11 @@ public:
 
         g_loaded_plugins.store(0u, std::memory_order_relaxed);
         g_failed_plugins.store(0u, std::memory_order_relaxed);
+        g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
         g_tick_count.store(0u, std::memory_order_relaxed);
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
+        g_skip_tls_check.store(false, std::memory_order_relaxed);
         g_state.store(VISE_CORE_STOPPED, std::memory_order_release);
         active_ = false;
 
@@ -1141,6 +1128,27 @@ private:
                      std::vector<vise::core::Profile> profiles,
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
+        vise::linux_preload::LinuxInlineHook script_hook{};
+        bool using_script_thread_hook = false;
+        const auto deactivate_script_hook = [&]() noexcept {
+            g_script_bridge.active.store(false, std::memory_order_release);
+            const auto drain_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (g_script_bridge.in_detour.load(std::memory_order_acquire) != 0u &&
+                   std::chrono::steady_clock::now() < drain_deadline) {
+                std::this_thread::yield();
+            }
+            if (using_script_thread_hook) {
+                (void)script_hook.uninstall();
+                using_script_thread_hook = false;
+            }
+            {
+                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+                g_script_bridge.core.store(nullptr, std::memory_order_release);
+            }
+            g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+        };
+
         try {
             std::optional<vise::core::MappedImageMatch> match;
             const vise::core::Profile* matched_profile = nullptr;
@@ -1251,7 +1259,11 @@ private:
                         std::to_string(native_registry.count()) + ")");
             }
 
-            LinuxPluginManager manager(core);
+            vise::offline::PluginManager manager(core, {
+                .watch = config.enable_plugin_watch,
+                .extension = u8".so",
+                .dispatch_mutex = &g_core_dispatch_mutex,
+            });
             const std::filesystem::path plugins_dir =
                 root_path / utf8_to_path(config.plugins_dir);
             std::error_code plugins_ec;
@@ -1260,19 +1272,85 @@ private:
                     "plugins directory unavailable: '" + path_to_utf8(plugins_dir) + "'");
             }
 
-            const auto report = manager.load_directory(plugins_dir);
+            const std::filesystem::path packages_dir =
+                root_path / utf8_to_path(vise::mod_package::packages_directory_name);
+            const auto package_scan = vise::mod_package::scan_packages(packages_dir);
+            if (!package_scan.root_error.empty())
+                log(VISE_LOG_WARN, package_scan.root_error);
+            for (const auto& link : package_scan.skipped_links) {
+                log(VISE_LOG_WARN,
+                    "package path skipped (symbolic link or reparse point): '" +
+                        path_to_utf8(link) + "'");
+            }
+            for (const auto& invalid : package_scan.invalid) {
+                log(VISE_LOG_WARN, "package '" + invalid.id + "' skipped: " + invalid.error);
+            }
+            if (!package_scan.active.empty() || !package_scan.disabled.empty() ||
+                !package_scan.invalid.empty()) {
+                log(VISE_LOG_INFO,
+                    "package scan: active=" + std::to_string(package_scan.active.size()) +
+                        ", disabled=" + std::to_string(package_scan.disabled.size()) +
+                        ", invalid=" + std::to_string(package_scan.invalid.size()));
+            }
+
+            std::vector<vise::offline::PluginManager::ExcludedPlugin> package_exclusions;
+            for (const auto& declared :
+                 vise::mod_package::declared_package_plugins(package_scan)) {
+                const auto exists = std::find_if(
+                    package_exclusions.begin(), package_exclusions.end(),
+                    [&declared](const vise::offline::PluginManager::ExcludedPlugin& item) {
+                        return vise::mod_package::same_plugin_filename(item.filename,
+                                                                       declared.filename);
+                    });
+                if (exists == package_exclusions.end()) {
+                    package_exclusions.push_back(
+                        {declared.filename,
+                         "package '" + declared.package_id + "' provides this plugin"});
+                }
+            }
+
+            const auto report = manager.load_directory(plugins_dir, package_exclusions);
             for (const auto& plugin_name : manager.loaded_names())
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
+            for (const auto& plain_name : report.plain) {
+                log(VISE_LOG_INFO,
+                    "loaded plain plugin '" + plain_name +
+                        "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)");
+            }
             for (const auto& failure : report.failures)
                 log(VISE_LOG_ERROR, failure.message);
+            for (const auto& excluded : report.excluded) {
+                log(VISE_LOG_INFO,
+                    "flat plugin '" + excluded.filename + "' not loaded: " + excluded.reason);
+            }
             log(VISE_LOG_INFO,
                 "plugin directory load complete: loaded=" + std::to_string(report.loaded) +
-                    ", failed=" + std::to_string(report.failures.size()));
+                    ", failed=" + std::to_string(report.failures.size()) +
+                    ", plain=" + std::to_string(report.plain.size()));
+
+            const auto package_report = manager.load_package_plugins(package_scan, root_path);
+            for (const auto& plugin_name : package_report.plain) {
+                log(VISE_LOG_INFO,
+                    "loaded plain package plugin '" + plugin_name +
+                        "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)");
+            }
+            for (const auto& rejected : package_report.rejected)
+                log(VISE_LOG_WARN, rejected.message);
+            for (const auto& failure : package_report.failures)
+                log(VISE_LOG_ERROR, failure.message);
+            if (!package_scan.active.empty()) {
+                log(VISE_LOG_INFO,
+                    "package plugin load complete: loaded=" +
+                        std::to_string(package_report.loaded) + ", failed=" +
+                        std::to_string(package_report.failures.size()) + ", plain=" +
+                        std::to_string(package_report.plain.size()) + ", packages=" +
+                        std::to_string(package_scan.active.size()));
+            }
 
             if (config.enable_luau_watch) {
                 const auto watch_dir =
                     manager.find_loaded_symbol<vise_luau_watch_directory_fn>(
-                        "vise_luau_watch_directory");
+                        "vise_luau_watch_directory", "libvise-luau.so");
                 if (watch_dir != nullptr) {
                     std::filesystem::path scripts_dir =
                         root_path / utf8_to_path(config.scripts_dir);
@@ -1305,14 +1383,13 @@ private:
                 }
             }
 
-            const auto loaded_count = static_cast<uint32_t>(
-                std::min<std::size_t>(report.loaded, std::numeric_limits<uint32_t>::max()));
-            const auto failed_count = static_cast<uint32_t>(
-                std::min<std::size_t>(report.failures.size(),
-                                      std::numeric_limits<uint32_t>::max()));
-
-            g_loaded_plugins.store(loaded_count, std::memory_order_relaxed);
-            g_failed_plugins.store(failed_count, std::memory_order_relaxed);
+            const auto publish_plugin_counts = [](vise::offline::PluginManager::Counts counts) {
+                g_loaded_plugins.store(static_cast<uint32_t>(counts.loaded), std::memory_order_relaxed);
+                g_failed_plugins.store(static_cast<uint32_t>(counts.failed), std::memory_order_relaxed);
+                g_reloadable_plugins.store(static_cast<uint32_t>(counts.reloadable),
+                                           std::memory_order_relaxed);
+            };
+            publish_plugin_counts(manager.counts());
             g_matched_image_base.store(matched_base, std::memory_order_relaxed);
             g_tick_count.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_ACTIVE, std::memory_order_release);
@@ -1322,8 +1399,6 @@ private:
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                     std::chrono::duration<double>(1.0 / static_cast<double>(safe_tick_hz)));
 
-            vise::linux_preload::LinuxInlineHook script_hook{};
-            bool using_script_thread_hook = false;
             if (matched_profile->script_tick.has_value() &&
                 matched_profile->script_tick->rva < match->identity.image_size) {
                 const auto& hook_cfg = *matched_profile->script_tick;
@@ -1332,10 +1407,13 @@ private:
                 std::string hook_error;
 
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
-                g_script_bridge.core = &core;
+                g_script_bridge.core.store(&core, std::memory_order_release);
                 g_script_bridge.tick_interval = tick_interval;
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.initialized_clock = false;
+                g_script_bridge.every_frame =
+                    (config.game_tick == vise::core::GameTick::frame);
+                g_script_bridge.frame_tick = {};
                 g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
 
                 if (script_hook.install(target_addr,
@@ -1354,7 +1432,7 @@ private:
                             ", near_relay=" +
                             std::string(script_hook.used_near_relay() ? "true" : "false") + ")");
                 } else {
-                    g_script_bridge.core = nullptr;
+                    g_script_bridge.core.store(nullptr, std::memory_order_release);
                     g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
                     log(VISE_LOG_WARN,
                         "script-thread inline hook skipped (" + hook_error +
@@ -1362,59 +1440,19 @@ private:
                 }
             }
 
-            uint64_t total_ticks = 0u;
-            if (using_script_thread_hook) {
-                std::unique_lock<std::mutex> lock(wait_mutex_);
-                wait_cv_.wait(lock, [this]() { return stop_requested_; });
-
-                g_script_bridge.active.store(false, std::memory_order_release);
-                const auto drain_deadline =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                while (g_script_bridge.in_dispatch.load(std::memory_order_acquire) != 0u &&
-                       std::chrono::steady_clock::now() < drain_deadline) {
-                    std::this_thread::yield();
-                }
-                (void)script_hook.uninstall();
-                {
+            auto total_ticks = vise::offline::run_plugin_worker(
+                manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_},
+                config.enable_plugin_watch, !using_script_thread_hook, tick_interval,
+                [&core](double dt_seconds, uint64_t ticks) {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                    g_script_bridge.core = nullptr;
-                }
-                g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+                    (void)core.dispatch(dt_seconds);
+                    g_tick_count.store(ticks, std::memory_order_relaxed);
+                },
+                publish_plugin_counts);
+            if (using_script_thread_hook) {
+                deactivate_script_hook();
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
-            } else {
-                auto last_tick = std::chrono::steady_clock::now();
-                auto next_tick = last_tick + tick_interval;
-
-                while (true) {
-                    {
-                        std::unique_lock<std::mutex> lock(wait_mutex_);
-                        const auto wait_now = std::chrono::steady_clock::now();
-                        const auto remaining = (next_tick > wait_now)
-                                                   ? (next_tick - wait_now)
-                                                   : std::chrono::steady_clock::duration::zero();
-                        if (wait_cv_.wait_for(lock, remaining,
-                                              [this]() { return stop_requested_; })) {
-                            break;
-                        }
-                    }
-
-                    const auto now = std::chrono::steady_clock::now();
-                    const double raw_dt = std::chrono::duration<double>(now - last_tick).count();
-                    last_tick = now;
-
-                    const double dt_seconds = std::clamp(raw_dt, 0.001, 0.25);
-                    {
-                        std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                        (void)core.dispatch(dt_seconds);
-                    }
-                    ++total_ticks;
-                    g_tick_count.store(total_ticks, std::memory_order_relaxed);
-
-                    next_tick += tick_interval;
-                    if (next_tick < now)
-                        next_tick = now + tick_interval;
-                }
             }
 
             core.set_native_registry(nullptr);
@@ -1424,12 +1462,7 @@ private:
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             log(VISE_LOG_INFO, "libvise_core.so worker stopped");
         } catch (...) {
-            g_script_bridge.active.store(false, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                g_script_bridge.core = nullptr;
-            }
-            g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+            deactivate_script_hook();
             log(VISE_LOG_ERROR, "unexpected exception in libvise_core.so worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);
@@ -1444,6 +1477,7 @@ private:
     std::condition_variable wait_cv_;
     bool active_ = false;
     bool stop_requested_ = false;
+    std::vector<std::filesystem::path> plugin_reload_requests_;
     std::thread worker_;
 };
 
@@ -1471,12 +1505,471 @@ void log_runtime_fault(std::string_view prefix,
     }
 }
 
+#if defined(__linux__)
+using UnshareFn = int (*)(int);
+using PthreadCreateFn = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+
+std::atomic<UnshareFn> g_real_unshare{nullptr};
+std::atomic<PthreadCreateFn> g_real_pthread_create{nullptr};
+std::atomic<bool> g_passthrough_after_fork{false};
+std::atomic<bool> g_reported_resolve_failure{false};
+
+// >0 while the dynamic linker is still inside our constructor. dlopen from
+// there deadlocks on the loader lock. >0 also while we are resolving, so a
+// nested pthread_create cannot re-enter dlopen.
+thread_local int g_loader_depth = 0;
+thread_local int g_resolving = 0;
+thread_local int g_block_worker = 0;
+
+template <typename Fn>
+Fn fn_from_raw(void* raw) noexcept
+{
+    Fn fn = nullptr;
+    if (raw == nullptr)
+        return nullptr;
+    static_assert(sizeof(fn) == sizeof(raw), "function pointer must match void*");
+    std::memcpy(&fn, &raw, sizeof(fn));
+    return fn;
+}
+
+// Identify this DSO's load base via a local static object (object pointer,
+// never a function-to-object cast, and immune to GOT symbol preemption).
+// Under dlopen(RTLD_LOCAL), &pthread_create inside this DSO can resolve via
+// GOT to libc's pthread_create, which would falsely match dlsym(libc, ...)
+// if we compared pointer bytes against &pthread_create. Comparing dladdr
+// dli_fbase against our own DSO base rejects only our own interposers.
+void* self_dso_base() noexcept
+{
+    static const char kSelfAnchor = 0;
+    Dl_info info{};
+    if (::dladdr(&kSelfAnchor, &info) != 0)
+        return info.dli_fbase;
+    return nullptr;
+}
+
+template <typename Fn, typename Self>
+Fn reject_self(Fn fn, Self self) noexcept
+{
+    if (fn == nullptr)
+        return nullptr;
+    if (void* const self_base = self_dso_base(); self_base != nullptr) {
+        Dl_info cand_info{};
+        if (::dladdr(fn_to_ptr(fn), &cand_info) != 0 && cand_info.dli_fbase != nullptr) {
+            if (cand_info.dli_fbase == self_base)
+                return nullptr;
+            return fn;
+        }
+    }
+    static_assert(sizeof(Fn) == sizeof(Self), "function pointer size mismatch");
+    unsigned char fn_bytes[sizeof(Fn)] = {};
+    unsigned char self_bytes[sizeof(Self)] = {};
+    std::memcpy(fn_bytes, &fn, sizeof(fn_bytes));
+    std::memcpy(self_bytes, &self, sizeof(self_bytes));
+    if (std::memcmp(fn_bytes, self_bytes, sizeof(fn_bytes)) == 0)
+        return nullptr;
+    return fn;
+}
+
+// RTLD_NEXT is correct while we are earlier than libc (LD_PRELOAD). It is
+// NULL when this DSO was dlopen'd after libc. RTLD_DEFAULT is not a fallback:
+// from inside unshare/pthread_create it returns our own symbol.
+template <typename Fn>
+Fn lookup_next(const char* name, Fn self) noexcept
+{
+    dlerror();
+    return reject_self(fn_from_raw<Fn>(dlsym(RTLD_NEXT, name)), self);
+}
+
+void* noload_symbol(const char* so_name, const char* symbol) noexcept
+{
+    if (so_name == nullptr || so_name[0] == '\0' || symbol == nullptr)
+        return nullptr;
+    // RTLD_NOLOAD only bumps a library that is already mapped. Loading a
+    // second libc is not a fallback.
+    void* handle = ::dlopen(so_name, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == nullptr)
+        return nullptr;
+    dlerror();
+    return ::dlsym(handle, symbol);
+}
+
+void note_loaded_runtimes(ViseLinuxRuntimeLibs& libs) noexcept
+{
+    libs = ViseLinuxRuntimeLibs{};
+    ::dl_iterate_phdr(&vise_linux_note_runtime_lib, &libs);
+}
+
+template <typename Fn>
+Fn first_noload(const char* const* names, Fn self, const char* symbol) noexcept
+{
+    if (names == nullptr)
+        return nullptr;
+    for (std::size_t i = 0; names[i] != nullptr; ++i) {
+        if (Fn fn = reject_self(fn_from_raw<Fn>(noload_symbol(names[i], symbol)), self))
+            return fn;
+    }
+    return nullptr;
+}
+
+int unshare_via_syscall(int flags) noexcept
+{
+#if defined(SYS_unshare)
+    return static_cast<int>(::syscall(SYS_unshare, flags));
+#else
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+PthreadCreateFn resolve_pthread_from_modules() noexcept
+{
+    // Prefer the sanitizer interceptor when this DSO was loaded after it.
+    // Calling libc pthread_create directly skips ASan's thread start wrapper
+    // and the worker then faults in instrumented code. The interceptor's
+    // RTLD_NEXT does not see us when we were opened RTLD_LOCAL.
+    static const char* const asan_names[] = {
+        "libasan.so.8",
+        "libasan.so.6",
+        "libasan.so.5",
+        "libasan.so",
+        "libclang_rt.asan-x86_64.so",
+        "libclang_rt.asan-aarch64.so",
+        "libclang_rt.asan-i386.so",
+        nullptr,
+    };
+    if (PthreadCreateFn fn = first_noload<PthreadCreateFn>(asan_names, &pthread_create, "pthread_create"))
+        return fn;
+
+    static const char* const libc_names[] = {
+        "libpthread.so.0",
+        "libc.so.6",
+        "libc.musl-x86_64.so.1",
+        "libc.musl-aarch64.so.1",
+        "libc.musl-i386.so.1",
+        "libc.musl-arm.so.1",
+        "libc.musl-armhf.so.1",
+        "libc.musl-riscv64.so.1",
+        "libc.musl-powerpc64.so.1",
+        nullptr,
+    };
+    if (PthreadCreateFn fn = first_noload<PthreadCreateFn>(libc_names, &pthread_create, "pthread_create"))
+        return fn;
+
+    ViseLinuxRuntimeLibs libs{};
+    note_loaded_runtimes(libs);
+    const char* paths[] = {libs.asan, libs.pthread, libs.libc, nullptr};
+    if (PthreadCreateFn fn = first_noload<PthreadCreateFn>(paths, &pthread_create, "pthread_create"))
+        return fn;
+
+    Dl_info info{};
+    if (::dladdr(fn_to_ptr(::getpid), &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
+        if (PthreadCreateFn fn = reject_self(
+                fn_from_raw<PthreadCreateFn>(noload_symbol(info.dli_fname, "pthread_create")),
+                &pthread_create)) {
+            return fn;
+        }
+    }
+    // Under dlopen(RTLD_LOCAL), our interposer is not in the global scope, so
+    // RTLD_DEFAULT resolves directly to libc/sanitizer; reject_self still
+    // guards against recursion via dli_fbase != self_dso_base().
+    dlerror();
+    if (PthreadCreateFn fn = reject_self(
+            fn_from_raw<PthreadCreateFn>(::dlsym(RTLD_DEFAULT, "pthread_create")),
+            &pthread_create)) {
+        return fn;
+    }
+    return nullptr;
+}
+
+UnshareFn resolve_unshare_from_modules() noexcept
+{
+    static const char* const libc_names[] = {
+        "libc.so.6",
+        "libc.musl-x86_64.so.1",
+        "libc.musl-aarch64.so.1",
+        "libc.musl-i386.so.1",
+        "libc.musl-arm.so.1",
+        "libc.musl-armhf.so.1",
+        "libc.musl-riscv64.so.1",
+        "libc.musl-powerpc64.so.1",
+        nullptr,
+    };
+    if (UnshareFn fn = first_noload<UnshareFn>(libc_names, &unshare, "unshare"))
+        return fn;
+
+    ViseLinuxRuntimeLibs libs{};
+    note_loaded_runtimes(libs);
+    if (libs.libc[0] != '\0') {
+        if (UnshareFn fn = reject_self(fn_from_raw<UnshareFn>(noload_symbol(libs.libc, "unshare")), &unshare))
+            return fn;
+    }
+    Dl_info info{};
+    if (::dladdr(fn_to_ptr(::getpid), &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
+        if (UnshareFn fn = reject_self(fn_from_raw<UnshareFn>(noload_symbol(info.dli_fname, "unshare")), &unshare))
+            return fn;
+    }
+    return nullptr;
+}
+
+void cache_libc_interpose_targets(bool allow_module_lookup) noexcept
+{
+    if (g_resolving != 0)
+        return;
+    ++g_resolving;
+    struct ResolvingGuard {
+        ~ResolvingGuard()
+        {
+            if (g_resolving > 0)
+                --g_resolving;
+        }
+    } resolving_guard;
+
+    if (g_real_unshare.load(std::memory_order_relaxed) == nullptr) {
+        if (UnshareFn fn = lookup_next<UnshareFn>("unshare", &unshare))
+            g_real_unshare.store(fn, std::memory_order_release);
+    }
+    if (g_real_pthread_create.load(std::memory_order_relaxed) == nullptr) {
+        if (PthreadCreateFn fn = lookup_next<PthreadCreateFn>("pthread_create", &pthread_create))
+            g_real_pthread_create.store(fn, std::memory_order_release);
+    }
+
+    // Module lookup takes the loader lock. Skip it while our constructor is
+    // still on that lock, and never recurse if dlopen calls pthread_create.
+    if (allow_module_lookup && g_loader_depth == 0) {
+        if (g_real_pthread_create.load(std::memory_order_relaxed) == nullptr) {
+            if (PthreadCreateFn fn = resolve_pthread_from_modules())
+                g_real_pthread_create.store(fn, std::memory_order_release);
+        }
+        if (g_real_unshare.load(std::memory_order_relaxed) == nullptr) {
+            if (UnshareFn fn = resolve_unshare_from_modules())
+                g_real_unshare.store(fn, std::memory_order_release);
+        }
+    }
+
+    // syscall(SYS_unshare) does not recurse into our interposer. It is the
+    // last resort when RTLD_NEXT is NULL (dlopen) on both glibc and musl.
+    if (g_real_unshare.load(std::memory_order_relaxed) == nullptr)
+        g_real_unshare.store(&unshare_via_syscall, std::memory_order_release);
+
+    (void)resolving_guard;
+}
+
+// Basenames copied into caller-owned buffers. string_view into those buffers
+// is only formed after the struct is in its final stack slot (a returned
+// self-referential view would dangle).
+struct ProcessNames {
+    char comm[256]{};
+    char exe[4096]{};
+    char argv0[4096]{};
+    char invoke_short[256]{};
+    char invoke_full[4096]{};
+    std::size_t comm_len = 0;
+    std::size_t exe_len = 0;
+    std::size_t argv0_len = 0;
+    std::size_t invoke_short_len = 0;
+    std::size_t invoke_full_len = 0;
+};
+
+void store_basename(char* dest, std::size_t dest_size, std::size_t& out_len, std::string_view text) noexcept
+{
+    out_len = 0;
+    if (dest == nullptr || dest_size == 0)
+        return;
+    dest[0] = '\0';
+    while (!text.empty() && (text.back() == '\0' || text.back() == '\n' || text.back() == '\r'))
+        text.remove_suffix(1);
+    if (text.empty())
+        return;
+    const std::string_view base = vise::linux_preload::path_basename(text);
+    std::size_t n = base.size();
+    if (n >= dest_size)
+        n = dest_size - 1u;
+    if (n > 0u)
+        std::memcpy(dest, base.data(), n);
+    dest[n] = '\0';
+    out_len = n;
+}
+
+void read_proc_basename(const char* path, bool cmdline_argv0, char* dest, std::size_t dest_size, std::size_t& out_len) noexcept
+{
+    out_len = 0;
+    if (dest == nullptr || dest_size == 0)
+        return;
+    dest[0] = '\0';
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    char buf[4096];
+    const ssize_t nread = ::read(fd, buf, sizeof(buf));
+    ::close(fd);
+    if (nread <= 0)
+        return;
+    std::size_t len = static_cast<std::size_t>(nread);
+    if (cmdline_argv0) {
+        std::size_t i = 0u;
+        while (i < len && buf[i] != '\0')
+            ++i;
+        len = i;
+    }
+    store_basename(dest, dest_size, out_len, std::string_view(buf, len));
+}
+
+ProcessNames current_process_names() noexcept
+{
+    ProcessNames names{};
+    read_proc_basename("/proc/self/comm", false, names.comm, sizeof(names.comm), names.comm_len);
+    read_proc_basename("/proc/self/cmdline", true, names.argv0, sizeof(names.argv0), names.argv0_len);
+    char exe_path[4096];
+    const ssize_t nread = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1u);
+    if (nread > 0) {
+        exe_path[static_cast<std::size_t>(nread)] = '\0';
+        store_basename(names.exe, sizeof(names.exe), names.exe_len,
+                       std::string_view(exe_path, static_cast<std::size_t>(nread)));
+    }
+    if (program_invocation_short_name != nullptr && program_invocation_short_name[0] != '\0') {
+        store_basename(names.invoke_short, sizeof(names.invoke_short), names.invoke_short_len,
+                       std::string_view(program_invocation_short_name));
+    }
+    if (program_invocation_name != nullptr && program_invocation_name[0] != '\0') {
+        store_basename(names.invoke_full, sizeof(names.invoke_full), names.invoke_full_len,
+                       std::string_view(program_invocation_name));
+    }
+    return names;
+}
+
+std::string_view name_at(const char* buf, std::size_t len) noexcept
+{
+    return std::string_view(buf, len);
+}
+
+bool any_name_has_pengvin(const ProcessNames& names) noexcept
+{
+    const std::string_view views[] = {
+        name_at(names.comm, names.comm_len),
+        name_at(names.exe, names.exe_len),
+        name_at(names.argv0, names.argv0_len),
+        name_at(names.invoke_short, names.invoke_short_len),
+        name_at(names.invoke_full, names.invoke_full_len),
+    };
+    for (const std::string_view name : views) {
+        if (vise::linux_preload::name_has_pengvin(name))
+            return true;
+    }
+    return false;
+}
+
+bool any_name_is_helper(const ProcessNames& names) noexcept
+{
+    const std::string_view views[] = {
+        name_at(names.comm, names.comm_len),
+        name_at(names.exe, names.exe_len),
+        name_at(names.argv0, names.argv0_len),
+        name_at(names.invoke_short, names.invoke_short_len),
+        name_at(names.invoke_full, names.invoke_full_len),
+    };
+    for (const std::string_view name : views) {
+        if (vise::linux_preload::name_is_preload_helper(name))
+            return true;
+    }
+    return false;
+}
+
+// VISE_LINUX_TARGET_COMM is a comma-separated basename allow-list. Unset
+// means every non-helper process may attach. A set list keeps inherited
+// LD_PRELOAD dormant in bwrap, sh, and the launcher GUI.
+bool target_comm_rejects(const ProcessNames& names) noexcept
+{
+    const char* filter = std::getenv("VISE_LINUX_TARGET_COMM");
+    if (filter == nullptr || filter[0] == '\0')
+        return false;
+    const std::string_view list(filter);
+    const std::string_view views[] = {
+        name_at(names.comm, names.comm_len),
+        name_at(names.exe, names.exe_len),
+        name_at(names.argv0, names.argv0_len),
+        name_at(names.invoke_short, names.invoke_short_len),
+        name_at(names.invoke_full, names.invoke_full_len),
+    };
+    for (const std::string_view name : views) {
+        if (!name.empty() && vise::linux_preload::comm_list_allows(list, name))
+            return false;
+    }
+    return true;
+}
+
+void ensure_worker_started() noexcept
+{
+    if (g_block_worker != 0 || g_resolving != 0)
+        return;
+    if (g_passthrough_after_fork.load(std::memory_order_relaxed))
+        return;
+    if (!g_worker_gate.try_claim())
+        return;
+    try {
+        (void)runtime().bootstrap({});
+    } catch (...) {
+    }
+}
+
+#endif
+
 __attribute__((constructor, used)) void vise_linux_preload_init()
 {
+#if defined(__linux__)
+    // No other .init in this DSO starts a thread. offline_core and the Luau
+    // host headers only spawn from explicit calls, and libvise-luau.so is
+    // dlopen'd by the worker after unshare returns. The constructor itself
+    // stays single-threaded unless VISE_LINUX_EAGER_* is set on a non-helper.
+    struct LoaderDepth {
+        LoaderDepth() noexcept
+        {
+            ++g_loader_depth;
+        }
+        ~LoaderDepth()
+        {
+            if (g_loader_depth > 0)
+                --g_loader_depth;
+        }
+    } loader_depth;
+
+    // RTLD_NEXT only. dlopen here would deadlock inside the loader lock.
+    // A host that dlopen'd us resolves libc later, from bootstrap.
+    cache_libc_interpose_targets(false);
+
+    using vise::linux_preload::PreloadBoot;
+    using vise::linux_preload::PreloadBootInput;
+    using vise::linux_preload::decide_preload_boot;
+    using vise::linux_preload::env_flag_one;
+
+    const ProcessNames names = current_process_names();
+    const PreloadBootInput boot{
+        env_flag_one(std::getenv("VISE_LINUX_DISABLE")),
+        env_flag_one(std::getenv("VISE_LINUX_EAGER_INIT")),
+        env_flag_one(std::getenv("VISE_LINUX_EAGER_WORKER")),
+        env_flag_one(std::getenv("VISE_LINUX_DEFER_WORKER")),
+        env_flag_one(std::getenv("VISE_LINUX_DEFER_UNSHARE")),
+        any_name_has_pengvin(names),
+        any_name_is_helper(names),
+        target_comm_rejects(names),
+    };
+    const PreloadBoot mode = decide_preload_boot(boot);
+    ++g_block_worker;
+    (void)::pthread_atfork(nullptr, nullptr, &vise_linux_atfork_child_passthrough);
+    --g_block_worker;
+    if (mode == PreloadBoot::Disabled)
+        return;
+    if (mode == PreloadBoot::Deferred) {
+        g_worker_gate.arm();
+        return;
+    }
+    (void)loader_depth;
+#else
     if (const char* disabled = std::getenv("VISE_LINUX_DISABLE");
         disabled != nullptr && std::string_view(disabled) == "1") {
         return;
     }
+#endif
     try {
         (void)runtime().bootstrap({});
     } catch (...) {
@@ -1493,7 +1986,62 @@ __attribute__((destructor, used)) void vise_linux_preload_fini()
 
 } // namespace
 
+#if defined(__linux__)
+// fork keeps one thread. The worker does not survive, and locks it held must
+// not be taken before exec. Atomic store only: this runs in the child.
+extern "C" __attribute__((visibility("hidden"))) void vise_linux_atfork_child_passthrough()
+{
+    g_passthrough_after_fork.store(true, std::memory_order_relaxed);
+}
+#endif
+
 extern "C" {
+
+#if defined(__linux__)
+// Chain to libc, then start the deferred worker. dlopen is intentionally not
+// a trigger: NSS and libgcc can dlopen before main, which would spawn the
+// worker before pengvin's unshare(CLONE_NEWUSER).
+VISE_INTERPOSE int unshare(int flags) noexcept
+{
+    cache_libc_interpose_targets(true);
+    UnshareFn real = g_real_unshare.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const int rc = real(flags);
+    const int saved_errno = errno;
+    if (!g_passthrough_after_fork.load(std::memory_order_relaxed) &&
+        vise::linux_preload::unshare_triggers_deferred_worker(rc)) {
+        ensure_worker_started();
+    }
+    errno = saved_errno;
+    return rc;
+}
+
+VISE_INTERPOSE int pthread_create(pthread_t* thread,
+                                  const pthread_attr_t* attr,
+                                  void* (*start_routine)(void*),
+                                  void* arg) noexcept
+{
+    cache_libc_interpose_targets(true);
+    PthreadCreateFn real = g_real_pthread_create.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        if (!g_reported_resolve_failure.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "libvise_core.so: failed to resolve unshare or pthread_create\n");
+        }
+        return ENOSYS;
+    }
+    const int saved_errno = errno;
+    // Before the host thread exists, so a runner that never calls unshare
+    // still gets a worker. The depth guard covers our own std::thread.
+    // A fork child only forwards: the worker thread did not survive fork.
+    if (!g_passthrough_after_fork.load(std::memory_order_relaxed))
+        ensure_worker_started();
+    errno = saved_errno;
+    return real(thread, attr, start_routine, arg);
+}
+#endif
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap_utf8(const char* root_dir)
 {
@@ -1545,6 +2093,21 @@ VISE_CORE_API int VISE_CALL vise_core_get_status(vise_core_status_info_t* out_st
 
     std::memcpy(out_status, &snapshot, copy_size);
     return 1;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_reload_plugin(const char* name_or_path)
+{
+    try {
+        return runtime().request_plugin_reload(name_or_path);
+    } catch (...) {
+        return 0;
+    }
+}
+
+VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void)
+{
+    return g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE
+        ? g_reloadable_plugins.load(std::memory_order_relaxed) : 0u;
 }
 
 } // extern "C"

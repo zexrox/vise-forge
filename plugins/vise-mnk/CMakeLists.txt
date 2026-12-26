@@ -13,6 +13,7 @@ if(WIN32)
         OUTPUT_NAME "vise-mnk"
         SUFFIX ".asi"
     )
+    vise_attach_win32_version(vise_mnk_asi DESCRIPTION "VISE mouse and keyboard plugin")
 
     target_compile_definitions(vise_mnk_asi PRIVATE
         UNICODE
@@ -30,6 +31,8 @@ if(WIN32)
 
     if(MSVC)
         target_compile_options(vise_mnk_asi PRIVATE /W4 /permissive- /utf-8)
+        target_link_libraries(vise_mnk_asi PRIVATE delayimp)
+        target_link_options(vise_mnk_asi PRIVATE /DELAYLOAD:user32.dll)
     else()
         target_compile_options(vise_mnk_asi PRIVATE -Wall -Wextra -Wpedantic)
     endif()
@@ -42,6 +45,7 @@ if(BUILD_TESTING)
     target_include_directories(vise_mnk_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
+    target_link_libraries(vise_mnk_tests PRIVATE vise::sdk)
     target_compile_features(vise_mnk_tests PRIVATE cxx_std_20)
     if(MSVC)
         target_compile_options(vise_mnk_tests PRIVATE /W4 /permissive- /utf-8)
@@ -52,6 +56,30 @@ if(BUILD_TESTING)
         NAME vise.offline.mnk_unit
         COMMAND vise_mnk_tests
     )
+
+    # XInputVirtualBridge against the real proxy DLL, when the adapters are built.
+    if(WIN32 AND TARGET vise_adapter_xinput1_4)
+        add_executable(vise_mnk_xinput_bridge_tests
+            tests/xinput_bridge_tests.cpp
+        )
+        target_include_directories(vise_mnk_xinput_bridge_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        )
+        target_compile_features(vise_mnk_xinput_bridge_tests PRIVATE cxx_std_20)
+        add_dependencies(vise_mnk_xinput_bridge_tests vise_adapter_xinput1_4)
+        if(MSVC)
+            target_compile_options(vise_mnk_xinput_bridge_tests PRIVATE /W4 /permissive- /utf-8)
+        else()
+            target_compile_options(vise_mnk_xinput_bridge_tests PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        add_test(
+            NAME vise.offline.mnk_xinput_bridge
+            COMMAND vise_mnk_xinput_bridge_tests $<TARGET_FILE:vise_adapter_xinput1_4>
+        )
+        set_tests_properties(vise.offline.mnk_xinput_bridge PROPERTIES
+            ENVIRONMENT "VISE_XINPUT_NO_BOOTSTRAP=1"
+            TIMEOUT 20)
+    endif()
 
     if(WIN32 AND VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         add_executable(vise_mnk_offline_smoke

@@ -18,6 +18,7 @@
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
+#  include <malloc.h>
 #  include <windows.h>
 #  ifdef exception_code
 #    undef exception_code
@@ -28,6 +29,9 @@
 #  include <setjmp.h>
 #  include <signal.h>
 #  include <ucontext.h>
+#  include <cstddef>
+#  include <memory>
+#  include <new>
 #endif
 
 namespace vise::core {
@@ -103,6 +107,70 @@ __declspec(noinline) bool invoke_seh_raw(GuardedFn fn, void* user, CapturedFault
     } __except (seh_filter(GetExceptionInformation(), out)) {
         return true;
     }
+}
+
+// Reserve enough stack below the guard page so KiUserExceptionDispatcher,
+// RtlDispatchException (including extended AVX-512/AMX XSTATE contexts),
+// seh_filter, and RtlUnwindEx can always run and unwind after
+// EXCEPTION_STACK_OVERFLOW without hitting the uncommitted bottom page.
+// Mirrors the 64 KiB alternate signal stack used on Linux.
+constexpr ULONG kMinThreadStackGuaranteeBytes = 64u * 1024u;
+
+void ensure_thread_stack_guarantee() noexcept
+{
+    ULONG current = 0u;
+    if (SetThreadStackGuarantee(&current) == 0)
+        return;
+    if (current >= kMinThreadStackGuaranteeBytes)
+        return;
+
+    thread_local const void* tl_configured_stack_base = nullptr;
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    if (current > 0u && tib != nullptr && tib->StackBase == tl_configured_stack_base)
+        return;
+
+    ULONG desired = kMinThreadStackGuaranteeBytes;
+    int stack_probe = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (tib != nullptr &&
+        VirtualQuery(&stack_probe, &mbi, sizeof(mbi)) != 0u) {
+        const auto stack_base = reinterpret_cast<std::uintptr_t>(tib->StackBase);
+        const auto alloc_base = reinterpret_cast<std::uintptr_t>(mbi.AllocationBase);
+        if (stack_base > alloc_base) {
+            const std::uintptr_t quarter = (stack_base - alloc_base) / 4u;
+            if (quarter < static_cast<std::uintptr_t>(desired))
+                desired = static_cast<ULONG>(quarter);
+        }
+    }
+
+    if (desired == 0u || current >= desired) {
+        if (current > 0u && tib != nullptr)
+            tl_configured_stack_base = tib->StackBase;
+        return;
+    }
+
+    static constexpr std::array<ULONG, 3> kFallbacks = {
+        64u * 1024u,
+        32u * 1024u,
+        16u * 1024u,
+    };
+
+    ULONG requested = desired;
+    bool ok = (SetThreadStackGuarantee(&requested) != 0);
+    if (!ok) {
+        for (const ULONG fallback : kFallbacks) {
+            if (fallback >= desired || fallback <= current)
+                continue;
+            requested = fallback;
+            if (SetThreadStackGuarantee(&requested) != 0) {
+                ok = true;
+                break;
+            }
+        }
+    }
+
+    if (ok && tib != nullptr)
+        tl_configured_stack_base = tib->StackBase;
 }
 
 void copy_utf8_basename(const wchar_t* wide_path,
@@ -219,6 +287,7 @@ struct SignalGuardFrame {
     SignalGuardFrame* prev = nullptr;
     GuardedFn fn = nullptr;
     void* user = nullptr;
+    volatile sig_atomic_t armed = 0;
     volatile int caught_signal = 0;
     volatile int caught_si_code = 0;
     volatile std::uintptr_t fault_ip = 0;
@@ -270,8 +339,10 @@ std::uint32_t map_posix_signal_to_code(int sig, int si_code) noexcept
 
 void fault_guard_signal_handler(int sig, siginfo_t* info, void* uctx)
 {
-    if (tl_signal_guard != nullptr) {
+    if (tl_signal_guard != nullptr && tl_signal_guard->armed != 0) {
         SignalGuardFrame* frame = tl_signal_guard;
+        frame->armed = 0;
+        tl_signal_guard = frame->prev;
         frame->caught_signal = sig;
         frame->caught_si_code = info ? info->si_code : 0;
 
@@ -333,12 +404,44 @@ void fault_guard_signal_handler(int sig, siginfo_t* info, void* uctx)
     (void)raise(sig);
 }
 
+// A stack overflow leaves no stack to run the handler on, so each guarded thread
+// gets one of its own. A thread that already has one (ASan sets one) keeps it.
+struct SignalStack {
+    static constexpr std::size_t size = 64u * 1024u;
+    std::unique_ptr<std::byte[]> memory;
+
+    SignalStack() noexcept
+    {
+        stack_t current{};
+        if (sigaltstack(nullptr, &current) != 0 || (current.ss_flags & SS_DISABLE) == 0)
+            return;
+        memory.reset(new (std::nothrow) std::byte[size]);
+        if (!memory)
+            return;
+        stack_t mine{};
+        mine.ss_sp = memory.get();
+        mine.ss_size = size;
+        if (sigaltstack(&mine, nullptr) != 0)
+            memory.reset();
+    }
+
+    ~SignalStack()
+    {
+        stack_t current{};
+        if (memory && sigaltstack(nullptr, &current) == 0 && current.ss_sp == memory.get()) {
+            stack_t off{};
+            off.ss_flags = SS_DISABLE;
+            (void)sigaltstack(&off, nullptr);
+        }
+    }
+};
+
 void install_signal_guard_handlers() noexcept
 {
     std::call_once(g_signal_handlers_once, []() noexcept {
         struct sigaction sa{};
         sa.sa_sigaction = &fault_guard_signal_handler;
-        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
         sigemptyset(&sa.sa_mask);
 
         (void)sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
@@ -360,7 +463,9 @@ void install_signal_guard_handlers() noexcept
 VISE_POSIX_NOIPA bool invoke_posix_trampoline() noexcept
 {
     if (sigsetjmp(tl_signal_guard->env, 1) == 0) {
+        tl_signal_guard->armed = 1;
         tl_signal_guard->fn(tl_signal_guard->user);
+        tl_signal_guard->armed = 0;
         return false;
     }
     return true;
@@ -371,6 +476,7 @@ VISE_POSIX_NOIPA bool invoke_posix_raw(GuardedFn fn,
                                        CapturedFault* out) noexcept
 {
     install_signal_guard_handlers();
+    thread_local const SignalStack signal_stack;
 
     SignalGuardFrame frame{};
     frame.prev = tl_signal_guard;
@@ -540,9 +646,14 @@ FaultReport invoke_guarded(GuardedFn fn, void* user) noexcept
         return report;
 
 #if defined(_WIN32) && defined(_MSC_VER)
+    ensure_thread_stack_guarantee();
+
     CapturedFault captured{};
     if (!invoke_seh_raw(fn, user, &captured))
         return report;
+
+    if (captured.exception_code == static_cast<std::uint32_t>(EXCEPTION_STACK_OVERFLOW))
+        (void)_resetstkoflw();
 
     report.faulted = true;
     report.exception_code = captured.exception_code;

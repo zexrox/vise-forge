@@ -1,5 +1,6 @@
 #include <vise/text_labels.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -42,9 +43,61 @@ void read_text_thunk(void* user)
     }
 }
 
-// Reads NUL-terminated words of 1 to text_label_max bytes into read.bytes
-// (NUL included). False for a null pointer, a fault, a missing NUL, no words
-// or a control character (DEL included).
+// Strict RFC 3629 UTF-8 validation; rejects C0/DEL/C1 control characters,
+// lone continuations, overlongs, UTF-16 surrogates, and code points > U+10FFFF.
+bool is_valid_utf8_printable(const char* data, std::size_t length) noexcept
+{
+    std::size_t i = 0u;
+    while (i < length) {
+        const auto b0 = static_cast<unsigned char>(data[i]);
+        if (b0 < 0x80u) {
+            if (b0 < 0x20u || b0 == 0x7Fu)
+                return false;
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= length)
+                return false;
+            const auto b1 = static_cast<unsigned char>(data[i + 1u]);
+            if ((b1 & 0xC0u) != 0x80u || (b0 == 0xC2u && b1 < 0xA0u))
+                return false;
+            i += 2u;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= length)
+                return false;
+            const auto b1 = static_cast<unsigned char>(data[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(data[i + 2u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u)
+                return false;
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u))
+                return false;
+            i += 3u;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= length)
+                return false;
+            const auto b1 = static_cast<unsigned char>(data[i + 1u]);
+            const auto b2 = static_cast<unsigned char>(data[i + 2u]);
+            const auto b3 = static_cast<unsigned char>(data[i + 3u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u)
+                return false;
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 > 0x8Fu))
+                return false;
+            i += 4u;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Reads NUL-terminated UTF-8 words of 1 to text_label_max bytes into read.bytes
+// (NUL included). False for a null pointer, a fault, a missing NUL, no words,
+// invalid UTF-8, or a control character (C0/DEL/C1 included).
 bool read_words(const void* source, TextRead& read) noexcept
 {
     if (!source)
@@ -52,21 +105,16 @@ bool read_words(const void* source, TextRead& read) noexcept
     read.source = static_cast<const char*>(source);
     if (invoke_guarded(read_text_thunk, &read).faulted || !read.terminated || read.length == 0u)
         return false;
-    for (std::size_t i = 0; i < read.length; ++i) {
-        const auto c = static_cast<unsigned char>(read.bytes[i]);
-        if (c < 0x20u || c == 0x7Fu)
-            return false;
-    }
-    return true;
+    return is_valid_utf8_printable(read.bytes.data(), read.length);
 }
 
-char* allocate_store() noexcept
+char* allocate_store(std::size_t capacity) noexcept
 {
 #if defined(_WIN32)
     return static_cast<char*>(
-        VirtualAlloc(nullptr, text_label_store_cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        VirtualAlloc(nullptr, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
-    return static_cast<char*>(std::calloc(text_label_store_cap, 1u));
+    return static_cast<char*>(std::calloc(capacity, 1u));
 #endif
 }
 
@@ -81,7 +129,7 @@ void lock_thunk(void* user)
     call.fn(call.lock);
 }
 
-enum class Op { set, clear, keep };
+enum class Op { set, clear, keep, get, exists };
 
 struct Work {
     TextLabelsNative* native = nullptr;
@@ -89,11 +137,12 @@ struct Work {
     uint32_t label = 0u;
     const char* ours = nullptr;
     bool result = false;
+    TextRead* read = nullptr; // Op::get: the game's words
 };
 
 Override* slot_of(TextLabelsNative& native, uint32_t label) noexcept
 {
-    for (auto& slot : native.overrides) {
+    for (auto& slot : native.overrides()) {
         if (slot.used && slot.label == label)
             return &slot;
     }
@@ -102,7 +151,7 @@ Override* slot_of(TextLabelsNative& native, uint32_t label) noexcept
 
 Override* free_slot(TextLabelsNative& native) noexcept
 {
-    for (auto& slot : native.overrides) {
+    for (auto& slot : native.overrides()) {
         if (!slot.used)
             return &slot;
     }
@@ -171,8 +220,18 @@ void work_thunk(void* user)
         work.result = true;
         return;
     }
+    case Op::get: {
+        TextEntry* const entry = find(game, work.label);
+        if (!entry || !entry->words)
+            return;
+        const Override* const slot = slot_of(native, work.label);
+        work.read->source = (slot && entry->words == slot->ours) ? slot->original : entry->words;
+        read_text_thunk(work.read);
+        work.result = work.read->terminated;
+        return;
+    }
     case Op::keep:
-        for (auto& slot : native.overrides) {
+        for (auto& slot : native.overrides()) {
             if (!slot.used)
                 continue;
             TextEntry* const entry = find(game, slot.label);
@@ -185,6 +244,9 @@ void work_thunk(void* user)
                 write_words(entry, slot.ours);
             }
         }
+        return;
+    case Op::exists:
+        work.result = find(game, work.label) != nullptr;
         return;
     }
 }
@@ -231,6 +293,17 @@ bool is_set_up(const TextLabelsNative* native) noexcept
 
 } // namespace
 
+TextLabelWords::TextLabelWords(uint32_t store_kib) noexcept
+    : capacity_(std::clamp(store_kib, text_label_min_store_kib, text_label_max_store_kib) * 1024u)
+{
+}
+
+TextLabelsNative::TextLabelsNative(uint32_t max_overrides, uint32_t store_kib) noexcept
+    : words(store_kib),
+      max_overrides_(std::clamp(max_overrides, text_label_min_overrides, text_label_max_overrides_upper))
+{
+}
+
 TextLabelWords::~TextLabelWords() noexcept
 {
 #if !defined(_WIN32)
@@ -253,10 +326,10 @@ const char* TextLabelWords::keep(std::string_view words) noexcept
         at += length + 1u;
     }
     const std::size_t need = words.size() + 1u;
-    if (used_ + need > text_label_store_cap)
+    if (need > capacity_ - used_)
         return nullptr;
     if (!store_) {
-        store_ = allocate_store(); // never freed (see the class comment)
+        store_ = allocate_store(capacity_); // never freed (see the class comment)
         if (!store_)
             return nullptr;
     }
@@ -302,7 +375,10 @@ vise_status_t text_label_set_native(void* user, NativeCallContext& ctx) noexcept
     if (ctx.arg_count != text_label_set_native_args)
         return VISE_ERR_INVALID_ARG;
 
-    const auto label = static_cast<uint32_t>(ctx.arg_u64(0));
+    const uint64_t raw_label = ctx.arg_u64(0);
+    if (raw_label > std::numeric_limits<uint32_t>::max())
+        return VISE_ERR_INVALID_ARG;
+    const auto label = static_cast<uint32_t>(raw_label);
     TextRead text{};
     if (!read_words(ctx.arg_ptr(1), text))
         return VISE_ERR_INVALID_ARG;
@@ -310,22 +386,64 @@ vise_status_t text_label_set_native(void* user, NativeCallContext& ctx) noexcept
     if (!native->thread_ready())
         return VISE_ERR_UNAVAILABLE;
 
-    std::lock_guard<std::mutex> guard(native->mutex);
-    if (native->disabled.load(std::memory_order_acquire))
-        return VISE_ERR_UNAVAILABLE;
-    if (!slot_of(*native, label) && !free_slot(*native)) {
-        ctx.set_return_u64(0u); // no free override slot
-        return VISE_OK;
+    const char* notice = nullptr;
+    vise_status_t status = VISE_OK;
+    {
+        std::lock_guard<std::mutex> guard(native->mutex);
+        if (native->disabled.load(std::memory_order_acquire))
+            return VISE_ERR_UNAVAILABLE;
+
+        const bool overrides_full = !slot_of(*native, label) && !free_slot(*native);
+        const std::size_t used_before = native->words.used();
+        Work work{native, Op::set, label, nullptr, false};
+        bool store_full = false;
+        if (!overrides_full) {
+            work.ours = native->words.keep(std::string_view(text.bytes.data(), text.length));
+            if (!work.ours) {
+                // Valid words fail keep() either because the store is full or
+                // because its first allocation failed; only the former is full.
+                store_full = text.length + 1u > native->words.capacity() - native->words.used();
+            }
+        }
+        if (overrides_full || store_full) {
+            // Only a label that is really loaded warns, and only once per run.
+            Work lookup{native, Op::exists, label, nullptr, false};
+            status = run_locked(*native, lookup);
+            if (status == VISE_OK) {
+                if (lookup.result) {
+                    if (overrides_full) {
+                        if (native->log && !native->logged_overrides_full) {
+                            native->logged_overrides_full = true;
+                            notice = native->overrides().size() >= text_label_max_overrides_upper
+                                         ? "VISE::_SET_TEXT_LABEL: text_label_max_overrides is at "
+                                           "its maximum; use fewer overrides"
+                                         : "VISE::_SET_TEXT_LABEL: override slots are full; "
+                                           "raise text_label_max_overrides in vise.ini";
+                        }
+                    } else if (native->log && !native->logged_store_full) {
+                        native->logged_store_full = true;
+                        notice = native->words.capacity() / 1024u >= text_label_max_store_kib
+                                     ? "VISE::_SET_TEXT_LABEL: text_label_store_kib is at its "
+                                       "maximum; use fewer words"
+                                     : "VISE::_SET_TEXT_LABEL: word store is full; "
+                                       "raise text_label_store_kib in vise.ini";
+                    }
+                }
+                ctx.set_return_u64(0u);
+            }
+        } else if (!work.ours) {
+            ctx.set_return_u64(0u); // first allocation failed: not a full store
+        } else {
+            status = run_locked(*native, work);
+            if (status == VISE_OK) {
+                if (!work.result)
+                    native->words.rewind(used_before);
+                ctx.set_return_u64(work.result ? 1u : 0u);
+            }
+        }
     }
-    Work work{native, Op::set, label, nullptr, false};
-    work.ours = native->words.keep(std::string_view(text.bytes.data(), text.length));
-    if (!work.ours) {
-        ctx.set_return_u64(0u); // no room for more words
-        return VISE_OK;
-    }
-    const vise_status_t status = run_locked(*native, work);
-    if (status == VISE_OK)
-        ctx.set_return_u64(work.result ? 1u : 0u);
+    if (notice)
+        native->log(true, notice);
     return status;
 }
 
@@ -339,7 +457,10 @@ vise_status_t text_label_clear_native(void* user, NativeCallContext& ctx) noexce
     if (ctx.arg_count != text_label_clear_native_args)
         return VISE_ERR_INVALID_ARG;
 
-    const auto label = static_cast<uint32_t>(ctx.arg_u64(0));
+    const uint64_t raw_label = ctx.arg_u64(0);
+    if (raw_label > std::numeric_limits<uint32_t>::max())
+        return VISE_ERR_INVALID_ARG;
+    const auto label = static_cast<uint32_t>(raw_label);
     if (!native->thread_ready())
         return VISE_ERR_UNAVAILABLE;
 
@@ -357,6 +478,42 @@ vise_status_t text_label_clear_native(void* user, NativeCallContext& ctx) noexce
     return status;
 }
 
+vise_status_t text_label_get_native(void* user, NativeCallContext& ctx) noexcept
+{
+    auto* const native = static_cast<TextLabelsNative*>(user);
+    if (!is_set_up(native))
+        return VISE_ERR_INTERNAL;
+    if (native->disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    if (ctx.arg_count != text_label_get_native_args)
+        return VISE_ERR_INVALID_ARG;
+
+    const auto label = static_cast<uint32_t>(ctx.arg_u64(0));
+    auto* const out = static_cast<char*>(ctx.arg_ptr(1));
+    const auto size = static_cast<int32_t>(static_cast<uint32_t>(ctx.arg_u64(2)));
+    if (!out || size < 1)
+        return VISE_ERR_INVALID_ARG;
+    if (!native->thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+
+    std::lock_guard<std::mutex> guard(native->mutex);
+    if (native->disabled.load(std::memory_order_acquire))
+        return VISE_ERR_UNAVAILABLE;
+    TextRead read{};
+    Work work{native, Op::get, label, nullptr, false, &read};
+    const vise_status_t status = run_locked(*native, work);
+    if (status != VISE_OK)
+        return status;
+    if (!work.result || read.length + 1u > static_cast<std::size_t>(size)) {
+        out[0] = '\0';
+        ctx.set_return_u64(0u);
+        return VISE_OK;
+    }
+    std::memcpy(out, read.bytes.data(), read.length + 1u);
+    ctx.set_return_u64(static_cast<uint64_t>(read.length));
+    return VISE_OK;
+}
+
 void keep_text_labels(TextLabelsNative& native, std::chrono::steady_clock::time_point now) noexcept
 {
     if (!is_set_up(&native) || native.disabled.load(std::memory_order_acquire))
@@ -367,7 +524,7 @@ void keep_text_labels(TextLabelsNative& native, std::chrono::steady_clock::time_
     if (native.kept_once && now - native.last_keep < text_label_keep_every)
         return;
     bool any = false;
-    for (const auto& slot : native.overrides)
+    for (const auto& slot : native.overrides())
         any = any || slot.used;
     if (!any || !native.thread_ready())
         return;

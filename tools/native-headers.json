@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "revision": "764aecefc931fa30550fa62450709a759dd66bb7",
+  "revision": "331c34c436040ece900668ce9da5e3d89cd6210f",
   "headers": {
-    "sdk/include/vise_natives.hpp": "7acf7f0fa7ca731e9c48083254a325a47247fa61795736c1f43e6efca8456108",
-    "plugins/vise-menu/src/vehicle_catalog.hpp": "760697f747d86408d1e9892571a2dca2a8cf1b1263081147c3bd6bf64e3e1c8a",
+    "sdk/include/vise_natives.hpp": "6b36aedfbd39d251fee19aae73e39fdaf89346b24ac2f0950843d65980062246",
+    "plugins/vise-menu/src/vehicle_catalog.hpp": "71619e69a9bf65c505acc0312856189acf0beeaa916be6c57f4d3ee66c4ecae4",
     "plugins/vise-menu/src/leonida_landmarks.hpp": "41e9f272a811bffb615f6c4e5c3cf1610ea151ae22125d20ae49d0221413de3c",
-    "plugins/vise-menu/src/ped_catalog_data.hpp": "a3e6032f39b68f2f100f316cb2423be4dca16023ecddf3ebacb3df9b82cb7458",
+    "plugins/vise-menu/src/ped_catalog_data.hpp": "9dff58698f9bbfb339cea4e6581524c14a2b44ca18b36e74d7e17214fd362896",
     "plugins/vise-menu/src/wardrobe_catalog_data.hpp": "65cbf77095316f192eb1015920932289e9bbb571a0808cb1a60f8ffa3a1e5b36"
   }
 }

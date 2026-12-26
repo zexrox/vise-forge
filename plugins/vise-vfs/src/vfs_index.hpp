@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -57,19 +58,35 @@ inline bool has_parent_traversal_segment(std::string_view sv) noexcept {
 
 inline bool is_path_within_root(const std::filesystem::path& candidate,
                                 const std::filesystem::path& canonical_root) {
+    if (canonical_root.empty()) {
+        return false;
+    }
     std::error_code ec;
     const std::filesystem::path canon_cand = std::filesystem::weakly_canonical(candidate, ec);
     if (ec) {
         return false;
     }
     auto root_it = canonical_root.begin();
+    auto root_end = canonical_root.end();
+    if (root_it != root_end) {
+        auto last = root_end;
+        --last;
+        if (last != root_it && last->empty()) {
+            root_end = last;
+        }
+    }
     auto cand_it = canon_cand.begin();
-    for (; root_it != canonical_root.end(); ++root_it, ++cand_it) {
+    for (; root_it != root_end; ++root_it, ++cand_it) {
         if (cand_it == canon_cand.end() || *cand_it != *root_it) {
             return false;
         }
     }
     return true;
+}
+
+inline void add_bytes_saturating(std::uintmax_t& total, std::uintmax_t delta) noexcept {
+    constexpr auto kMax = std::numeric_limits<std::uintmax_t>::max();
+    total = (delta > kMax - total) ? kMax : (total + delta);
 }
 
 } // namespace vfs_detail
@@ -81,10 +98,13 @@ struct ScanStats {
     std::size_t skipped_long_paths = 0u;
     std::size_t skipped_invalid_paths = 0u;
     std::size_t skipped_rpf_files = 0u;
+    std::size_t skipped_case_collisions = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
     bool hit_file_limit = false;
     std::vector<std::string> mounts;
+    // "key kept 'winner' skipped 'loser'" — first sorted path wins.
+    std::vector<std::string> case_collisions;
 };
 
 struct VfsCounters {
@@ -266,11 +286,43 @@ inline bool relative_disk_path_to_vfs_key(const std::filesystem::path& rel_path,
     return true;
 }
 
+[[nodiscard]] inline bool layer1_filename_is_patch(std::string_view filename) noexcept {
+    std::size_t n = filename.size();
+    constexpr std::string_view kSuffix = ".vpatch.json";
+    if (n < kSuffix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < kSuffix.size(); ++i) {
+        const char ch = vfs_detail::to_lower_ascii_char(filename[n - kSuffix.size() + i]);
+        if (ch != kSuffix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Top-level `.vise_cache`, top-level `patches`, top-level `stream`, and any
+// directory named `patches` are not Layer 1 mounts. Names such as
+// `patchday.meta` or `my_patches_list.xml` are ordinary files and are not skipped here.
+[[nodiscard]] inline bool layer1_skip_directory(std::string_view dir_name_lower, int depth) noexcept {
+    if (dir_name_lower == "patches") {
+        return true;
+    }
+    if (depth == 0 && (dir_name_lower == "stream" || dir_name_lower == ".vise_cache")) {
+        return true;
+    }
+    return false;
+}
+
 inline bool is_rpf_extension(std::string_view vfs_key) noexcept {
     if (vfs_key.size() < 4u) {
         return false;
     }
-    return vfs_key.substr(vfs_key.size() - 4u) == ".rpf";
+    const std::size_t n = vfs_key.size();
+    return vfs_key[n - 4u] == '.' &&
+           vfs_detail::to_lower_ascii_char(vfs_key[n - 3u]) == 'r' &&
+           vfs_detail::to_lower_ascii_char(vfs_key[n - 2u]) == 'p' &&
+           vfs_detail::to_lower_ascii_char(vfs_key[n - 1u]) == 'f';
 }
 
 class VfsIndex {
@@ -309,7 +361,15 @@ public:
                    std::size_t max_files = 65536u,
                    bool allow_rpf_overrides = true) {
         ScanStats stats{};
+        struct ScannedFile {
+            std::string key;
+            std::string mount;
+            std::string utf8_local;
+            std::uintmax_t file_size = 0u;
+        };
+        std::vector<ScannedFile> candidates;
         std::unordered_map<std::string, std::string> next_map;
+        std::unordered_map<std::string, std::string> loose_next;
         std::set<std::string> mount_set;
 
         std::error_code ec;
@@ -321,6 +381,7 @@ public:
             !std::filesystem::is_directory(scan_root, ec) || ec) {
             std::unique_lock lock(mutex_);
             overrides_.clear();
+            loose_bases_.clear();
             has_overrides_.store(false, std::memory_order_release);
             last_stats_ = stats;
             mods_root_ = scan_root;
@@ -345,15 +406,14 @@ public:
                 continue;
             }
 
-            if (entry.is_directory(entry_ec) && !entry_ec && it.depth() == 0) {
+            if (entry.is_directory(entry_ec) && !entry_ec) {
                 const auto u8_name = entry.path().filename().u8string();
                 std::string dir_name(
                     reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
                 for (char& ch : dir_name) {
                     ch = vfs_detail::to_lower_ascii_char(ch);
                 }
-                if (dir_name == "stream") {
-                    // Reserved exclusively for Layer 2 StreamIndex (mods/stream/*).
+                if (layer1_skip_directory(dir_name, it.depth())) {
                     it.disable_recursion_pending();
                     it.increment(ec);
                     continue;
@@ -361,7 +421,7 @@ public:
             }
 
             if (entry.is_regular_file(entry_ec) && !entry_ec) {
-                if (next_map.size() >= max_files) {
+                if (candidates.size() >= max_files) {
                     stats.hit_file_limit = true;
                     break;
                 }
@@ -400,6 +460,14 @@ public:
                     continue;
                 }
 
+                const auto u8_name = full_path.filename().u8string();
+                const std::string_view file_name(
+                    reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
+                if (layer1_filename_is_patch(file_name)) {
+                    it.increment(ec);
+                    continue;
+                }
+
                 const auto u8_full = full_path.u8string();
                 std::string utf8_local(
                     reinterpret_cast<const char*>(u8_full.data()), u8_full.size());
@@ -412,20 +480,56 @@ public:
 
                 std::error_code size_ec;
                 const auto fsize = entry.file_size(size_ec);
-                if (!size_ec) {
-                    stats.total_bytes += fsize;
-                }
+                const std::uintmax_t valid_size = size_ec ? 0u : fsize;
 
-                next_map.emplace(std::move(key), std::move(utf8_local));
-                if (!mount.empty()) {
-                    mount_set.insert(std::move(mount));
-                }
+                candidates.push_back(ScannedFile{
+                    std::move(key),
+                    std::move(mount),
+                    std::move(utf8_local),
+                    valid_size,
+                });
             }
 
             it.increment(ec);
             if (ec) {
                 ec.clear();
                 break;
+            }
+        }
+
+        // Deterministic ordering when case-sensitive filesystems contain colliding keys.
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const ScannedFile& a, const ScannedFile& b) {
+                      return a.utf8_local < b.utf8_local;
+                  });
+
+        for (auto& c : candidates) {
+            const auto existing = next_map.find(c.key);
+            if (existing != next_map.end()) {
+                ++stats.skipped_case_collisions;
+                if (stats.case_collisions.size() < 32u) {
+                    std::string note;
+                    note.reserve(c.key.size() + existing->second.size() + c.utf8_local.size() + 24u);
+                    note.append(c.key);
+                    note.append(" kept '");
+                    note.append(existing->second);
+                    note.append("' skipped '");
+                    note.append(c.utf8_local);
+                    note.push_back('\'');
+                    stats.case_collisions.push_back(std::move(note));
+                }
+                continue;
+            }
+            const auto [it_ins, inserted] = next_map.emplace(c.key, c.utf8_local);
+            if (inserted) {
+                loose_next.emplace(std::move(c.key), std::move(c.utf8_local));
+            }
+            (void)it_ins;
+            if (inserted) {
+                vfs_detail::add_bytes_saturating(stats.total_bytes, c.file_size);
+                if (!c.mount.empty()) {
+                    mount_set.insert(std::move(c.mount));
+                }
             }
         }
 
@@ -436,6 +540,7 @@ public:
         {
             std::unique_lock lock(mutex_);
             overrides_ = std::move(next_map);
+            loose_bases_ = std::move(loose_next);
             has_overrides_.store(!overrides_.empty(), std::memory_order_release);
             last_stats_ = stats;
             mods_root_ = scan_root;
@@ -455,10 +560,39 @@ public:
             vfs_detail::has_parent_traversal_segment(local_utf8_path)) {
             return false;
         }
+        std::string mount;
+        const std::size_t colon = key.find(':');
+        if (colon != std::string::npos) {
+            mount = key.substr(0u, colon);
+        }
         std::unique_lock lock(mutex_);
         overrides_[std::move(key)] = std::move(local_utf8_path);
         has_overrides_.store(true, std::memory_order_release);
         last_stats_.file_count = overrides_.size();
+        if (!mount.empty() &&
+            std::find(last_stats_.mounts.begin(), last_stats_.mounts.end(), mount) ==
+                last_stats_.mounts.end()) {
+            last_stats_.mounts.push_back(std::move(mount));
+            std::sort(last_stats_.mounts.begin(), last_stats_.mounts.end());
+            last_stats_.mount_count = last_stats_.mounts.size();
+        }
+        return true;
+    }
+
+    // Disk path captured by the last scan for this virtual path. Cache publishes
+    // via insert_override replace the live override and leave this base intact.
+    [[nodiscard]] bool loose_override_path(std::string_view vfs_path, std::string& out_local_path) const {
+        out_local_path.clear();
+        thread_local std::string scratch_key;
+        if (!normalize_vfs_path(vfs_path, scratch_key)) {
+            return false;
+        }
+        std::shared_lock lock(mutex_);
+        const auto it = loose_bases_.find(scratch_key);
+        if (it == loose_bases_.end()) {
+            return false;
+        }
+        out_local_path = it->second;
         return true;
     }
 
@@ -497,7 +631,8 @@ public:
     // Resolves `vfs_path` into `out_local_path`. Returns true if redirected.
     [[nodiscard]] bool resolve(std::string_view vfs_path,
                                std::string& out_local_path) const {
-        if (!enabled_.load(std::memory_order_acquire)) {
+        if (!enabled_.load(std::memory_order_acquire) ||
+            !has_overrides_.load(std::memory_order_acquire)) {
             return false;
         }
         thread_local std::string scratch_key;
@@ -531,6 +666,7 @@ public:
 private:
     mutable std::shared_mutex mutex_{};
     std::unordered_map<std::string, std::string> overrides_{};
+    std::unordered_map<std::string, std::string> loose_bases_{};
     ScanStats last_stats_{};
     std::filesystem::path mods_root_{};
     std::atomic<bool> enabled_{true};

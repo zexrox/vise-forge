@@ -1,13 +1,24 @@
 #include "trainer.hpp"
+#include "vise_version.h"
 #include "addon_index.hpp"
-#include <filesystem>
-#include <fstream>
-#include <sstream>
+#include "menu_rows.hpp"
+#include "extra_catalog_data.hpp"
+#include "factory_versions.hpp"
+#include "weapon_catalog.hpp"
 
+#include "auto_drive_logic.hpp"
 #include "carry_spawner_logic.hpp"
+#include "movement_freedom_logic.hpp"
+#include "cash_amount_logic.hpp"
 #include "leonida_landmarks.hpp"
+#include "scenario_catalog.hpp"
 #include "vehicle_catalog.hpp"
+#include "vehicle_hazard_logic.hpp"
 #include "wardrobe_logic.hpp"
+#include "world_poi_catalog.hpp"
+
+#include <vise/update_reminder.hpp>
+#include <vise_story.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -25,9 +36,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
-#include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace vise_menu {
 
@@ -121,6 +134,88 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
     return static_cast<scarlett::CashBucket>(clamped);
 }
 
+// Highest balance the menu books into a bucket: the wallet's BuckMe safety cap, else the inventory ceiling.
+[[nodiscard]] constexpr int64_t cash_bucket_ceiling(scarlett::CashBucket bucket) noexcept {
+    return bucket == scarlett::CashBucket::Wallet ? scarlett::kSafeWalletBalance : scarlett::kMaxCashBalance;
+}
+
+// VISE::_ADD_CASH(pathset, delta): the bucket's new balance, or -1 when the native,
+// the bucket or the player's inventory is not there. A delta of 0 only reads.
+[[nodiscard]] int64_t add_cash_native(const natives::Invoker& inv,
+                                      scarlett::CashBucket bucket,
+                                      int64_t delta) noexcept {
+    vise::NativeCall call{};
+    call.push_u32(scarlett::cash_bucket_pathset_hash(bucket));
+    call.push_i64(delta);
+    if (!inv.call_raw(natives::hash::VISE_ADD_CASH, call)) {
+        return -1;
+    }
+    const int64_t balance = call.return_i64();
+    return balance < 0 ? -1 : balance;
+}
+
+[[nodiscard]] GamepadSnapshot poll_freecam_xinput_pad() noexcept {
+    struct XiPad {
+        WORD buttons;
+        BYTE lt;
+        BYTE rt;
+        SHORT lx;
+        SHORT ly;
+        SHORT rx;
+        SHORT ry;
+    };
+    struct XiState {
+        DWORD packet;
+        XiPad pad;
+    };
+    using GetStateFn = DWORD(WINAPI*)(DWORD, XiState*);
+
+    static GetStateFn s_get_state = []() noexcept -> GetStateFn {
+        static constexpr const wchar_t* kDlls[] = {
+            L"xinput1_4.dll", L"xinput9_1_0.dll", L"xinput1_3.dll",
+        };
+        for (const wchar_t* dll : kDlls) {
+            HMODULE m = GetModuleHandleW(dll);
+            if (!m) {
+                m = LoadLibraryW(dll);
+            }
+            if (!m) {
+                continue;
+            }
+            if (auto fn = reinterpret_cast<GetStateFn>(GetProcAddress(m, "vise_xinput_get_raw_state"))) {
+                return fn;
+            }
+            if (auto fn = reinterpret_cast<GetStateFn>(GetProcAddress(m, "XInputGetState"))) {
+                return fn;
+            }
+        }
+        return nullptr;
+    }();
+
+    if (!s_get_state) {
+        return GamepadSnapshot{};
+    }
+    for (DWORD slot = 0u; slot < 4u; ++slot) {
+        XiState st{};
+        if (s_get_state(slot, &st) == ERROR_SUCCESS) {
+            return make_xinput_gamepad_snapshot(
+                st.pad.buttons,
+                st.pad.lt,
+                st.pad.rt,
+                st.pad.lx,
+                st.pad.ly,
+                st.pad.rx,
+                st.pad.ry);
+        }
+    }
+    return GamepadSnapshot{};
+}
+
+[[nodiscard]] double elapsed_ms_since(std::chrono::steady_clock::time_point t0) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(now - t0).count();
+}
+
 [[nodiscard]] bool apply_longarm_carry_limit_for_ped(const natives::Invoker& inv,
                                                      vise::NativeHandle ped,
                                                      int limit,
@@ -144,12 +239,20 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
 // on GlobalECS_G15 (normalized [0.0f..1.0f], NEVER GTA V's 1000.0f!).
 void repair_vehicle_full(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
     inv.call<void>(natives::hash::SET_VEHICLE_FIXED, veh);
-    for (int32_t tyre = 0; tyre < 6; ++tyre) {
+    for (int32_t tyre = 0; tyre < 8; ++tyre) {
         inv.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, tyre);
     }
     inv.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, veh, 1.0f);
     inv.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, veh, 1.0f);
     inv.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, veh, 1.0f);
+}
+
+void clean_vehicle(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
+    // 04AA4B50 already zeroes exterior, interior and mud. Graphics has separate
+    // washable intensity and removal flags, with different filters for each.
+    inv.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+    inv.call<void>(natives::hash::WASH_DECALS_FROM_VEHICLE, veh, 1.0f);
+    inv.call<void>(natives::hash::REMOVE_DECALS_FROM_VEHICLE, veh);
 }
 
 // Binary-verified 1.0.2.1 vehicle god-mode flag set:
@@ -164,28 +267,12 @@ void apply_vehicle_godmode_flags(const natives::Invoker& inv, vise::NativeHandle
 
 // Binary-verified 1.0.2.1 SET_VEHICLE_LIGHTS only accepts 1 (Off) or 2 (On);
 // rejects mode >= 3 and ignores mode == 0.
-bool is_indicator_group(uint32_t hash) noexcept {
-    return hash == scarlett::kLightGroupIndicatorLeft || hash == scarlett::kLightGroupIndicatorRight;
-}
-
-// Apply both overrides on one script tick. Sequential turn-signal commands
-// cancel the opposite side even on stock vehicles.
-void apply_hazards(const natives::Invoker& inv, vise::NativeHandle veh, bool enabled,
-                   uint32_t retained = 0u) noexcept {
-    for (size_t i = 0; i < scarlett::kVerifiedLightGroups.size(); ++i) {
-        const auto hash = scarlett::kVerifiedLightGroups[i].hash;
-        if (!is_indicator_group(hash) || (!enabled && (retained & (1u << i)))) continue;
-        inv.call<void>(natives::hash::SET_LIGHTS_STATE, veh, hash, enabled, int32_t{0}, int32_t{0});
-        if (!enabled) {
-            inv.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, hash, false, int32_t{0}, int32_t{0});
-        }
-    }
-}
-
 void apply_vehicle_headlights_mode(const natives::Invoker& inv, vise::NativeHandle veh, int mode) noexcept {
     if (mode == 1) {
+        inv.call<void>(natives::hash::SET_VEHICLE_FULLBEAM, veh, false);
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(1));
     } else if (mode == 2) {
+        inv.call<void>(natives::hash::SET_VEHICLE_FULLBEAM, veh, false);
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(2));
     } else if (mode == 3) {
         inv.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, static_cast<int32_t>(2));
@@ -238,134 +325,6 @@ void refill_vehicle_nitrous_and_fuel(const natives::Invoker& inv, vise::NativeHa
     return (std::isfinite(total) && total > 0.0f) ? total : 0.0f;
 }
 
-struct WeaponKeyEntry {
-    uint32_t key;
-    const char* display;
-    const char* category;
-    uint32_t default_ammo;
-};
-
-// Verified GTA VI 1.0.2.1 32-bit weapon keys (validated via IS_WEAPON_VALID and
-// granted individually via Scarlett's weapon inventory transaction).
-constexpr std::array<WeaponKeyEntry, 106> kWeaponCatalog = {{
-    // Pistols (8)
-    {0x63701876u, "Duke 1922",                   "weap_cat_pistols",      120u},
-    {0x29EB8AE0u, "Fairview Kalinga .50",        "weap_cat_pistols",      120u},
-    {0xB46F4EFEu, "Girardi ES18",                "weap_cat_pistols",      150u},
-    {0x362C337Eu, "Girardi ES9",                 "weap_cat_pistols",      120u},
-    {0x5875B5DCu, "Klose K17",                   "weap_cat_pistols",      120u},
-    {0x58A6DAA2u, "Klose K17 MCD",               "weap_cat_pistols",      150u},
-    {0x9FCAD864u, "Schlamm DRX",                 "weap_cat_pistols",      120u},
-    {0xA0F6D6A7u, "Scorpio Nipper .38",          "weap_cat_pistols",      120u},
-    // Revolvers (5)
-    {0x63900E61u, "Duke Mustang .357",           "weap_cat_revolvers",     90u},
-    {0xB0942FB7u, "Hawk & Little .38",           "weap_cat_revolvers",     90u},
-    {0x796A1F2Au, "Hawk & Little Morgan",        "weap_cat_revolvers",     90u},
-    {0xA96D4140u, "Scorpio Akulus",              "weap_cat_revolvers",     90u},
-    {0x40C2BFB8u, "Wortham WCR1",                "weap_cat_revolvers",     90u},
-    // SMGs (8)
-    {0x78F78BADu, "AdB PD-90",                   "weap_cat_smgs",         250u},
-    {0x5EA6E528u, "BZI Vatra",                   "weap_cat_smgs",         250u},
-    {0x3B209582u, "Deever Tech DSG",             "weap_cat_smgs",         250u},
-    {0x42A2194Au, "Schlamm DW-9",                "weap_cat_smgs",         250u},
-    {0x9B877501u, "Vom Feuer VF5",               "weap_cat_smgs",         250u},
-    {0xEDDA1BF8u, "Vom Feuer VF5C",              "weap_cat_smgs",         250u},
-    {0x241C85A2u, "Wortham W-10",                "weap_cat_smgs",         250u},
-    {0x817F229Bu, "Zhang Wu Type 9",             "weap_cat_smgs",         250u},
-    // Shotguns (11)
-    {0x73C0E6BDu, "Fortune & Son Gorse 425",     "weap_cat_shotguns",      80u},
-    {0xF238661Cu, "Fortune & Son Moreland 850",  "weap_cat_shotguns",      80u},
-    {0x2E40179Cu, "Girardi AZ1200",              "weap_cat_shotguns",      80u},
-    {0xA4C51AAEu, "Girardi Super400",            "weap_cat_shotguns",      80u},
-    {0x218CBD7Du, "Girardi Verro",               "weap_cat_shotguns",      80u},
-    {0x8A47693Cu, "Goodwin Comshot 12",          "weap_cat_shotguns",      80u},
-    {0x62315124u, "Kozlov KVGA-12",              "weap_cat_shotguns",      80u},
-    {0x6EE185ACu, "Mason & Keen Longshot",       "weap_cat_shotguns",      80u},
-    {0xDD26FA33u, "Mason & Keen Shortstraw",     "weap_cat_shotguns",      80u},
-    {0x3A7F4DE1u, "Shrewsbury Drifter",          "weap_cat_shotguns",      80u},
-    {0xF6A49C8Cu, "Shrewsbury Hobo",             "weap_cat_shotguns",      80u},
-    // Assault & Tactical Rifles (11)
-    {0xD20C3144u, "AdB FRA",                     "weap_cat_rifles",       240u},
-    {0x298D4E30u, "Duke 556",                    "weap_cat_rifles",       240u},
-    {0x1CDD313Eu, "Hillinger Heathen",           "weap_cat_rifles",       240u},
-    {0x01B42DD9u, "Kozlov Hind",                 "weap_cat_rifles",       240u},
-    {0x5DD5E66Du, "Kozlov KZ-59",                "weap_cat_rifles",       240u},
-    {0xB371B958u, "Vom Feuer VF-G1",             "weap_cat_rifles",       240u},
-    {0xE685E32Fu, "Hawk & Little Mediator",      "weap_cat_rifles",       180u},
-    {0xACBF3E81u, "Hillinger M306",              "weap_cat_rifles",       180u},
-    {0xCF339C0Du, "Hillinger M306 TMR",          "weap_cat_rifles",       180u},
-    {0x77080F3Eu, "Wortham W-14",                "weap_cat_rifles",       180u},
-    {0x5694B416u, "Wortham W-22",                "weap_cat_rifles",       180u},
-    // Snipers (5)
-    {0xF6F083A9u, "Fairview FF-50",              "weap_cat_snipers",       60u},
-    {0x2F824957u, "Fairview FF-SR",              "weap_cat_snipers",       60u},
-    {0x13A8DC79u, "Fortune & Son Laird 350",     "weap_cat_snipers",       60u},
-    {0x3DB03763u, "Shrewsbury SM-69",            "weap_cat_snipers",       60u},
-    {0xC4E9D4EDu, "Shrewsbury SMS-01",           "weap_cat_snipers",       60u},
-    // Heavy, LMGs & Launchers (8)
-    {0xD1882243u, "AdB M350 Combat MG",          "weap_cat_heavy",        300u},
-    {0xF2FB85F4u, "Goodwin LMG 6",               "weap_cat_heavy",        300u},
-    {0x9C7767FEu, "Arras Bullhead",              "weap_cat_heavy",         20u},
-    {0x7115D13Au, "Deever Tech GLR40",           "weap_cat_heavy",         20u},
-    {0x1FEF3CBDu, "Hauners H-AT RPG",            "weap_cat_heavy",         20u},
-    {0x9A605B86u, "Hillinger Boomer",            "weap_cat_heavy",         20u},
-    {0xCECD88ABu, "Arras Flasher",               "weap_cat_heavy",         25u},
-    {0xF591E1D5u, "Coil Shocker",                "weap_cat_heavy",         25u},
-    // Explosives (4)
-    {0x82ACE2D4u, "Flash Grenade",               "weap_cat_explosives",    10u},
-    {0xC24E18BFu, "Frag Grenade",                "weap_cat_explosives",    10u},
-    {0x517AB3F0u, "Molotov",                     "weap_cat_explosives",    10u},
-    {0x25EAE03Cu, "Sticky Bomb",                 "weap_cat_explosives",    10u},
-    // Melee (28)
-    {0xA856495Au, "Aluminum Bat",                "weap_cat_melee",          1u},
-    {0x29E48687u, "Baseball Bat",                "weap_cat_melee",          1u},
-    {0x304358EDu, "Baton",                       "weap_cat_melee",          1u},
-    {0xE9578D10u, "Brass Knuckles",              "weap_cat_melee",          1u},
-    {0x8D6185FCu, "Bushcraft Knife",             "weap_cat_melee",          1u},
-    {0x98E79C22u, "Chef's Knife",                "weap_cat_melee",          1u},
-    {0xF59F9D17u, "Claw Hammer",                 "weap_cat_melee",          1u},
-    {0xD5B28DE0u, "Cleaver",                     "weap_cat_melee",          1u},
-    {0x92B24A47u, "Club Hammer",                 "weap_cat_melee",          1u},
-    {0x4969611Cu, "Combat Knife",                "weap_cat_melee",          1u},
-    {0xD39BACD9u, "Crowbar",                     "weap_cat_melee",          1u},
-    {0xEC26DA4Au, "Diving Knife",                "weap_cat_melee",          1u},
-    {0xBB98E9A9u, "EDC Knife",                   "weap_cat_melee",          1u},
-    {0x1F1A340Cu, "Fillet Knife",                "weap_cat_melee",          1u},
-    {0x6B992EEEu, "Hunting Knife",               "weap_cat_melee",          1u},
-    {0xED6E6008u, "Machete",                     "weap_cat_melee",          1u},
-    {0x72E7B75Cu, "Mallet",                      "weap_cat_melee",          1u},
-    {0x2EDAFB4Bu, "Pipe",                        "weap_cat_melee",          1u},
-    {0xDC972F17u, "Pipe Wrench",                 "weap_cat_melee",          1u},
-    {0x25DCBACCu, "Pool Cue",                    "weap_cat_melee",          1u},
-    {0xFB1F3128u, "Shovel",                      "weap_cat_melee",          1u},
-    {0x027DF103u, "Sledgehammer",                "weap_cat_melee",          1u},
-    {0x44B3E022u, "Spade",                       "weap_cat_melee",          1u},
-    {0xA17B7528u, "Survival Knife",              "weap_cat_melee",          1u},
-    {0x3DEF9F33u, "Switchblade",                 "weap_cat_melee",          1u},
-    {0xC64CC482u, "Torque Wrench",               "weap_cat_melee",          1u},
-    {0x8A545EC9u, "Vegetable Knife",             "weap_cat_melee",          1u},
-    {0x6531E559u, "Wrench",                      "weap_cat_melee",          1u},
-    // Tools & Sports (18)
-    {0x9B1C613Cu, "Binoculars",                  "weap_cat_tools_sports",   1u},
-    {0xA6023444u, "Camera",                      "weap_cat_tools_sports",   1u},
-    {0xCCCA787Du, "Fishing Rod",                 "weap_cat_tools_sports",   1u},
-    {0xEBA4BBDEu, "Flashlight",                  "weap_cat_tools_sports",   1u},
-    {0xA2FB1CAEu, "Gas Can",                     "weap_cat_tools_sports", 100u},
-    {0xD17E2826u, "Metal Detector",              "weap_cat_tools_sports",   1u},
-    {0x665A20B5u, "Basketball",                  "weap_cat_tools_sports",   1u},
-    {0x0208AC5Fu, "Driver",                      "weap_cat_tools_sports",   1u},
-    {0xB77A8708u, "Easter Egg",                  "weap_cat_tools_sports",   1u},
-    {0x300AEA9Fu, "Football",                    "weap_cat_tools_sports",   1u},
-    {0x2B14D923u, "Iron",                        "weap_cat_tools_sports",   1u},
-    {0x9BFBEA47u, "Mini Football",               "weap_cat_tools_sports",   1u},
-    {0x74FBF8D2u, "Mini Putter",                 "weap_cat_tools_sports",   1u},
-    {0x1D1EABBBu, "Putter",                      "weap_cat_tools_sports",   1u},
-    {0x7B806ACEu, "Tennis Racket",               "weap_cat_tools_sports",   1u},
-    {0xC35C9BF1u, "Volleyball",                  "weap_cat_tools_sports",   1u},
-    {0x6D3C24F6u, "Wedge",                       "weap_cat_tools_sports",   1u},
-    {0x48281305u, "Wheee Disc",                  "weap_cat_tools_sports",   1u},
-}};
-
 constexpr std::array<const char*, 14> kBeaufortLabels = {{
     "Auto",
     "0 Glassy Calm",
@@ -406,15 +365,102 @@ constexpr std::array<TimecyclePreset, 7> kTimecyclePresets = {{
 constexpr uint32_t kDefaultScriptedCameraHash = 0x019286A9u; // joaat32("DEFAULT_SCRIPTED_CAMERA")
 constexpr uint32_t kDefaultAnimatedCameraHash = 0x397ED48Cu; // joaat32("DEFAULT_ANIMATED_CAMERA"), binary-verified .text:0x04A1DEAF
 
-constexpr std::array<int, 4> kToggleKeyVks = {
-    VK_F4,
+constexpr std::array<int, 6> kToggleKeyVks = {
     VK_INSERT,
+    VK_F4,
     VK_F5,
+    VK_F8,
+    VK_F9,
     VK_HOME,
 };
 
 [[nodiscard]] bool handles_equal(vise::NativeHandle a, vise::NativeHandle b) noexcept {
     return a.lo == b.lo && a.hi == b.hi;
+}
+
+void park_story_protagonist(const natives::Invoker& inv, vise::NativeHandle ped) {
+    if (!inv.ready() || !ped.valid()) {
+        return;
+    }
+    inv.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+    inv.call<void>(natives::hash::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, ped, true);
+    inv.call<void>(natives::hash::FREEZE_ENTITY_POSITION, ped, true);
+    inv.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
+    inv.call<void>(natives::hash::SET_ENTITY_COLLISION, ped, false, false, false);
+    (void)scarlett::set_entity_visibility_safe(inv, ped, false);
+    inv.call<void>(natives::hash::SET_ENTITY_VISIBLE, ped, false);
+}
+
+void unpark_story_protagonist(const natives::Invoker& inv, vise::NativeHandle ped,
+                              bool keep_invincible = false) {
+    if (!inv.ready() || !ped.valid()) {
+        return;
+    }
+    const int32_t cur_tid = inv.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+    (void)scarlett::clear_ped_script_lock(ped, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+    (void)scarlett::clear_ped_script_lock(ped, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
+    inv.call<void>(natives::hash::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, ped, false);
+    inv.call<void>(natives::hash::FREEZE_ENTITY_POSITION, ped, false);
+    if (!keep_invincible) {
+        inv.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, false);
+    }
+    inv.call<void>(natives::hash::SET_ENTITY_COLLISION, ped, true, true, false);
+    inv.call<void>(natives::hash::SET_ENTITY_DYNAMIC, ped, true);
+    inv.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, ped, true);
+    (void)scarlett::set_entity_visibility_safe(inv, ped, true);
+    inv.call<void>(natives::hash::SET_PLAYER_CONTROL, static_cast<int32_t>(0), true, static_cast<int32_t>(0));
+}
+
+// Suppresses on-foot & vehicle locomotion/action controls while flying in Noclip or Freecam
+// so WASD / Space / Ctrl / E / Q / R never make the character walk, jump, reload, exit a
+// vehicle, or rev the engine in place. Camera look controls stay enabled.
+void disable_flight_controls(const natives::Invoker& inv) noexcept {
+    if (!inv.ready()) {
+        return;
+    }
+    static constexpr std::string_view kFlightControls[] = {
+        "INPUT_MOVE_LR", "INPUT_MOVE_UD",
+        "INPUT_MOVE_UP_ONLY", "INPUT_MOVE_DOWN_ONLY",
+        "INPUT_MOVE_LEFT_ONLY", "INPUT_MOVE_RIGHT_ONLY",
+        "INPUT_SPRINT", "INPUT_JUMP", "INPUT_DUCK",
+        "INPUT_ENTER", "INPUT_VEH_EXIT",
+        "INPUT_ATTACK", "INPUT_AIM", "INPUT_RELOAD",
+        "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY",
+        "INPUT_COVER", "INPUT_CONTEXT",
+        "INPUT_VEH_ACCELERATE", "INPUT_VEH_BRAKE",
+        "INPUT_VEH_MOVE_LR", "INPUT_VEH_MOVE_UD",
+        "INPUT_VEH_HANDBRAKE", "INPUT_VEH_HORN",
+        "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
+    };
+    static constexpr auto kFlightControlHashes = [] {
+        std::array<uint32_t, std::size(kFlightControls)> out{};
+        for (std::size_t i = 0u; i < out.size(); ++i) {
+            out[i] = natives::joaat32(kFlightControls[i]);
+        }
+        return out;
+    }();
+    for (const uint32_t control : kFlightControlHashes) {
+        inv.call<void>(natives::hash::DISABLE_CONTROL_ACTION, static_cast<int32_t>(0), control, true);
+    }
+}
+
+void delete_replaced_morph_ped(const natives::Invoker& inv, vise::NativeHandle ped) {
+    if (!inv.ready() || !ped.valid()) {
+        return;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        return;
+    }
+    inv.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+    inv.call<void>(natives::hash::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, ped, true);
+    inv.call<void>(natives::hash::FREEZE_ENTITY_POSITION, ped, true);
+    inv.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
+    inv.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, ped, true, true);
+    natives::AlignedHandle aligned(ped);
+    inv.call<void>(natives::hash::DELETE_PED, &aligned);
+    if (inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        inv.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, ped);
+    }
 }
 
 [[nodiscard]] bool finite_vec3(vise::Vec3 v) noexcept {
@@ -506,13 +552,116 @@ std::string format_engine_rpm(float rpm) {
     return buf;
 }
 
+uint32_t current_weapon_key(const natives::Invoker& inv, vise::NativeHandle ped) noexcept {
+    uint32_t key = 0;
+    return inv.call<bool>(natives::hash::GET_CURRENT_PED_WEAPON, ped, &key, 0, false) ? key : 0u;
+}
+
+struct AmmoRefill {
+    alignas(16) vise::NativeHandle guid{};
+    uint32_t key;
+    uint32_t type = 0;
+    int32_t capacity = 0;
+    uint16_t ticks_left = 30;
+    bool report = false;
+    bool clip_requested = false;
+
+    bool has_guid() const noexcept { return guid.lo != 0 && guid.hi != 0; }
+};
+
+struct AmmoRefills {
+    vise::NativeHandle ped{};
+    std::vector<AmmoRefill> pending;
+    int confirmed = 0;
+    bool report_all = false;
+
+    void request(vise::NativeHandle owner, uint32_t key, bool report = false) {
+        if (owner != ped) {
+            *this = {};
+            ped = owner;
+        }
+        for (auto& job : pending) {
+            if (job.key == key) {
+                job.report |= report;
+                return;
+            }
+        }
+        pending.push_back(AmmoRefill{.key = key, .report = report});
+    }
+
+    bool fill(const natives::Invoker& inv, AmmoRefill& job, uint32_t current, int32_t inventory) {
+        using namespace natives::hash;
+        if (!job.has_guid() && current == job.key &&
+            !inv.call<bool>(GET_CURRENT_PED_WEAPON_GUID, ped, &job.guid)) {
+            job.guid = {};
+        }
+        if (!job.has_guid() && inventory != -1) {
+            // 03EA81B0 accepts a null parent. 02EB74AB skips the slot filter
+            // for this sentinel. The similarly named FIND handler searches transactions.
+            constexpr uint32_t any_slot = 0xA1212100u;
+            if (!inv.call<bool>(INVENTORY_GUID_FROM_ITEM, inventory, uint64_t{0}, job.key, any_slot, &job.guid)) {
+                job.guid = {};
+            }
+        }
+
+        if (job.capacity == 0) {
+            // 0213CFC3 selects the item's ammo index. The hash-only lookup can
+            // instead return the first definition (05A8C96D).
+            if (job.has_guid()) job.type = inv.call<uint32_t>(GET_CURRENT_AMMO_TYPE_FROM_GUID, ped, &job.guid);
+            if (!job.type) job.type = inv.call<uint32_t>(GET_PED_AMMO_TYPE_FROM_WEAPON, ped, job.key);
+            if (!job.type) job.type = inv.call<uint32_t>(GET_DEFAULT_AMMO_TYPE_FOR_WEAPON, job.key);
+            if (!job.type) {
+                job.ticks_left = 1; // Melee and other weapons without ammo.
+                return false;
+            }
+
+            int32_t limit = 0;
+            if (!inv.call<bool>(GET_MAX_AMMO_BY_TYPE, ped, &limit, job.type) || limit <= 0) {
+                if (!inv.call<bool>(GET_MAX_AMMO, ped, &limit, job.key) || limit <= 0) return false;
+            }
+            // Positive deltas submit an inventory transaction (01DE49A3).
+            // Weapons sharing a type must not submit the same missing rounds twice.
+            const bool requested = std::any_of(pending.begin(), pending.end(), [&](const AmmoRefill& other) {
+                return other.type == job.type && other.capacity > 0;
+            });
+            job.capacity = limit;
+            if (!requested && inv.call<int32_t>(GET_PED_AMMO_BY_TYPE, ped, job.type) < limit) {
+                constexpr uint32_t acquire_reason = 0xE5191663u; // 033C6589, acquisition request +0x70
+                inv.call<void>(SET_PED_AMMO_BY_TYPE, ped, job.type, limit, acquire_reason);
+            }
+        }
+        if (inv.call<int32_t>(GET_PED_AMMO_BY_TYPE, ped, job.type) < job.capacity) return false;
+        int32_t clip = job.has_guid() && inventory != -1
+            ? inv.call<int32_t>(GET_MAX_AMMO_IN_CLIP_BY_GUID, inventory, &job.guid) : 0;
+        if (clip <= 0) clip = inv.call<int32_t>(GET_MAX_AMMO_IN_CLIP, ped, job.key);
+        if (clip <= 0 || !job.has_guid()) return false;
+        clip = std::min(clip, job.capacity);
+        int32_t loaded = 0;
+        const auto full = [&] {
+            return inv.call<bool>(GET_AMMO_IN_CLIP_BY_INVENTORY_UID, ped, &loaded, &job.guid) && loaded >= clip;
+        };
+        // 04AA414F can clamp even a successful write down to zero.
+        if (full()) return true;
+        if (job.clip_requested) return false;
+        job.clip_requested = inv.call<bool>(SET_AMMO_IN_CLIP, ped, &job.guid, clip);
+        return job.clip_requested && full();
+    }
+};
+
+} // namespace
+
 struct TrainerRuntimeExt {
+    AmmoRefills ammo;
+
     vise::NativeHandle noclip_entity{};
     vise::NativeHandle invisible_ped{};
     vise::NativeHandle invisible_veh{};
     vise::NativeHandle no_gravity_ped{};
     vise::NativeHandle no_gravity_veh{};
     vise::NativeHandle god_mode_ped{};
+    bool god_mode_falling = false;
+    bool god_mode_ragdoll = false;
+    bool god_mode_action_before_fall = true;
     vise::NativeHandle god_mode_veh{};
     vise::NativeHandle no_critical_hits_ped{};
     vise::NativeHandle no_ragdoll_ped{};
@@ -526,17 +675,38 @@ struct TrainerRuntimeExt {
     vise::NativeHandle proofs_ped{};
     vise::NativeHandle fast_run_ped{};
     bool fast_run_scripted = false;
+    bool fast_run_has_prev = false;
+    vise::Vec3 fast_run_prev_pos{};
     vise::NativeHandle top_speed_veh{};
+    vise::NativeHandle handling_veh{};
+    VehicleStanceController stance_ctrl{};
+    VehicleHandlingTickTracker handling_tracker{};
+    bool handling_handbrake_pulsed = false;
+    bool stance_apply_requested = false;
     vise::NativeHandle burnout_veh{};
     vise::NativeHandle inf_fuel_veh{};
     vise::NativeHandle hazards_veh{};
+    hazard_logic::HazardReassertTimer hazard_reassert{};
     vise::NativeHandle light_override_veh{};
     uint32_t light_override_mask = 0u;
+    // The vehicle the Left/Right Turn Signal rows were last switched on in, and
+    // which sides are on there. Hazard Lights only hands a signal back to this vehicle.
+    vise::NativeHandle signal_veh{};
+    bool signal_left = false;
+    bool signal_right = false;
     vise::NativeHandle seatbelt_ped{};
     vise::NativeHandle prevent_auto_shuffle_ped{};
     vise::NativeHandle crimes_no_stars_ped{};
     vise::NativeHandle police_ignore_ped{};
     vise::NativeHandle everyone_ignore_ped{};
+    vise::NativeHandle witness_reports_ped{};
+    bool sprint_cap_held = false;
+    double blocking_clear_age_sec = 1.0e9;
+    bool auto_drive_issued = false;
+    vise::NativeHandle auto_drive_veh{};
+    float auto_drive_x = 0.0f;
+    float auto_drive_y = 0.0f;
+    float auto_drive_z = 0.0f;
 
     void clear_all() noexcept {
         *this = TrainerRuntimeExt{};
@@ -551,40 +721,53 @@ struct TrainerRuntimeExt {
         if (handles_equal(no_gravity_veh, veh)) no_gravity_veh = {};
         if (handles_equal(god_mode_veh, veh)) god_mode_veh = {};
         if (handles_equal(top_speed_veh, veh)) top_speed_veh = {};
+        if (handles_equal(handling_veh, veh)) {
+            handling_veh = {};
+            handling_handbrake_pulsed = false;
+        }
+        if (stance_ctrl.has_binding() && handles_equal(stance_ctrl.bound_handle(), veh)) {
+            stance_ctrl.clear_binding();
+        }
+        handling_tracker.clear_vehicle(veh);
         if (handles_equal(burnout_veh, veh)) burnout_veh = {};
         if (handles_equal(inf_fuel_veh, veh)) inf_fuel_veh = {};
-        if (handles_equal(hazards_veh, veh)) hazards_veh = {};
+        if (handles_equal(hazards_veh, veh)) {
+            hazards_veh = {};
+            hazard_reassert.reset();
+        }
         if (handles_equal(light_override_veh, veh)) {
             light_override_veh = {};
             light_override_mask = 0u;
         }
+        if (handles_equal(signal_veh, veh)) {
+            signal_veh = {};
+            signal_left = false;
+            signal_right = false;
+        }
+    }
+
+    // Records a Left/Right Turn Signal row change made in `veh`.
+    void note_turn_signal(vise::NativeHandle veh, bool left_side, bool on) noexcept {
+        if (!veh.valid()) {
+            return;
+        }
+        if (on) {
+            if (!handles_equal(signal_veh, veh)) {
+                signal_veh = veh;
+                signal_left = false;
+                signal_right = false;
+            }
+            (left_side ? signal_left : signal_right) = true;
+        } else if (handles_equal(signal_veh, veh)) {
+            (left_side ? signal_left : signal_right) = false;
+            if (!signal_left && !signal_right) {
+                signal_veh = {};
+            }
+        }
     }
 };
 
-std::mutex g_trainer_ext_mutex;
-std::unordered_map<const Trainer*, std::unique_ptr<TrainerRuntimeExt>> g_trainer_exts;
-
-TrainerRuntimeExt& runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    auto& slot = g_trainer_exts[self];
-    if (!slot) {
-        slot = std::make_unique<TrainerRuntimeExt>();
-    }
-    return *slot;
-}
-
-void reset_runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    auto it = g_trainer_exts.find(self);
-    if (it != g_trainer_exts.end() && it->second) {
-        it->second->clear_all();
-    }
-}
-
-void erase_runtime_ext(const Trainer* self) {
-    std::lock_guard<std::mutex> lk(g_trainer_ext_mutex);
-    g_trainer_exts.erase(self);
-}
+namespace {
 
 // Binary-verified 1.0.2.1 ENTITY::IS_ENTITY_DEAD (2 -> 1: Entity -> bool).
 constexpr uint64_t kHashIsEntityDead = 0x18AFB44582A4E077ULL;
@@ -630,12 +813,15 @@ constexpr uint64_t kHashIsEntityDead = 0x18AFB44582A4E077ULL;
     return 0u;
 }
 
-void restore_entity_noclip_state(const natives::Invoker& inv,
+bool restore_entity_noclip_state(const natives::Invoker& inv,
                                  vise::NativeHandle ent,
                                  bool is_ped = false,
-                                 bool safe_lift_from_geometry = true) noexcept {
+                                 bool safe_lift_from_geometry = true,
+                                 bool has_owner_tid = false,
+                                 int32_t owner_tid = 0,
+                                 bool drain_script_locks = false) noexcept {
     if (!inv.ready() || !ent.valid() || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, ent)) {
-        return;
+        return false;
     }
     if (safe_lift_from_geometry) {
         // Lift the entity cleanly above any intersecting roof/floor surface BEFORE re-enabling
@@ -654,6 +840,15 @@ void restore_entity_noclip_state(const natives::Invoker& inv,
             }
         }
     }
+    bool direct_unlocked = false;
+    if (is_ped) {
+        const int32_t cur_tid = inv.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+        const bool col_ok = scarlett::clear_ped_script_lock(
+            ent, scarlett::PedLockKind::Collision, has_owner_tid, owner_tid, cur_tid, drain_script_locks);
+        const bool frz_ok = scarlett::clear_ped_script_lock(
+            ent, scarlett::PedLockKind::Freeze, has_owner_tid, owner_tid, cur_tid, drain_script_locks);
+        direct_unlocked = col_ok && frz_ok;
+    }
     inv.call<void>(natives::hash::SET_ENTITY_COLLISION, ent, true, true, false);
     inv.call<void>(natives::hash::FREEZE_ENTITY_POSITION, ent, false);
     inv.call<void>(natives::hash::SET_ENTITY_DYNAMIC, ent, true);
@@ -667,6 +862,7 @@ void restore_entity_noclip_state(const natives::Invoker& inv,
                                     ? vise::Vec3{0.0f, 0.0f, -0.05f}
                                     : vise::Vec3{0.0f, 0.0f, 0.0f};
     inv.call<void>(natives::hash::SET_ENTITY_VELOCITY, ent, wake_vel);
+    return direct_unlocked;
 }
 
 void restore_ped_visibility_state(const natives::Invoker& inv, vise::NativeHandle ped) noexcept {
@@ -698,7 +894,90 @@ void restore_veh_visibility_state(const natives::Invoker& inv, vise::NativeHandl
     inv.call<void>(natives::hash::RESET_ENTITY_ALPHA, veh);
 }
 
-constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
+// Hazard Lights (1.0.2.1). _SET_VEHICLE_ALL_LIGHTS_ON (core 0x05BB2A30) and
+// SET_VEHICLE_INDICATOR_LIGHTS (0x04A9D340) both set the indicator groups
+// through the same per-group setter 0x0006BE10 (static finding). Played on
+// its own, the hazard native lit only the right indicator, so that path
+// appears to keep one side at a time. _SET_LIGHTS_STATE
+// sets each group through the override controller 0x019B8E40 instead, so the
+// hazards also force both indicator groups that way, re-applied at most twice
+// a second while the player stays in that vehicle, and release them with
+// _SET_LIGHTS_TO_CONTROL_INPUT_STATE as the light-group override rows do.
+// Both sides blinking through the override is unconfirmed on 1.0.2.1.
+constexpr std::array<uint32_t, 2> kHazardIndicatorGroups = {
+    scarlett::kLightGroupIndicatorLeft,
+    scarlett::kLightGroupIndicatorRight,
+};
+
+constexpr uint32_t light_group_override_bit(uint32_t group_hash) noexcept {
+    for (size_t i = 0u; i < scarlett::kVerifiedLightGroups.size(); ++i) {
+        if (scarlett::kVerifiedLightGroups[i].hash == group_hash) {
+            return 1u << static_cast<uint32_t>(i);
+        }
+    }
+    return 0u;
+}
+
+static_assert(light_group_override_bit(scarlett::kLightGroupIndicatorLeft) != 0u);
+static_assert(light_group_override_bit(scarlett::kLightGroupIndicatorRight) != 0u);
+
+void set_hazard_indicator_overrides(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
+    for (const uint32_t ghash : kHazardIndicatorGroups) {
+        inv.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, true,
+                       static_cast<int32_t>(0), static_cast<int32_t>(0));
+    }
+}
+
+void apply_hazard_lights(const natives::Invoker& inv, vise::NativeHandle veh) noexcept {
+    inv.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, true);
+    inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, true); // right
+    inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, true);  // left
+    set_hazard_indicator_overrides(inv, veh);
+}
+
+// What the hazards hand back when they turn off: a side whose Left/Right Turn
+// Signal row was switched on in this same vehicle stays signalling, and an
+// indicator group the player overrode from its own light-group row on this
+// vehicle stays overridden. Everything else is switched off and handed back.
+struct HazardKeep {
+    bool left_signal = false;
+    bool right_signal = false;
+    uint32_t override_mask = 0u; // TrainerRuntimeExt::light_override_mask bits
+};
+
+void release_hazard_lights(const natives::Invoker& inv, vise::NativeHandle veh, const HazardKeep& keep) noexcept {
+    if (!veh.valid() || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
+        return;
+    }
+    inv.call<void>(natives::hash::SET_VEHICLE_ALL_LIGHTS_ON, veh, false);
+    if (!keep.left_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, false);
+    if (!keep.right_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, false);
+    if (keep.left_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, true);
+    if (keep.right_signal) inv.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, true);
+    for (const uint32_t ghash : kHazardIndicatorGroups) {
+        if ((keep.override_mask & light_group_override_bit(ghash)) != 0u) {
+            continue;
+        }
+        inv.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, false,
+                       static_cast<int32_t>(0), static_cast<int32_t>(0));
+        inv.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, ghash, false,
+                       static_cast<int32_t>(0), static_cast<int32_t>(0));
+    }
+}
+
+HazardKeep hazard_keep_for(const TrainerRuntimeExt& ext, vise::NativeHandle veh) noexcept {
+    HazardKeep keep{};
+    if (handles_equal(ext.signal_veh, veh)) {
+        keep.left_signal = ext.signal_left;
+        keep.right_signal = ext.signal_right;
+    }
+    if (handles_equal(ext.light_override_veh, veh)) {
+        keep.override_mask = ext.light_override_mask;
+    }
+    return keep;
+}
+
+const char* const kViseMenuBuildInfo = kViseVersionText.build;
 
 [[nodiscard]] std::string lookup_vehicle_display_name(uint64_t model_hash) {
     if (model_hash == 0u) {
@@ -777,85 +1056,6 @@ constexpr const char* kViseMenuBuildInfo = "vise-menu 1.0.0 (GTA VI 1.0.2.1)";
     return 0;
 }
 
-MenuRow make_action(std::string label, std::string desc, std::function<void()> fn, std::string right_text = {}) {
-    MenuRow r{};
-    r.kind = RowKind::Action;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.right_text = std::move(right_text);
-    r.on_activate = std::move(fn);
-    return r;
-}
-
-MenuRow make_submenu(std::string label, std::string desc, std::string target) {
-    MenuRow r{};
-    r.kind = RowKind::Submenu;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.target_menu = std::move(target);
-    return r;
-}
-
-MenuRow make_toggle(std::string label, std::string desc, bool val, std::function<void(bool)> fn) {
-    MenuRow r{};
-    r.kind = RowKind::Toggle;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.bool_val = val;
-    r.on_toggle = std::move(fn);
-    return r;
-}
-
-MenuRow make_int_slider(std::string label, std::string desc, int val, int lo, int hi, int step,
-                        std::function<void(int)> fn, std::function<void()> on_act = {},
-                        std::string right_text = {}) {
-    MenuRow r{};
-    r.kind = RowKind::IntSlider;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.right_text = std::move(right_text);
-    r.int_val = val;
-    r.int_min = lo;
-    r.int_max = hi;
-    r.int_step = step;
-    r.on_int = std::move(fn);
-    r.on_activate = std::move(on_act);
-    return r;
-}
-
-MenuRow make_float_slider(std::string label, std::string desc, float val, float lo, float hi, float step,
-                          std::string fmt, std::function<void(float)> fn) {
-    MenuRow r{};
-    r.kind = RowKind::FloatSlider;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.float_val = val;
-    r.float_min = lo;
-    r.float_max = hi;
-    r.float_step = step;
-    r.float_fmt = std::move(fmt);
-    r.on_float = std::move(fn);
-    return r;
-}
-
-MenuRow make_choice(std::string label, std::string desc, std::vector<std::string> choices, int idx,
-                    std::function<void(int)> fn) {
-    MenuRow r{};
-    r.kind = RowKind::Choice;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.choices = std::move(choices);
-    r.choice_index = idx;
-    r.on_choice = std::move(fn);
-    return r;
-}
-
-MenuRow make_section(std::string label) {
-    MenuRow r{};
-    r.kind = RowKind::SectionHeader;
-    r.label = std::move(label);
-    return r;
-}
 
 MenuRow make_search_trigger(std::string label, std::string desc) {
     MenuRow r{};
@@ -863,19 +1063,6 @@ MenuRow make_search_trigger(std::string label, std::string desc) {
     r.label = std::move(label);
     r.description = std::move(desc);
     r.right_text = "/";
-    return r;
-}
-
-MenuRow make_text_input(std::string label, std::string desc, std::string prompt,
-                        std::function<void(const std::string&)> on_submit,
-                        std::string right_text = "TYPE...") {
-    MenuRow r{};
-    r.kind = RowKind::TextInput;
-    r.label = std::move(label);
-    r.description = std::move(desc);
-    r.input_prompt = std::move(prompt);
-    r.right_text = std::move(right_text);
-    r.on_text_submit = std::move(on_submit);
     return r;
 }
 
@@ -895,16 +1082,28 @@ bool parse_menu_suffix_index(std::string_view menu_id, std::string_view prefix, 
 
 } // namespace
 
-Trainer::Trainer() = default;
+Trainer::Trainer() : runtime_ext_(std::make_unique<TrainerRuntimeExt>()) {
+    probe_menu_toggle_kerosene_asi();
+}
 
 Trainer::~Trainer() {
+    freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
-    erase_runtime_ext(this);
 }
 
 void Trainer::attach_host(const vise_host_api_v1* host) {
     host_ = host;
     inv_.bind(host);
+    if (host != nullptr &&
+        host->size >= offsetof(vise_host_api_v1, target_image) + sizeof(host->target_image) &&
+        host->target_image != nullptr) {
+        vise_target_image_info_v1 img{};
+        img.size = sizeof(img);
+        if (host->target_image(host->ctx, &img) == VISE_OK && img.base_address != 0u) {
+            scarlett::set_host_target_image(
+                static_cast<uintptr_t>(img.base_address), img.image_size, img.coff_timestamp);
+        }
+    }
     shutting_down_.store(false, std::memory_order_release);
     logged_first_live_tick_ = false;
     uptime_seconds_ = 0.0;
@@ -920,21 +1119,38 @@ void Trainer::attach_host(const vise_host_api_v1* host) {
     prev_veh_invisible_ = false;
     veh_rainbow_timer_ = 0.0;
     veh_rainbow_index_ = 0u;
+    script_tick_count_.store(0, std::memory_order_relaxed);
+    warned_waiting_for_script_.store(false, std::memory_order_relaxed);
+    fast_run_reset_pending_.store(true, std::memory_order_relaxed);
+    focus_refresh_timer_ = 0.0;
     cached_paint_catalog_.clear();
-    reset_runtime_ext(this);
+    vehicle_paint_catalog_.clear();
+    paint_catalog_vehicle_ = {};
+    next_paint_catalog_scan_ = 0.0;
+    next_vehicle_paint_scan_ = 0.0;
+    runtime_ext_->clear_all();
     load_favorites();
     load_saved_locations();
     load_loadouts();
+    load_vehicle_and_prop_stores();
+    subscribe_custom_anim_events();
 }
 
 void Trainer::detach_host() {
     shutting_down_.store(true, std::memory_order_release);
+    resume_game();
+    release_pause_quit_entry();
+    unsubscribe_custom_anim_events();
     {
         std::lock_guard<std::mutex> lk(queue_mutex_);
         action_queue_.clear();
     }
     pending_spawn_ = {};
-    pending_weapon_ = {};
+    prop_set_playback_ = {};
+    park_live_async_tasks();
+    if (release_pending_weapon()) {
+        pending_weapon_ = {};
+    }
     pending_tp_ = {};
     nitrous_ = {};
     noclip_target_ = {};
@@ -943,15 +1159,28 @@ void Trainer::detach_host() {
     noclip_has_pos_ = false;
     noclip_force_release_ = false;
     noclip_release_ticks_ = 0;
+    noclip_lock_has_tid_ = false;
+    noclip_lock_thread_id_ = 0;
+    noclip_locked_ent_ = {};
+    noclip_locked_is_ped_ = false;
+    noclip_unlock_elapsed_sec_ = 0.0;
     noclip_land_ent_ = {};
     noclip_land_ped_ = {};
     noclip_land_grace_sec_ = 0.0;
     freecam_handle_ = -1;
     freecam_pos_ = {};
     freecam_rot_ = {};
+    freecam_vel_ = {};
     prev_freecam_ = false;
     freecam_has_state_ = false;
+    last_freecam_roll_deg_ = 0.0f;
+    freecam_mouse_dragging_ = false;
+    freecam_photo_hid_hud_ = false;
+    freecam_photo_froze_clock_ = false;
     freecam_frozen_ent_ = {};
+    freecam_lock_has_tid_ = false;
+    freecam_lock_tid_ = 0;
+    perf_profiler_.reset_all();
     scarlett::firstperson_native_shutdown();
     fp_cam_handle_ = -1;
     prev_first_person_ = false;
@@ -967,7 +1196,9 @@ void Trainer::detach_host() {
     }
     last_veh_handle_ = {};
     last_spawned_veh_ = {};
-    addon_ = {};
+    addon_handle_ = {};
+    addon_hash_ = 0u;
+    addon_delete_until_ = 0.0;
     diag_last_veh_ = {};
     original_protagonist_ped_ = {};
     original_protagonist_model_hash_ = 0u;
@@ -988,7 +1219,8 @@ void Trainer::detach_host() {
     prev_hk_waypoint_down_ = false;
     prev_hk_heal_down_ = false;
     prev_hk_firstperson_down_ = false;
-    reset_runtime_ext(this);
+    runtime_ext_->clear_all();
+    scarlett::clear_host_target_image();
     inv_.bind(nullptr);
     host_ = nullptr;
     clear_crash_guard();
@@ -1004,6 +1236,13 @@ void Trainer::set_settings_sink(std::function<void(const MenuSettings&)> sink) {
     settings_sink_ = std::move(sink);
 }
 
+void Trainer::warn_if_waiting_for_script() {
+    if (script_tick_count_.load(std::memory_order_acquire) == 0 &&
+        !warned_waiting_for_script_.exchange(true, std::memory_order_relaxed)) {
+        log(VISE_LOG_WARN, "[vise-menu] Waiting for game script thread (actions inactive). No script tick has fired.");
+    }
+}
+
 void Trainer::enqueue(std::function<void()> fn) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
@@ -1016,6 +1255,22 @@ void Trainer::log(vise_log_level_t level, const std::string& msg) const {
     if (host_ != nullptr) {
         vise::Host(host_).log(level, msg);
     }
+}
+
+void Trainer::invoke_extension_item(vise_menu_ext_handle_t handle, std::string label,
+                                    std::optional<bool> enabled) {
+    auto invoke = [this, reg = &extension_registry(), handle, label = std::move(label), enabled]() {
+        const bool sent = enabled.has_value() ? reg->invoke_toggle(handle, *enabled)
+                                              : reg->invoke_action(handle);
+        if (!sent)
+            notify("Could not send command for " + label);
+        else if (enabled.has_value())
+            notify(label + (*enabled ? " ON" : " OFF"));
+    };
+    if (inv_.ready())
+        enqueue(std::move(invoke));
+    else
+        invoke();
 }
 
 void Trainer::notify(std::string msg) {
@@ -1070,55 +1325,84 @@ vise::NativeHandle Trainer::get_move_target(vise::NativeHandle ped) const noexce
     return veh.valid() ? veh : ped;
 }
 
-static const forge_index::Snapshot& session_addons() {
-    static const auto index = [] {
-        const auto environment_path = [](const wchar_t* key) -> std::filesystem::path {
-            wchar_t value[32768]{};
-            const auto size = GetEnvironmentVariableW(key, value, 32768);
-            if (!size || size >= 32768) return {};
-            return value;
-        };
-        return forge_index::load(environment_path(L"LOCALAPPDATA"),
-                                 environment_path(L"VISE_STARTUP_RESOURCES"));
-    }();
-    return index;
-}
-
-static const std::vector<uint64_t>& corona_models() {
-    static const auto hashes = [] {
-        std::vector<uint64_t> result;
-        const auto& index = session_addons();
-        if (index.status != forge_index::Status::ready ||
-            index.source != forge_index::Source::current) return result;
-        wchar_t path[32768]{};
-        const auto n = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
-        bool verified = false;
-        if (!n || n >= 32768 || forge_index::startup_differs(path, index.packages, &verified) ||
-            !verified) return result;
-        for (const auto& pkg : index.packages)
-            if (pkg.hash && !find_catalog_vehicle_by_hash(pkg.hash)) result.push_back(pkg.hash);
-        return result;
-    }();
-    return hashes;
-}
-
 void Trainer::on_script_tick(double dt_seconds) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
+    }
+    // Repeated pure reads (player ped, its vehicle, existence) are asked once a tick.
+    struct FrameMemo {
+        natives::Invoker& inv;
+        explicit FrameMemo(natives::Invoker& i) noexcept : inv(i) { inv.begin_frame(); }
+        ~FrameMemo() { inv.end_frame(); }
+    } frame_memo{inv_};
+    const auto tick_start = std::chrono::steady_clock::now();
+    const double tick_now_sec = std::chrono::duration<double>(tick_start.time_since_epoch()).count();
+    last_script_tick_.store(tick_start, std::memory_order_relaxed);
+    script_tick_count_.fetch_add(1, std::memory_order_release);
+    perf_profiler_.record_tick_interval(dt_seconds);
+    perf_profiler_.record_tick_wall_time(tick_now_sec);
+    if (inv_.ready() &&
+        (last_fps_native_sample_sec_ < 0.0 || (tick_now_sec - last_fps_native_sample_sec_) >= 0.15)) {
+        last_fps_native_sample_sec_ = tick_now_sec;
+        // Render frame time, not the script-tick rate. A counter that never
+        // advances (empty return, or one step per script visit) used to leave
+        // the HUD on the ~57 Hz tick fallback.
+        vise::NativeCall ft{};
+        if (inv_.call_raw(natives::hash::GET_FRAME_TIME, ft) && ft.ctx.return_count >= 1u) {
+            perf_profiler_.record_render_frame_dt(ft.return_f32(), tick_now_sec);
+        }
+        vise::NativeCall fc{};
+        if (inv_.call_raw(natives::hash::GET_FRAME_COUNT, fc) && fc.ctx.return_count >= 1u) {
+            const auto count = static_cast<std::uint32_t>(fc.return_u64());
+            if (count != 0u) {
+                perf_profiler_.record_game_frame(count, tick_now_sec);
+            }
+        }
     }
     const double dt = std::clamp(dt_seconds, 0.0, 0.25);
     uptime_seconds_ += dt;
     if (crash_guard_active_ && uptime_seconds_ >= 60.0) {
         clear_crash_guard();
     }
+    sync_pause_quit_entry();
 
     ext_json_sync_timer_ += dt;
     if (ext_json_sync_timer_ >= 1.0) {
         ext_json_sync_timer_ = 0.0;
+        const auto ext_t0 = std::chrono::steady_clock::now();
         (void)extension_registry().sync_json_bridge(false);
+        perf_profiler_.record_section(PerfSection::ExtensionsBridge, elapsed_ms_since(ext_t0));
     }
 
+    const auto queue_t0 = std::chrono::steady_clock::now();
     if (inv_.ready()) {
+        if (menu_open_.load(std::memory_order_acquire)) {
+            // The PAD native accepts action hashes. Keep look, steering and pause available.
+            static constexpr std::string_view controls[] = {
+                "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN", "INPUT_GAME_MENU_LEFT", "INPUT_GAME_MENU_RIGHT",
+                "INPUT_GAME_MENU_ACCEPT", "INPUT_GAME_MENU_CANCEL", "INPUT_GAME_MENU_OPTION",
+                "INPUT_GAME_MENU_TAB_LEFT", "INPUT_GAME_MENU_TAB_RIGHT",
+                "INPUT_FRONTEND_UP", "INPUT_FRONTEND_DOWN", "INPUT_FRONTEND_LEFT", "INPUT_FRONTEND_RIGHT",
+                "INPUT_FRONTEND_ACCEPT", "INPUT_FRONTEND_CANCEL", "INPUT_FRONTEND_X", "INPUT_FRONTEND_Y",
+                "INPUT_PHONE", "INPUT_CELLPHONE_CANCEL", "INPUT_HUD_SPECIAL", "INPUT_SPECIAL_ABILITY",
+                "INPUT_JUMP", "INPUT_SPRINT", "INPUT_ENTER", "INPUT_VEH_EXIT", "INPUT_ATTACK", "INPUT_AIM",
+                "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY", "INPUT_RELOAD", "INPUT_OPEN_WHEEL_MENU",
+                "INPUT_CONTEXT", "INPUT_CONTEXT_Y", "INPUT_COVER", "INPUT_VEH_ATTACK", "INPUT_VEH_AIM",
+                "INPUT_VEH_HORN", "INPUT_VEH_HANDBRAKE",
+            };
+            static constexpr auto hashes = [] {
+                std::array<uint32_t, std::size(controls)> result{};
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    result[i] = natives::joaat32(controls[i]);
+                }
+                return result;
+            }();
+            for (const int32_t group : {0, 2}) {
+                for (const uint32_t control : hashes) {
+                    inv_.call<void>(natives::hash::DISABLE_CONTROL_ACTION, group, control, true);
+                }
+            }
+        }
         poll_quick_hotkeys();
     }
 
@@ -1129,25 +1413,52 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     if (!inv_.ready()) {
+        perf_profiler_.record_section(PerfSection::ActionQueue, elapsed_ms_since(queue_t0));
+        perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
+        const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         hud_.natives_ready = false;
         hud_.in_vehicle = false;
         hud_.noclip_active = false;
+        hud_.animal_hint.clear();
+        hud_.fps = static_cast<float>(ps.game_fps);
+        hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
+        hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
+        hud_.tick_max_ms = static_cast<float>(ps.total().max_ms);
+        hud_.tick_hz = static_cast<float>(ps.tick_hz);
         diag_.natives_ready = false;
         diag_.in_vehicle = false;
         return;
     }
+
+    poll_deferred_outfit_collections(dt);
+    scarlett::poll_retired_async_tasks(inv_);
+
+    if (vehicle_spawn_task_.active && pending_spawn_.phase != SpawnPhase::WaitingTaskResult) {
+        // A cancelled spawn can still finish. Keep its task pinned until then.
+        vise::NativeHandle abandoned{};
+        bool refused = false;
+        if (scarlett::poll_async_entity_task(vehicle_spawn_task_, abandoned, refused) > 0 &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, abandoned)) {
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, abandoned);
+        }
+    }
+
+    HoverPreviewSelection hover_selection{};
+    if (menu_open_.load(std::memory_order_acquire) && !is_menu_search_active()) {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (settings_.live_hover_previews) {
+            hover_selection = hover_preview_selection_;
+        }
+    }
+    hover_preview_.select(inv_, hover_selection);
 
     for (auto& fn : pending) {
         if (fn) {
             fn();
         }
     }
-
-    // Removal depends on the vehicle handle, even while the player is despawned.
-    if (addon_.pending()) {
-        update_addon_removal(/*request=*/false);
-    }
+    perf_profiler_.record_section(PerfSection::ActionQueue, elapsed_ms_since(queue_t0));
 
     // PersChar despawn/respawn phases operate on pending_wardrobe_op_.perschar while the
     // protagonist ped is despawned, so they must advance before the !ped.valid() early return.
@@ -1159,7 +1470,82 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     const auto ped = get_player_ped();
+    const auto hover_kind = hover_selection.target.kind;
+    const bool preview_blocked =
+        (hover_kind == HoverPreviewKind::Vehicle &&
+         (pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active)) ||
+        (hover_kind == HoverPreviewKind::Weapon &&
+         (pending_weapon_.active || !pending_weapon_kit_queue_.empty())) ||
+        (hover_kind == HoverPreviewKind::Wardrobe &&
+         (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle || pending_live_dress_cleanup_.active ||
+          pending_outfit_strip_.phase != OutfitStripPhase::Idle));
+    hover_preview_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, preview_blocked);
     advance_outfit_strip(ped, dt);
+    {
+        const auto hp = hover_preview_.debug_state();
+        const uint64_t event_sig =
+            hp.preview_count + (hp.restore_count << 16u) + (hp.strip_count << 32u) +
+            (hp.reapply_count << 48u);
+        const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+        const bool menu_open = menu_open_.load(std::memory_order_acquire);
+        std::string open_page;
+        if (menu_open) {
+            std::lock_guard<std::mutex> slk(state_mutex_);
+            open_page = open_menu_page_;
+        }
+        const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        const bool dev_watch_active =
+            now_ns < dev_state_requested_until_ns_.load(std::memory_order_acquire);
+        const bool wardrobe_activity =
+            pending_live_dress_cleanup_.active ||
+            pending_outfit_strip_.phase != OutfitStripPhase::Idle ||
+            pending_wardrobe_op_.phase != WardrobeOpPhase::Idle ||
+            hp.activated || hp.kind == HoverPreviewKind::Wardrobe;
+        const bool outfit_needed = dev_watch_active || wardrobe_activity ||
+                                   (menu_open && is_wardrobe_menu_page(open_page));
+        if (outfit_needed) {
+            dev_outfit_poll_timer_sec_ += safe_dt;
+        } else {
+            // Prime the timer so the first tick after DevBridge or wardrobe opens refreshes immediately.
+            dev_outfit_poll_timer_sec_ = kDevOutfitPollIntervalSec;
+        }
+        // game_image_base() walks the whole address space on a cache miss.
+        // Ask only when an outfit poll can actually run.
+        const bool image_ready = outfit_needed && scarlett::game_image_base() != 0u;
+        const bool should_refresh_outfit = should_poll_dev_outfit_state(
+            ped.valid(),
+            image_ready,
+            dev_watch_active,
+            wardrobe_activity,
+            menu_open,
+            open_page,
+            event_sig != dev_outfit_last_event_sig_,
+            dev_outfit_poll_timer_sec_);
+        std::vector<uint32_t> refreshed_items;
+        bool refreshed_ok = false;
+        uint32_t protag_hash = 0u;
+        if (should_refresh_outfit) {
+            dev_outfit_poll_timer_sec_ = 0.0;
+            dev_outfit_last_event_sig_ = event_sig;
+            protag_hash = scarlett::resolve_ped_perschar_hash(inv_, ped);
+            refreshed_ok = scarlett::read_live_ped_outfit_items(inv_, ped, refreshed_items);
+        }
+        std::lock_guard<std::mutex> dlk(dev_state_mutex_);
+        dev_state_snapshot_.hover = hp;
+        dev_state_snapshot_.ped_valid = ped.valid();
+        dev_state_snapshot_.live_dress_cleanup_active = pending_live_dress_cleanup_.active;
+        dev_state_snapshot_.outfit_strip_active = (pending_outfit_strip_.phase != OutfitStripPhase::Idle);
+        dev_state_snapshot_.wardrobe_op_active = (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle);
+        if (should_refresh_outfit) {
+            dev_state_snapshot_.protagonist_hash = protag_hash;
+            dev_state_snapshot_.outfit_read_ok = refreshed_ok;
+            dev_state_snapshot_.outfit_items = std::move(refreshed_items);
+        } else if (!ped.valid()) {
+            dev_state_snapshot_.protagonist_hash = 0u;
+            dev_state_snapshot_.outfit_read_ok = false;
+            dev_state_snapshot_.outfit_items.clear();
+        }
+    }
     if (!ped.valid()) {
         const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
         auto expire_pending = [&](auto& pending, auto idle_phase) {
@@ -1173,13 +1559,35 @@ void Trainer::on_script_tick(double dt_seconds) {
                 }
             }
         };
+        if (pending_spawn_.elapsed_sec + safe_dt > 8.0) discard_unfinished_garage_spawn();
+        if (pending_obj_spawn_.elapsed_sec + safe_dt > 8.0) {
+            (void)scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
+        }
+        if (pending_ped_morph_.elapsed_sec + safe_dt > 8.0) {
+            (void)scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
+        }
+        if (pending_bg_spawn_.elapsed_sec + safe_dt > 8.0) {
+            (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
+        }
         expire_pending(pending_spawn_, SpawnPhase::Idle);
-        expire_pending(pending_obj_spawn_, ObjectSpawnPhase::Idle);
+        if (prop_set_playback_.active()) {
+            advance_object_spawn(ped, safe_dt);
+        } else {
+            expire_pending(pending_obj_spawn_, ObjectSpawnPhase::Idle);
+        }
         expire_pending(pending_ped_morph_, PedMorphPhase::Idle);
         expire_pending(pending_bg_spawn_, BodyguardSpawnPhase::Idle);
+        perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
+        const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         hud_.natives_ready = true;
         hud_.in_vehicle = false;
+        hud_.animal_hint.clear();
+        hud_.fps = static_cast<float>(ps.game_fps);
+        hud_.tick_last_ms = static_cast<float>(ps.total().last_ms);
+        hud_.tick_avg_ms = static_cast<float>(ps.total().avg_ms);
+        hud_.tick_max_ms = static_cast<float>(ps.total().max_ms);
+        hud_.tick_hz = static_cast<float>(ps.tick_hz);
         diag_.natives_ready = true;
         diag_.in_vehicle = false;
         return;
@@ -1208,42 +1616,81 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     advance_teleport(ped, dt);
-    advance_vehicle_spawn(ped, dt);
-    // Several script contexts run per frame. Bound sweeps to the runner's
-    // nominal 30 Hz and start the cooldown after completing the sweep.
-    static ULONGLONG next_corona_sweep = 0;
-    if (GetTickCount64() >= next_corona_sweep) {
-        scarlett::suppress_addon_coronas(corona_models());
-        next_corona_sweep = GetTickCount64() + 32;
+    if (addon_delete_until_ > 0.0) {
+        const auto h = addon_handle_;
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
+            remove_spawned_vehicle_blip(h);
+            tracker_strip_queue_.remove(h);
+            if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
+            if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
+            addon_handle_ = {};
+            addon_hash_ = 0u;
+            addon_delete_until_ = 0.0;
+            notify("Add-on removal confirmed");
+        } else if (uptime_seconds_ >= addon_delete_until_) {
+            addon_delete_until_ = 0.0;
+            notify("Deletion not confirmed. Vehicle still exists.");
+        }
     }
+    advance_protag_bring(ped);
+    advance_live_dress_cleanup(ped);
+    advance_vehicle_spawn(ped, dt);
+    advance_tracker_strip_jobs(dt);
     advance_weapon_acquire(ped, dt);
     advance_object_spawn(ped, dt);
     advance_ped_morph(ped, dt);
+    if (pending_ped_morph_.phase != PedMorphPhase::Idle || !morphed_temp_peds_.empty() ||
+        save_protection_.disguised()) {
+        advance_save_protection(get_player_ped(), dt);
+    }
     advance_bodyguard_spawn(ped, dt);
     if (!wardrobe_perschar_advanced) {
         advance_wardrobe_op(ped, dt);
     }
+    advance_random_outfit();
     advance_cannon_vehicle(ped, dt);
+    const auto self_cam_t0 = std::chrono::steady_clock::now();
     apply_self_tick(ped, dt);
     apply_camera_tick(ped, dt);
+    perf_profiler_.record_section(PerfSection::SelfAndCamera, elapsed_ms_since(self_cam_t0));
+
+    const auto world_pop_t0 = std::chrono::steady_clock::now();
     apply_world_tick(dt);
     apply_population_tick(dt);
     apply_wanted_tick(ped);
-    apply_vehicle_tick(ped, dt);
-    apply_weapon_tick(ped, dt);
+    apply_chaos_tick(ped, dt);
+    apply_criminal_profile_tick(ped, dt);
     apply_carry_tick(ped, dt);
+    apply_sandbox_toys_tick(ped, dt);
     apply_bodyguards_tick(ped);
     apply_blips_tick();
+    perf_profiler_.record_section(PerfSection::WorldAndPop, elapsed_ms_since(world_pop_t0));
+
+    const auto veh_weap_t0 = std::chrono::steady_clock::now();
+    apply_vehicle_tick(ped, dt);
+    apply_weapon_tick(ped, dt);
+    perf_profiler_.record_section(PerfSection::VehicleAndWeapon, elapsed_ms_since(veh_weap_t0));
+
+    const auto misc_hud_t0 = std::chrono::steady_clock::now();
+    advance_anim_player_tick(ped, dt);
+    advance_mission_replay_tick(dt);
+    advance_story_flow_status();
+    sample_core_stats_tick(ped, dt);
+    apply_training_levels_tick(ped, dt);
+    perf_profiler_.record_section(PerfSection::MissionsAnimsHud, elapsed_ms_since(misc_hud_t0));
+
+    perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
     update_hud_snapshot(ped);
 }
 
 void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::NativeHandle ped) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     if (!inv_.ready()) {
         ext.noclip_entity = {};
         noclip_target_ = {};
         noclip_has_pos_ = false;
         noclip_release_ticks_ = 0;
+        noclip_lock_has_tid_ = false;
         noclip_lock_thread_id_ = 0;
         noclip_locked_ent_ = {};
         noclip_locked_is_ped_ = false;
@@ -1276,16 +1723,29 @@ void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::Nativ
         push_unique(get_player_vehicle(ped));
     }
 
+    bool ped_direct_unlocked = false;
     for (std::size_t i = 0u; i < count; ++i) {
         const bool is_ped = ped.valid() && handles_equal(candidates[i], ped);
-        restore_entity_noclip_state(inv_, candidates[i], is_ped, /*safe_lift_from_geometry=*/true);
+        const bool direct = restore_entity_noclip_state(
+            inv_,
+            candidates[i],
+            is_ped,
+            /*safe_lift_from_geometry=*/true,
+            noclip_lock_has_tid_,
+            noclip_lock_thread_id_,
+            /*drain_script_locks=*/is_ped);
+        if (is_ped && direct) {
+            ped_direct_unlocked = true;
+        }
     }
 
-    // On 1.0.2.1 peds, SET_ENTITY_COLLISION/FREEZE locks are keyed by (script_thread_id, 0x48391B87)
-    // via 0x1411712A0 (SCRIPT::GET_ID_OF_THIS_THREAD). Clear pending lock tracking only if the
-    // owning script thread just ran the restore (or no thread id was recorded).
+    // On 1.0.2.1 peds, clear_ped_script_lock removes the exact (tid, 0x48391B87) entries from
+    // LockTable::Remove (0x019D0A70) immediately on any script thread. Keep the thread-match
+    // fallback only when running without the direct 1.0.2.1 lock-table path.
     const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
-    if (noclip_lock_thread_id_ == 0 || cur_tid == 0 || cur_tid == noclip_lock_thread_id_) {
+    if (!noclip_lock_has_tid_ || !noclip_locked_is_ped_ || ped_direct_unlocked ||
+        cur_tid == noclip_lock_thread_id_) {
+        noclip_lock_has_tid_ = false;
         noclip_lock_thread_id_ = 0;
         noclip_locked_ent_ = {};
         noclip_locked_is_ped_ = false;
@@ -1304,7 +1764,7 @@ void Trainer::stop_noclip_unconditionally(vise::NativeHandle target, vise::Nativ
 }
 
 void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     bool noclip_enabled = false;
     float noclip_speed = 35.0f;
     bool freecam_enabled = false;
@@ -1320,6 +1780,13 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         noclip_force_release_ = false;
         god_mode_on = self_.god_mode;
         veh_god_on = vehicle_.god_mode;
+    }
+
+    // Vehicle lookup is a native. Skip it when noclip has nothing to release.
+    if (!noclip_enabled && !prev_noclip_ && !noclip_target_.valid() && !ext.noclip_entity.valid() &&
+        !force_release && !noclip_lock_has_tid_ && !noclip_locked_ent_.valid() &&
+        noclip_release_ticks_ <= 0 && noclip_land_grace_sec_ <= 0.0) {
+        return;
     }
 
     const auto target = get_move_target(ped);
@@ -1376,14 +1843,21 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
             stop_noclip_unconditionally(target, ped);
             prev_noclip_ = false;
             noclip_release_ticks_ = freecam_enabled ? 0 : 3;
-        } else if (noclip_lock_thread_id_ != 0 && noclip_locked_ent_.valid()) {
-            // Wait for the exact script thread that acquired the ped collision lock to run
-            // SET_ENTITY_COLLISION(true) so the Swiss-table lock key (thread_id, 0x48391B87) is removed.
+        } else if (noclip_lock_has_tid_ && noclip_locked_ent_.valid()) {
+            // Fallback when direct 1.0.2.1 lock-table unlock was unavailable: wait for the owning
+            // script thread (including tid == 0) to run SET_ENTITY_COLLISION(true).
             noclip_unlock_elapsed_sec_ += std::clamp(dt, 0.0, 0.25);
             const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
             if (cur_tid == noclip_lock_thread_id_ || noclip_unlock_elapsed_sec_ >= 3.0) {
-                restore_entity_noclip_state(inv_, noclip_locked_ent_, noclip_locked_is_ped_,
-                                            /*safe_lift_from_geometry=*/false);
+                (void)restore_entity_noclip_state(
+                    inv_,
+                    noclip_locked_ent_,
+                    noclip_locked_is_ped_,
+                    /*safe_lift_from_geometry=*/false,
+                    noclip_lock_has_tid_,
+                    noclip_lock_thread_id_,
+                    /*drain_script_locks=*/noclip_locked_is_ped_);
+                noclip_lock_has_tid_ = false;
                 noclip_lock_thread_id_ = 0;
                 noclip_locked_ent_ = {};
                 noclip_locked_is_ped_ = false;
@@ -1395,11 +1869,16 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
             } else {
                 // Reinforce unfreeze + collision restore across consecutive ticks so physics never sticks.
                 if (target.valid()) {
-                    restore_entity_noclip_state(inv_, target, handles_equal(target, ped),
-                                                /*safe_lift_from_geometry=*/false);
+                    const bool target_is_ped_rel = handles_equal(target, ped);
+                    (void)restore_entity_noclip_state(
+                        inv_, target, target_is_ped_rel,
+                        /*safe_lift_from_geometry=*/false,
+                        false, 0, /*drain_script_locks=*/target_is_ped_rel);
                 }
                 if (ped.valid() && !handles_equal(target, ped)) {
-                    restore_entity_noclip_state(inv_, ped, true, /*safe_lift_from_geometry=*/false);
+                    (void)restore_entity_noclip_state(
+                        inv_, ped, true, /*safe_lift_from_geometry=*/false,
+                        false, 0, /*drain_script_locks=*/true);
                 }
                 --noclip_release_ticks_;
             }
@@ -1438,7 +1917,9 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
     const vise::NativeHandle tracked = ext.noclip_entity.valid() ? ext.noclip_entity : noclip_target_;
     if (tracked.valid() && !handles_equal(tracked, target)) {
         const bool tracked_is_ped = ped.valid() && handles_equal(tracked, ped);
-        restore_entity_noclip_state(inv_, tracked, tracked_is_ped, /*safe_lift_from_geometry=*/true);
+        (void)restore_entity_noclip_state(
+            inv_, tracked, tracked_is_ped, /*safe_lift_from_geometry=*/true,
+            noclip_lock_has_tid_, noclip_lock_thread_id_, /*drain_script_locks=*/tracked_is_ped);
         if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, tracked) &&
             ((tracked_is_ped && !god_mode_on) || (!tracked_is_ped && !veh_god_on))) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, tracked, false);
@@ -1446,6 +1927,10 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         ext.noclip_entity = {};
         noclip_target_ = {};
         noclip_has_pos_ = false;
+        noclip_lock_has_tid_ = false;
+        noclip_lock_thread_id_ = 0;
+        noclip_locked_ent_ = {};
+        noclip_locked_is_ped_ = false;
     }
 
     const bool target_is_ped = ped.valid() && handles_equal(target, ped);
@@ -1467,6 +1952,7 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         }
         inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, target, false, false, false);
         noclip_lock_thread_id_ = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+        noclip_lock_has_tid_ = true;
         noclip_locked_ent_ = target;
         noclip_locked_is_ped_ = target_is_ped;
         noclip_unlock_elapsed_sec_ = 0.0;
@@ -1495,6 +1981,7 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_VEHICLE_GRAVITY, target, false);
     }
     inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
+    disable_flight_controls(inv_);
 
     // Scarlett's GET_GAMEPLAY_CAM_ROT(2) returns Euler angles in RADIANS.
     const auto cam_rot = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_ROT, static_cast<int32_t>(2));
@@ -1506,7 +1993,8 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
 
     vise::Vec3 move{0.0f, 0.0f, 0.0f};
     float speed_mult = 1.0f;
-    if (!freecam_enabled && is_game_foreground()) {
+    const bool search_active = menu_search_active_.load(std::memory_order_acquire);
+    if (!freecam_enabled && !search_active && is_game_foreground()) {
         if (key_down('W')) {
             move.x += fwd.x; move.y += fwd.y; move.z += fwd.z;
         }
@@ -1552,11 +2040,15 @@ void Trainer::apply_noclip_tick(vise::NativeHandle ped, double dt) {
 }
 
 void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
+    freecam_vel_ = {};
+    freecam_mouse_dragging_ = false;
     if (!inv_.ready()) {
         freecam_handle_ = -1;
         prev_freecam_ = false;
         freecam_has_state_ = false;
         freecam_frozen_ent_ = {};
+        freecam_photo_hid_hud_ = false;
+        freecam_photo_froze_clock_ = false;
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             camera_.freecam = false;
@@ -1575,6 +2067,19 @@ void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
         freecam_handle_ = -1;
     }
 
+    if (freecam_photo_hid_hud_) {
+        inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
+        freecam_photo_hid_hud_ = false;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        misc_.hide_hud = false;
+    }
+    if (freecam_photo_froze_clock_) {
+        (void)scarlett::set_clock_paused_safe(inv_, false);
+        freecam_photo_froze_clock_ = false;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        world_.freeze_time = false;
+    }
+
     if (!pending_tp_.active) {
         inv_.call<void>(natives::hash::CLEAR_FOCUS);
     }
@@ -1586,20 +2091,33 @@ void Trainer::stop_freecam_unconditionally(vise::NativeHandle ped) {
     }
 
     if (!noclip_active && !pending_tp_.active) {
+        const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
         if (freecam_frozen_ent_.valid() &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, freecam_frozen_ent_)) {
+            if (ped.valid() && handles_equal(freecam_frozen_ent_, ped)) {
+                (void)scarlett::clear_ped_script_lock(
+                    freecam_frozen_ent_, scarlett::PedLockKind::Freeze,
+                    freecam_lock_has_tid_, freecam_lock_tid_, cur_tid, true);
+            }
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, freecam_frozen_ent_, false);
         }
         if (ped.valid()) {
             const auto target = get_move_target(ped);
             if (target.valid() && !handles_equal(target, freecam_frozen_ent_) &&
                 inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target)) {
+                if (handles_equal(target, ped)) {
+                    (void)scarlett::clear_ped_script_lock(
+                        target, scarlett::PedLockKind::Freeze,
+                        freecam_lock_has_tid_, freecam_lock_tid_, cur_tid, true);
+                }
                 inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target, false);
             }
         }
     }
 
     freecam_frozen_ent_ = {};
+    freecam_lock_has_tid_ = false;
+    freecam_lock_tid_ = 0;
     prev_freecam_ = false;
     freecam_has_state_ = false;
 }
@@ -1644,7 +2162,7 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     if (!cst.first_person || cst.freecam) {
         if (prev_first_person_ || fp_cam_handle_ >= 0 || fp_using_script_cam_) {
             stop_first_person_unconditionally(false);
-        } else {
+        } else if (scarlett::firstperson_native_busy()) {
             // Allow any pending native third-person transition restore to finish cleanly.
             scarlett::firstperson_native_tick(false, false, fp_clock_sec_);
         }
@@ -1655,8 +2173,7 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     const bool in_veh = !dead && get_player_vehicle(ped).valid();
     const bool paused = dead || (!cst.first_person_in_vehicles && in_veh);
 
-    const bool native_avail = scarlett::firstperson_native_supported(nullptr);
-    const bool use_native = (cst.first_person_mode == 0) && native_avail;
+    const bool use_native = cst.first_person_mode == 0 && scarlett::firstperson_native_supported(nullptr);
 
     if (use_native) {
         if (fp_cam_handle_ >= 0) {
@@ -1726,11 +2243,12 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
     rot.x = std::clamp(rot.x, -1.48f, 1.48f);
     rot.y = 0.0f;
 
-    const vise::Vec3 fwd = cam_rot_rad_to_forward(rot);
+    // Keep the eye ahead of the head even at steep pitch angles.
+    const vise::Vec3 fwd = cam_rot_rad_to_forward({0.0f, 0.0f, rot.z});
     const vise::Vec3 eye_pos{
         head_pos.x + fwd.x * fwd_off,
         head_pos.y + fwd.y * fwd_off,
-        head_pos.z + fwd.z * fwd_off + up_off,
+        head_pos.z + up_off,
     };
 
     if (fp_cam_handle_ < 0) {
@@ -1757,18 +2275,26 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
             inv_.call<void>(natives::hash::SET_CAM_ROT, fp_cam_handle_, rot, static_cast<int32_t>(2), false);
             inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, fov);
         }
-        inv_.call<void>(natives::hash::SET_CAM_NEAR_CLIP, fp_cam_handle_, 0.05f);
+        inv_.call<void>(natives::hash::SET_CAM_NEAR_CLIP, fp_cam_handle_, 0.12f);
         inv_.call<void>(natives::hash::SET_CAM_ACTIVE, fp_cam_handle_, true);
         inv_.call<void>(natives::hash::RENDER_SCRIPT_CAMS,
                         true, false, static_cast<int32_t>(0), true, false, static_cast<int32_t>(0));
         last_fp_fov_ = fov;
+        last_fp_pos_ = eye_pos;
+        last_fp_rot_ = rot;
         fp_using_script_cam_ = true;
         prev_first_person_ = true;
         return;
     }
 
-    inv_.call<void>(natives::hash::SET_CAM_COORD, fp_cam_handle_, eye_pos, false);
-    inv_.call<void>(natives::hash::SET_CAM_ROT, fp_cam_handle_, rot, static_cast<int32_t>(2), false);
+    if (eye_pos.x != last_fp_pos_.x || eye_pos.y != last_fp_pos_.y || eye_pos.z != last_fp_pos_.z) {
+        inv_.call<void>(natives::hash::SET_CAM_COORD, fp_cam_handle_, eye_pos, false);
+        last_fp_pos_ = eye_pos;
+    }
+    if (rot.x != last_fp_rot_.x || rot.z != last_fp_rot_.z) {
+        inv_.call<void>(natives::hash::SET_CAM_ROT, fp_cam_handle_, rot, static_cast<int32_t>(2), false);
+        last_fp_rot_ = rot;
+    }
     if (std::fabs(fov - last_fp_fov_) > 0.01f) {
         inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, fov);
         last_fp_fov_ = fov;
@@ -1790,6 +2316,10 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         if (prev_freecam_ || freecam_handle_ >= 0 || freecam_frozen_ent_.valid()) {
             stop_freecam_unconditionally(ped);
         }
+        if (!cst.first_person && !prev_first_person_ && fp_cam_handle_ < 0 && !fp_using_script_cam_ &&
+            !scarlett::firstperson_native_busy()) {
+            return;
+        }
         apply_first_person_tick(ped, dt);
         return;
     }
@@ -1797,7 +2327,7 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
     fp_clock_sec_ += (std::isfinite(dt) && dt > 0.0) ? dt : 0.016;
     if (prev_first_person_ || fp_cam_handle_ >= 0 || fp_using_script_cam_) {
         stop_first_person_unconditionally(false);
-    } else {
+    } else if (scarlett::firstperson_native_busy()) {
         scarlett::firstperson_native_tick(false, false, fp_clock_sec_);
     }
 
@@ -1815,8 +2345,11 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         if (!finite_vec3(freecam_pos_) || !finite_vec3(freecam_rot_)) {
             return;
         }
-        freecam_rot_.x = std::clamp(freecam_rot_.x, -1.52f, 1.52f);
-        freecam_rot_.y = 0.0f;
+        freecam_rot_.x = std::clamp(freecam_rot_.x, -kFreecamPitchLimitRad, kFreecamPitchLimitRad);
+        freecam_rot_.y = sanitize_freecam_roll_deg(cst.roll_deg) * kDegToRad;
+        freecam_vel_ = {};
+        freecam_mouse_dragging_ = false;
+        last_freecam_roll_deg_ = sanitize_freecam_roll_deg(cst.roll_deg);
 
         bool used_create_camera_fallback = false;
         int32_t cam = inv_.call<int32_t>(
@@ -1855,62 +2388,154 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         const auto move_ent = get_move_target(ped);
         if (freecam_frozen_ent_.valid() && !handles_equal(freecam_frozen_ent_, move_ent) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, freecam_frozen_ent_)) {
+            if (handles_equal(freecam_frozen_ent_, ped)) {
+                const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+                (void)scarlett::clear_ped_script_lock(
+                    freecam_frozen_ent_, scarlett::PedLockKind::Freeze,
+                    freecam_lock_has_tid_, freecam_lock_tid_, cur_tid, true);
+            }
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, freecam_frozen_ent_, false);
+            freecam_frozen_ent_ = {};
+            freecam_lock_has_tid_ = false;
+            freecam_lock_tid_ = 0;
         }
-        if (move_ent.valid()) {
+        if (move_ent.valid() && !handles_equal(freecam_frozen_ent_, move_ent)) {
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, move_ent, true);
             freecam_frozen_ent_ = move_ent;
+            freecam_lock_tid_ = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+            freecam_lock_has_tid_ = true;
         }
     } else if (freecam_frozen_ent_.valid() && !noclip_active && !pending_tp_.active) {
         if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, freecam_frozen_ent_)) {
+            if (ped.valid() && handles_equal(freecam_frozen_ent_, ped)) {
+                const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+                (void)scarlett::clear_ped_script_lock(
+                    freecam_frozen_ent_, scarlett::PedLockKind::Freeze,
+                    freecam_lock_has_tid_, freecam_lock_tid_, cur_tid, true);
+            }
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, freecam_frozen_ent_, false);
         }
         freecam_frozen_ent_ = {};
+        freecam_lock_has_tid_ = false;
+        freecam_lock_tid_ = 0;
     }
 
     const float dt_f = static_cast<float>(dt);
-    vise::Vec3 move{0.0f, 0.0f, 0.0f};
-    float speed_mult = sanitize_freecam_speed_mult(cst.speed_mult);
+    disable_flight_controls(inv_);
+    const float desired_roll_deg = sanitize_freecam_roll_deg(cst.roll_deg);
+    if (std::fabs(desired_roll_deg - last_freecam_roll_deg_) > 0.05f) {
+        freecam_rot_.y = desired_roll_deg * kDegToRad;
+        last_freecam_roll_deg_ = desired_roll_deg;
+    }
 
+    FreecamInputState fin{};
     const bool search_active = menu_search_active_.load(std::memory_order_acquire);
     const bool menu_open = menu_open_.load(std::memory_order_acquire);
 
     if (is_game_foreground() && !search_active) {
-        const float look_rad = std::clamp(cst.look_speed, 30.0f, 180.0f) * kDegToRad * dt_f;
+        // Keyboard flight + look + roll (Z/X roll tilt, R resets roll to level).
         const bool look_up    = key_down('I') || (!menu_open && key_down(VK_UP));
         const bool look_down  = key_down('K') || (!menu_open && key_down(VK_DOWN));
         const bool look_left  = key_down('J') || (!menu_open && key_down(VK_LEFT));
         const bool look_right = key_down('L') || (!menu_open && key_down(VK_RIGHT));
-        if (look_up)    freecam_rot_.x += look_rad;
-        if (look_down)  freecam_rot_.x -= look_rad;
-        if (look_left)  freecam_rot_.z += look_rad;
-        if (look_right) freecam_rot_.z -= look_rad;
-        if (key_down('R')) freecam_rot_.y = 0.0f;
+        if (look_up)    fin.look_pitch += 1.0f;
+        if (look_down)  fin.look_pitch -= 1.0f;
+        if (look_left)  fin.look_yaw   += 1.0f;
+        if (look_right) fin.look_yaw   -= 1.0f;
 
-        freecam_rot_.x = std::clamp(freecam_rot_.x, -1.52f, 1.52f);
-        freecam_rot_.y = std::clamp(freecam_rot_.y, -1.45f, 1.45f);
-        while (freecam_rot_.z > kPi)  freecam_rot_.z -= 2.0f * kPi;
-        while (freecam_rot_.z < -kPi) freecam_rot_.z += 2.0f * kPi;
+        if (key_down('W')) fin.move_forward += 1.0f;
+        if (key_down('S')) fin.move_forward -= 1.0f;
+        if (key_down('D')) fin.move_right   += 1.0f;
+        if (key_down('A')) fin.move_right   -= 1.0f;
+        if (key_down(VK_SPACE) || key_down('E'))   fin.move_up += 1.0f;
+        if (key_down(VK_CONTROL) || key_down('Q')) fin.move_up -= 1.0f;
+        if (!menu_open && key_down('X')) fin.roll_input += 1.0f;
+        if (!menu_open && key_down('Z')) fin.roll_input -= 1.0f;
+        if (key_down('R')) fin.reset_roll = true;
+        fin.sprint = key_down(VK_SHIFT);
+        fin.slow_mod = key_down(VK_MENU);
 
-        const auto fwd = cam_rot_rad_to_forward(freecam_rot_);
-        const vise::Vec3 right{std::cos(freecam_rot_.z), std::sin(freecam_rot_.z), 0.0f};
+        // Native look axis (captures LarpCity LARP_MOUSE_CAMERA=stick, Vodka native mouse,
+        // and any runner-translated right-stick look without requiring RMB hold).
+        bool had_native_look = false;
+        if (!menu_open) {
+            static constexpr uint32_t kLookLr = natives::joaat32("INPUT_LOOK_LR");
+            static constexpr uint32_t kLookUd = natives::joaat32("INPUT_LOOK_UD");
+            float look_x = inv_.call<float>(natives::hash::GET_CONTROL_UNBOUND_NORMAL, static_cast<int32_t>(0), kLookLr);
+            float look_y = inv_.call<float>(natives::hash::GET_CONTROL_UNBOUND_NORMAL, static_cast<int32_t>(0), kLookUd);
+            if (!std::isfinite(look_x) || std::fabs(look_x) < 1e-4f) {
+                look_x = inv_.call<float>(natives::hash::GET_CONTROL_NORMAL, static_cast<int32_t>(0), kLookLr);
+            }
+            if (!std::isfinite(look_y) || std::fabs(look_y) < 1e-4f) {
+                look_y = inv_.call<float>(natives::hash::GET_CONTROL_NORMAL, static_cast<int32_t>(0), kLookUd);
+            }
+            if (std::isfinite(look_x) && std::fabs(look_x) > 0.01f) {
+                fin.look_yaw -= std::clamp(look_x * 1.4f, -1.0f, 1.0f);
+                had_native_look = true;
+            }
+            if (std::isfinite(look_y) && std::fabs(look_y) > 0.01f) {
+                fin.look_pitch -= std::clamp(look_y * 1.4f, -1.0f, 1.0f);
+                had_native_look = true;
+            }
+        }
 
-        if (key_down('W')) { move.x += fwd.x; move.y += fwd.y; move.z += fwd.z; }
-        if (key_down('S')) { move.x -= fwd.x; move.y -= fwd.y; move.z -= fwd.z; }
-        if (key_down('D')) { move.x += right.x; move.y += right.y; }
-        if (key_down('A')) { move.x -= right.x; move.y -= right.y; }
-        if (key_down(VK_SPACE) || key_down('E'))   move.z += 1.0f;
-        if (key_down(VK_CONTROL) || key_down('Q')) move.z -= 1.0f;
-        if (key_down(VK_SHIFT))      speed_mult *= 2.5f;
-        else if (key_down(VK_MENU))  speed_mult *= 0.35f;
+        // Smooth RMB mouse-drag look fallback when menu is closed and runner isn't pinning the cursor.
+        if (!menu_open && !had_native_look && key_down(VK_RBUTTON)) {
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                if (freecam_mouse_dragging_) {
+                    fin.mouse_dx = static_cast<float>(pt.x - freecam_last_mouse_x_);
+                    fin.mouse_dy = static_cast<float>(pt.y - freecam_last_mouse_y_);
+                }
+                freecam_last_mouse_x_ = pt.x;
+                freecam_last_mouse_y_ = pt.y;
+                freecam_mouse_dragging_ = true;
+            }
+        } else {
+            freecam_mouse_dragging_ = false;
+        }
+
+        // Smooth PlayStation SDL3 (DualSense/DualShock) + Xbox XInput gamepad stick flight when menu is closed.
+        if (!menu_open) {
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            GamepadSnapshot sdl_pad{};
+            (void)freecam_sdl3_pad_.poll(now_ms, sdl_pad);
+            const GamepadSnapshot xi_pad = poll_freecam_xinput_pad();
+            const GamepadSnapshot pad = merge_gamepad_snapshots(
+                sdl_pad, xi_pad, freecam_last_pad_backend_);
+            if (pad.connected) {
+                if (pad.has_any_activity()) {
+                    freecam_last_pad_backend_ = pad.backend;
+                }
+                apply_gamepad_to_freecam_input(pad, fin);
+            }
+        }
+    } else {
+        freecam_mouse_dragging_ = false;
     }
 
-    const float len = std::sqrt(move.x * move.x + move.y * move.y + move.z * move.z);
-    if (len > 0.001f) {
-        const float step = (std::clamp(cst.speed, 5.0f, 150.0f) * speed_mult * dt_f) / len;
-        freecam_pos_.x += move.x * step;
-        freecam_pos_.y += move.y * step;
-        freecam_pos_.z += move.z * step;
+    FreecamPose pose{
+        {freecam_pos_.x, freecam_pos_.y, freecam_pos_.z},
+        {freecam_rot_.x, freecam_rot_.y, freecam_rot_.z},
+        {freecam_vel_.x, freecam_vel_.y, freecam_vel_.z},
+    };
+    FreecamStepParams step_params{};
+    step_params.base_speed = cst.speed;
+    step_params.speed_mult = sanitize_freecam_speed_mult(cst.speed_mult);
+    step_params.look_speed_deg_per_sec = cst.look_speed;
+    step_params.dt_sec = dt_f;
+    step_freecam_pose(pose, fin, step_params);
+
+    freecam_pos_ = {pose.pos.x, pose.pos.y, pose.pos.z};
+    freecam_rot_ = {pose.rot_rad.x, pose.rot_rad.y, pose.rot_rad.z};
+    freecam_vel_ = {pose.velocity.x, pose.velocity.y, pose.velocity.z};
+
+    const float live_roll_deg = sanitize_freecam_roll_deg(freecam_rot_.y * kFreecamRadToDeg);
+    if (std::fabs(live_roll_deg - last_freecam_roll_deg_) > 0.05f) {
+        last_freecam_roll_deg_ = live_roll_deg;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        camera_.roll_deg = live_roll_deg;
     }
 
     inv_.call<void>(natives::hash::SET_CAM_COORD, freecam_handle_, freecam_pos_, false);
@@ -2159,41 +2784,54 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
         return false;
     };
 
-    // 3. Engine area cleanup calls (verified 1.0.2.1 signatures).
-    if (mode == ClearAreaMode::Everything) {
-        inv_.call<void>(natives::hash::CLEAR_AREA, center, safe_radius, kClearAreaAllFlagsMask);
-        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
-        inv_.call<void>(natives::hash::STOP_FIRE_IN_RANGE, center, safe_radius);
-        inv_.call<void>(natives::hash::REMOVE_DECALS_IN_RANGE, center, safe_radius);
-    } else if (mode == ClearAreaMode::Peds) {
-        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
-    }
+    // A deleted entity's handle still finds the freed entity in the game's
+    // handle table on 1.0.2.1, so ANY native on it afterwards (DOES_ENTITY_EXIST
+    // included) reads freed memory: the live trampoline faults, and after a few
+    // hundred faults the game crashes. So each handle is deleted at most once,
+    // no native is called on it again, and the game's own area cleanup (which
+    // deletes entities too) runs only after the menu's deletions.
+    std::vector<vise::NativeHandle> deleted;
+    deleted.reserve(cand_peds.size() + cand_vehs.size());
+    auto was_deleted = [&](vise::NativeHandle h) noexcept -> bool {
+        return contains_handle(deleted, h);
+    };
 
+    // The delete natives zero the handle they were given when the entity is gone.
     auto delete_world_entity = [&](vise::NativeHandle h, bool is_ped, bool is_veh) noexcept -> bool {
-        if (!h.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
+        if (!h.valid() || was_deleted(h)) {
+            return true;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
             return true;
         }
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, h, true, true);
-        if (is_ped) {
-            natives::delete_ped_safe(inv_, h);
-        } else if (is_veh) {
+        if (is_veh) {
             remove_spawned_vehicle_blip(h);
-            natives::delete_vehicle_safe(inv_, h);
-        } else {
-            natives::delete_entity_safe(inv_, h);
         }
-        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
-            natives::delete_entity_safe(inv_, h);
+        natives::AlignedHandle aligned(h);
+        inv_.call<void>(is_ped ? natives::hash::DELETE_PED
+                        : is_veh ? natives::hash::DELETE_VEHICLE
+                                 : natives::hash::DELETE_ENTITY,
+                        &aligned);
+        if (aligned.to_handle().valid()) {
+            // Not deleted by the typed call: the handle is still live, try the generic one.
+            natives::AlignedHandle again(h);
+            inv_.call<void>(natives::hash::DELETE_ENTITY, &again);
+            if (again.to_handle().valid()) {
+                return false;
+            }
         }
-        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
-            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, h);
-        }
-        return !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h);
+        deleted.push_back(h);
+        return true;
     };
 
     // 4. Delete non-protected peds within radius.
     if (do_peds) {
         for (const auto& p : cand_peds) {
+            if (was_deleted(p)) {
+                ++result.peds_removed;
+                continue;
+            }
             if (is_protected_ped(p) || is_in_kept_vehicle(p)) {
                 ++result.kept_protected;
                 continue;
@@ -2221,7 +2859,7 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
             }
             for (int32_t seat = -1; seat <= 2; ++seat) {
                 const auto occ = inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, v, seat);
-                if (occ.valid() && !is_protected_ped(occ) &&
+                if (occ.valid() && !was_deleted(occ) && !is_protected_ped(occ) &&
                     inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, occ)) {
                     (void)delete_world_entity(occ, true, false);
                 }
@@ -2230,6 +2868,18 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
                 ++result.vehicles_removed;
             }
         }
+    }
+
+    // 6. Engine area cleanup calls (verified 1.0.2.1 signatures), after the
+    //    menu's own deletions: they delete entities too, which would leave the
+    //    candidate lists full of freed handles.
+    if (mode == ClearAreaMode::Everything) {
+        inv_.call<void>(natives::hash::CLEAR_AREA, center, safe_radius, kClearAreaAllFlagsMask);
+        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
+        inv_.call<void>(natives::hash::STOP_FIRE_IN_RANGE, center, safe_radius);
+        inv_.call<void>(natives::hash::REMOVE_DECALS_IN_RANGE, center, safe_radius);
+    } else if (mode == ClearAreaMode::Peds) {
+        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
     }
 
     if (!silent) {
@@ -2326,7 +2976,7 @@ void Trainer::apply_population_tick(double dt) {
 }
 
 void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     SelfState st{};
     bool freecam = false;
     {
@@ -2335,26 +2985,105 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         freecam = camera_.freecam || freecam_has_state_;
     }
 
-    // God mode: PLAYER::SET_PLAYER_INVINCIBLE (i32 playerIndex, bool) + ENTITY::SET_ENTITY_INVINCIBLE (Ped, bool)
+    const bool fast_run_reset = fast_run_needs_reset(
+        st.fast_run_mult,
+        fast_run_reset_pending_.load(std::memory_order_acquire),
+        last_fast_run_mult_ > kNormalRunSpeed || ext.fast_run_ped.valid() || ext.fast_run_scripted ||
+            ext.fast_run_has_prev || fast_run_engine_.is_active());
+    const bool self_feature_on =
+        st.god_mode || st.infinite_health || st.bulletproof || st.fireproof || st.explosionproof ||
+        st.meleeproof || st.no_critical_hits || st.no_ragdoll || st.invisible || st.low_gravity ||
+        st.super_jump || st.fast_run_mult > kNormalRunSpeed || st.infinite_stamina || st.infinite_focus ||
+        st.never_drown || st.infinite_breath || st.sprint_indoors || st.no_restricted_areas || st.noclip;
+    const bool self_cleanup =
+        prev_god_mode_ || ext.god_mode_ped.valid() || last_proofs_mask_ != 0u || ext.proofs_ped.valid() ||
+        prev_no_critical_hits_ || ext.no_critical_hits_ped.valid() || prev_no_ragdoll_ ||
+        ext.no_ragdoll_ped.valid() || prev_invisible_ || ext.invisible_ped.valid() || fast_run_reset ||
+        prev_inf_stamina_ || ext.inf_stamina_ped.valid() || prev_never_drown_ || ext.never_drown_ped.valid() ||
+        ext.sprint_cap_held || prev_noclip_ || noclip_target_.valid() || ext.noclip_entity.valid() ||
+        noclip_force_release_ || noclip_lock_has_tid_ || noclip_locked_ent_.valid() ||
+        noclip_release_ticks_ > 0 || noclip_land_grace_sec_ > 0.0 || prev_low_gravity_ ||
+        ext.no_gravity_ped.valid();
+    // All self toggles off and nothing left to undo: no vehicle natives, no
+    // foreground query, no GetAsyncKeyState. Those user32 calls stall the
+    // script thread (about 15 ms, and past a second when the input lock is held).
+    if (!self_feature_on && !self_cleanup) {
+        focus_refresh_timer_ = 0.0;
+        prev_ped_vel_z_ = 0.0f;
+        // Key state was not sampled. Latch it down so the next enable cannot
+        // treat a release that happened while idle as a fresh press.
+        prev_space_down_ = true;
+        if (super_jump_cooldown_ > 0.0) {
+            super_jump_cooldown_ = std::max(0.0, super_jump_cooldown_ - dt);
+        }
+        ext.blocking_clear_age_sec = movement::kBlockingClearPeriodSec;
+        return;
+    }
+
     if (st.god_mode) {
-        if (ext.god_mode_ped.valid() && !handles_equal(ext.god_mode_ped, ped) &&
+        const bool changed_ped = !handles_equal(ext.god_mode_ped, ped);
+        if (ext.god_mode_ped.valid() && changed_ped &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
         }
+        // PLAYER::SET_PLAYER_INVINCIBLE (0x7FB384F8DD8F14DF) is not damage immunity.
+        // Its handler writes CPedECS_C33+0x1078 byte +0x14C, the action-mode latch
+        // next to SET_PED_USING_ACTION_MODE's duration at +0x148. Calling it, on
+        // toggle or every tick, forces the combat/action idle and #275 never
+        // clears that latch because the same tick records it as the baseline (#336).
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
-        inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, true);
-        inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
-        ext.god_mode_ped = ped;
+        if (changed_ped) {
+            const bool action_before = inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped);
+            inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, true);
+            if (!action_before &&
+                inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped) &&
+                !inv_.call<bool>(natives::hash::IS_PLAYER_FREE_AIMING, pid)) {
+                inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ped, false, int32_t{-1});
+            }
+            ext.god_mode_ped = ped;
+            ext.god_mode_falling = false;
+            ext.god_mode_ragdoll = false;
+            ext.god_mode_action_before_fall = action_before;
+        }
+
+        // A protected fall can leave action mode latched after the get-up task.
+        // Restore the pre-fall state once, after a fall that reached ragdoll.
+        // The enable tick keeps the sample taken before SET_ENTITY_INVINCIBLE.
+        const bool falling = inv_.call<bool>(natives::hash::IS_PED_FALLING, ped);
+        const bool ragdoll = inv_.call<bool>(natives::hash::IS_PED_RAGDOLL, ped);
+        if (falling || ragdoll) {
+            ext.god_mode_falling |= falling;
+            ext.god_mode_ragdoll |= ragdoll;
+        } else if (!changed_ped) {
+            const bool action = inv_.call<bool>(natives::hash::IS_PED_USING_ACTION_MODE, ped);
+            if (ext.god_mode_falling && ext.god_mode_ragdoll &&
+                !ext.god_mode_action_before_fall && action &&
+                !inv_.call<bool>(natives::hash::IS_PLAYER_FREE_AIMING, pid)) {
+                inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ped, false, int32_t{-1});
+                ext.god_mode_action_before_fall = false;
+            } else {
+                ext.god_mode_action_before_fall = action;
+            }
+            ext.god_mode_falling = false;
+            ext.god_mode_ragdoll = false;
+        }
         prev_god_mode_ = true;
     } else if (prev_god_mode_ || ext.god_mode_ped.valid()) {
         if (ext.god_mode_ped.valid() && !handles_equal(ext.god_mode_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
+            inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ext.god_mode_ped, false, int32_t{-1});
         }
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
+        // false clears the +0x14C latch. It does not clear the duration at +0x148
+        // or the combat idle, so action mode is cleared explicitly too.
         inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, false);
         inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ped, false);
+        inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, ped, false, int32_t{-1});
         ext.god_mode_ped = {};
+        ext.god_mode_falling = false;
+        ext.god_mode_ragdoll = false;
+        ext.god_mode_action_before_fall = true;
         prev_god_mode_ = false;
     }
 
@@ -2457,42 +3186,79 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         prev_invisible_ = false;
     }
 
-    // Faster run. SET_PED_MOVE_RATE_OVERRIDE is hard-clamped to 1.15 in 1.0.2.1, so it cannot
-    // carry 1.5x-3.0x. PLAYER::_SET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER is the locomotion
-    // scale (applied while > 0, product clamped to 4.0 by the consumer at 0x140FDC781).
-    // The bool selects the single-multiply path. Move-rate is still written so the anim
-    // latch tracks the request up to the engine cap. No per-frame coord/velocity injection.
+    // Faster run (engine-native physics-dt + contact + rotation + anim hooks
+    // credited to ApolloVulpez / QuicksilverVI, with scripted move-speed
+    // multiplier fallback in offline tests or if standalone quicksilver.asi
+    // already owns the patch sites).
     auto clear_move_rate = [&](vise::NativeHandle who) {
         if (who.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, who)) {
             (void)scarlett::set_ped_move_rate_unclamped(who, 1.0f, false);
             inv_.call<void>(natives::hash::CLEAR_PED_MOVE_RATE_OVERRIDE, who);
         }
     };
-    const bool on_foot = !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
-    if (st.fast_run_mult > 1.01f && on_foot) {
-        if (ext.fast_run_ped.valid() && !handles_equal(ext.fast_run_ped, ped)) {
+    const bool fast_run_hot = st.fast_run_mult > kNormalRunSpeed || fast_run_reset;
+    const bool on_foot = fast_run_hot && !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
+    if (st.fast_run_mult > kNormalRunSpeed && on_foot) {
+        const bool same_ped = handles_equal(ext.fast_run_ped, ped);
+        if (ext.fast_run_ped.valid() && !same_ped) {
             clear_move_rate(ext.fast_run_ped);
+            ext.fast_run_has_prev = false;
         }
-        inv_.call<void>(natives::hash::SET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER, st.fast_run_mult, true);
-        // Bypass SET_PED_MOVE_RATE_OVERRIDE's 1.15f native reject guard by writing CPed move
-        // component +0x1D1C/+0x1D20 directly (root-motion locomotion + animation speed).
-        if (!scarlett::set_ped_move_rate_unclamped(ped, st.fast_run_mult, true)) {
-            inv_.call<void>(natives::hash::SET_PED_MOVE_RATE_OVERRIDE, ped, std::min(st.fast_run_mult, 1.15f));
+        const auto vel = get_entity_root_velocity(inv_, ped);
+        const bool airborne = inv_.call<bool>(natives::hash::IS_PED_FALLING, ped) ||
+                              (finite_vec3(vel) && std::abs(vel.z) > 2.2f);
+        const bool grounded_foot = !airborne &&
+                                   !inv_.call<bool>(natives::hash::IS_PED_RAGDOLL, ped) &&
+                                   !inv_.call<bool>(natives::hash::IS_PED_SWIMMING, ped) &&
+                                   !inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ped);
+        const bool sprinting = inv_.call<bool>(natives::hash::IS_PED_SPRINTING, ped);
+        const bool running = sprinting || inv_.call<bool>(natives::hash::IS_PED_RUNNING, ped);
+        const bool moving = running || (finite_vec3(vel) && std::hypot(vel.x, vel.y) > 0.35f);
+
+        if (fast_run_engine_.ensure_installed()) {
+            if (ext.fast_run_scripted) {
+                inv_.call<void>(natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER);
+                ext.fast_run_scripted = false;
+            }
+            fast_run_engine_.update(grounded_foot, moving, st.fast_run_mult);
+            ext.fast_run_has_prev = false;
+        } else {
+            inv_.call<void>(natives::hash::SET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER, st.fast_run_mult, false);
+            if (!scarlett::set_ped_move_rate_unclamped(ped, std::min(st.fast_run_mult, 2.0f), true)) {
+                inv_.call<void>(natives::hash::SET_PED_MOVE_RATE_OVERRIDE, ped, std::min(st.fast_run_mult, 1.15f));
+            }
+            ext.fast_run_scripted = true;
         }
-        ext.fast_run_scripted = true;
         ext.fast_run_ped = ped;
         last_fast_run_mult_ = st.fast_run_mult;
-    } else if (last_fast_run_mult_ > 1.01f || ext.fast_run_ped.valid() || ext.fast_run_scripted) {
+    } else if (fast_run_reset) {
+        if (st.fast_run_mult == kNormalRunSpeed) {
+            fast_run_reset_pending_.store(false, std::memory_order_release);
+        }
+        fast_run_engine_.deactivate();
         if (ext.fast_run_ped.valid() && !handles_equal(ext.fast_run_ped, ped)) {
             clear_move_rate(ext.fast_run_ped);
         }
         clear_move_rate(ped);
-        if (ext.fast_run_scripted) {
-            inv_.call<void>(natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER);
-            ext.fast_run_scripted = false;
-        }
+        inv_.call<void>(natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER);
+        ext.fast_run_scripted = false;
+        ext.fast_run_has_prev = false;
         ext.fast_run_ped = {};
         last_fast_run_mult_ = 1.0f;
+    }
+
+    if (!st.infinite_focus) {
+        focus_refresh_timer_ = 0.0;
+    } else {
+        focus_refresh_timer_ -= dt;
+        if (focus_refresh_timer_ <= 0.0) {
+            focus_refresh_timer_ = 0.25;
+            constexpr int32_t slot = 0;
+            if (inv_.call<bool>(natives::hash::IS_SPECIAL_ABILITY_ENABLED, ped, slot) &&
+                inv_.call<float>(natives::hash::GET_PLAYER_SPECIAL_ABILITY_METER, ped, slot) < 99.9f) {
+                inv_.call<void>(natives::hash::CHANGE_PED_SPECIAL_ABILITY_METER, ped, slot, 100.0f, true, false);
+            }
+        }
     }
 
     // Infinite stamina (binary-verified 1.0.2.1 PCF_InfiniteStamina = 540 + fraction 1.0f + depletion 0.0f + recharge 10.0f)
@@ -2550,6 +3316,39 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         prev_never_drown_ = false;
     }
 
+    // Sprint indoors: while on foot in a valid interior, raise the move-blend cap to sprint.
+    // GET_INTERIOR_FROM_ENTITY + IS_VALID_INTERIOR + SET/CLEAR_PED_MAX_MOVE_BLEND_RATIO.
+    if (st.sprint_indoors || ext.sprint_cap_held) {
+        const bool walking = !get_player_vehicle(ped).valid() && !st.noclip && !freecam;
+        bool interior_valid = false;
+        if (st.sprint_indoors && walking) {
+            const int32_t interior_id = inv_.call<int32_t>(natives::hash::GET_INTERIOR_FROM_ENTITY, ped);
+            interior_valid = inv_.call<bool>(natives::hash::IS_VALID_INTERIOR, interior_id);
+        }
+        switch (movement::sprint_indoors(st.sprint_indoors, walking, interior_valid, ext.sprint_cap_held)) {
+        case movement::SprintCap::Apply:
+            inv_.call<void>(natives::hash::SET_PED_MAX_MOVE_BLEND_RATIO, ped, movement::kSprintBlendRatio);
+            ext.sprint_cap_held = true;
+            break;
+        case movement::SprintCap::Clear:
+            inv_.call<void>(natives::hash::CLEAR_PED_MAX_MOVE_BLEND_RATIO, ped);
+            ext.sprint_cap_held = false;
+            break;
+        case movement::SprintCap::None:
+        default:
+            break;
+        }
+    }
+
+    // No restricted areas: drop ambient blocking spheres on a one-second cadence.
+    ext.blocking_clear_age_sec += dt;
+    if (movement::clear_blocking_spheres(st.no_restricted_areas, ext.blocking_clear_age_sec)) {
+        inv_.call<void>(natives::hash::REMOVE_ALL_AMBIENT_BLOCKING_SPHERES);
+        ext.blocking_clear_age_sec = 0.0;
+    } else if (!st.no_restricted_areas) {
+        ext.blocking_clear_age_sec = movement::kBlockingClearPeriodSec;
+    }
+
     // Infinite breath underwater
     if (st.infinite_breath) {
         breath_timer_ += dt;
@@ -2561,12 +3360,24 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
 
     apply_noclip_tick(ped, dt);
 
-    // No Gravity & Super Jump (only when on foot and not in noclip)
+    // No Gravity & Super Jump (only when on foot and not in noclip).
+    // Foreground + Space are user32 calls; skip them unless a jump feature is live.
+    const bool jump_or_grav = st.low_gravity || st.super_jump || prev_low_gravity_ || ext.no_gravity_ped.valid();
+    if (!jump_or_grav) {
+        prev_ped_vel_z_ = 0.0f;
+        prev_space_down_ = true;
+        if (super_jump_cooldown_ > 0.0) {
+            super_jump_cooldown_ = std::max(0.0, super_jump_cooldown_ - dt);
+        }
+        return;
+    }
     const bool in_veh = get_player_vehicle(ped).valid();
-    const bool fg = is_game_foreground();
-    const bool space_now = fg && key_down(VK_SPACE);
+    const bool sample_jump_key = st.low_gravity || st.super_jump;
+    const bool space_now = sample_jump_key && is_game_foreground() && key_down(VK_SPACE);
     const bool space_edge = space_now && !prev_space_down_;
-    prev_space_down_ = space_now;
+    if (sample_jump_key) {
+        prev_space_down_ = space_now;
+    }
 
     if (super_jump_cooldown_ > 0.0) {
         super_jump_cooldown_ = std::max(0.0, super_jump_cooldown_ - dt);
@@ -2618,10 +3429,269 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
     } else {
         prev_ped_vel_z_ = 0.0f;
     }
+
+    apply_animal_controls_tick(ped, in_veh, st.noclip, freecam);
+}
+
+void Trainer::add_animal_control_rows(MenuPage& page) {
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = self_.animal_controls;
+    }
+    page.rows.push_back(make_section("ANIMAL CONTROLS"));
+    page.rows.push_back(make_toggle(
+        "Animal Controls",
+        "Bird flight, water handling, and attacks while you are an animal. Idle while human.",
+        enabled,
+        [this](bool on) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.animal_controls = on;
+        }));
+    page.rows.push_back(make_action(
+        "Trigger Animal Attack",
+        "Pounce or bite the nearest target. Also press R while Animal Controls is on.",
+        [this]() { animal_attack_pulse_.store(true, std::memory_order_release); },
+        "R"));
+}
+
+void Trainer::refresh_animal_classification(vise::NativeHandle ped) {
+    const uint64_t hash = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, ped);
+    const char* catalog_name = ped_catalog::lookup_ped_catalog_name(hash);
+    std::string_view name = catalog_name != nullptr ? catalog_name : "";
+    if (name.empty() && hash != 0u && hash == animal_named_hash_) {
+        name = animal_model_name_;
+    }
+    animal_cls_ = animal_controls::classify_model_name(name);
+    animal_model_hash_ = hash;
+    animal_ped_ = ped;
+    animal_session_ = {};
+    animal_bite_valid_ = false;
+    animal_target_ = {};
+}
+
+void Trainer::apply_animal_controls_tick(vise::NativeHandle ped, bool in_vehicle, bool noclip, bool freecam) {
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = self_.animal_controls;
+    }
+
+    auto clear_hint = [this]() {
+        std::lock_guard<std::mutex> lk(hud_mutex_);
+        if (!hud_.animal_hint.empty()) {
+            hud_.animal_hint.clear();
+        }
+    };
+    auto release_tasks = [&]() {
+        if (!animal_task_held_ || !ped.valid()) {
+            animal_task_held_ = false;
+            return;
+        }
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS, ped, false, false);
+        animal_task_held_ = false;
+    };
+    auto disarm = [&]() {
+        if (animal_attack_pulse_.load(std::memory_order_acquire)) {
+            animal_attack_pulse_.store(false, std::memory_order_release);
+        }
+        if (!animal_latched_ && !animal_task_held_) {
+            return;
+        }
+        release_tasks();
+        animal_latched_ = false;
+        animal_session_ = {};
+        animal_bite_valid_ = false;
+        animal_target_ = {};
+        clear_hint();
+    };
+
+    // Disabled or a human ped: no control reads, probes, or tasks.
+    if (!enabled) {
+        disarm();
+        return;
+    }
+    if (!handles_equal(animal_ped_, ped)) {
+        refresh_animal_classification(ped);
+    }
+    if (!animal_controls::engaged(true, animal_cls_.species) || in_vehicle || noclip || freecam) {
+        disarm();
+        return;
+    }
+
+    const bool fg = is_game_foreground() && !menu_open_.load(std::memory_order_acquire);
+    const bool key_w = fg && key_down('W');
+    const bool key_a = fg && key_down('A');
+    const bool key_s = fg && key_down('S');
+    const bool key_d = fg && key_down('D');
+    const bool key_space = fg && key_down(VK_SPACE);
+    const bool key_ctrl = fg && (key_down(VK_CONTROL) || key_down(VK_LCONTROL));
+    const bool key_shift = fg && (key_down(VK_SHIFT) || key_down(VK_LSHIFT));
+    const bool key_land = fg && key_down('X');
+    const bool key_attack = fg && key_down('R');
+    const bool attack_pulse = animal_attack_pulse_.exchange(false, std::memory_order_acq_rel);
+
+    animal_controls::Sense sense{};
+    sense.stick.forward = (key_w ? 1.0f : 0.0f) - (key_s ? 1.0f : 0.0f);
+    sense.stick.yaw = (key_d ? 1.0f : 0.0f) - (key_a ? 1.0f : 0.0f);
+    sense.stick.pitch = (key_space ? 1.0f : 0.0f) - (key_ctrl ? 1.0f : 0.0f);
+    sense.stick.boost = key_shift;
+    sense.takeoff_edge = key_space && !prev_animal_space_;
+    sense.land_edge = key_land && !prev_animal_land_;
+    sense.attack_edge = (key_attack && !prev_animal_attack_) || attack_pulse;
+    sense.drift_input = key_w || key_a || key_s || key_d || key_space || key_attack || key_ctrl;
+    prev_animal_space_ = key_space;
+    prev_animal_land_ = key_land;
+    prev_animal_attack_ = key_attack;
+
+    const vise::Vec3 pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+    sense.pose.origin = {pos.x, pos.y, pos.z};
+    const float heading = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
+    sense.pose.heading = std::isfinite(heading) ? heading : 0.0f;
+    if (animal_cls_.can_fly) {
+        const vise::Vec3 cam = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_ROT, static_cast<int32_t>(2));
+        sense.pose.cam_yaw = std::isfinite(cam.z) ? cam.z : sense.pose.heading;
+        sense.pose.cam_pitch = std::isfinite(cam.x) ? cam.x : 0.0f;
+        const vise::Vec3 probe{pos.x, pos.y, pos.z + 2.2f};
+        natives::AlignedVec3 normal{};
+        float ground_z = 0.0f;
+        if (inv_.call<bool>(natives::hash::GET_GROUND_Z_AND_NORMAL, probe, &ground_z, &normal) &&
+            std::isfinite(ground_z)) {
+            sense.pose.ground_known = true;
+            sense.pose.ground_z = ground_z;
+        }
+    }
+
+    const bool in_air = inv_.call<bool>(natives::hash::IS_ENTITY_IN_AIR, ped);
+    sense.pose.in_air = in_air;
+    sense.in_air = in_air;
+    sense.in_water = inv_.call<bool>(natives::hash::IS_ENTITY_IN_WATER, ped);
+    sense.swimming = inv_.call<bool>(natives::hash::IS_PED_SWIMMING, ped);
+    sense.ragdoll = inv_.call<bool>(natives::hash::IS_PED_RAGDOLL, ped);
+    sense.jumping = inv_.call<bool>(natives::hash::IS_PED_JUMPING, ped);
+
+    const vise::Vec3 vel = get_entity_root_velocity(inv_, ped);
+    if (std::isfinite(vel.x) && std::isfinite(vel.y) && std::isfinite(vel.z)) {
+        sense.vertical_speed = vel.z;
+        sense.horizontal_speed = std::hypot(vel.x, vel.y);
+    }
+    sense.player_moving = sense.drift_input || sense.horizontal_speed > 0.35f;
+
+    if (animal_session_.attack.phase == animal_controls::AttackPhase::Bite && animal_bite_valid_) {
+        const float dx = pos.x - animal_bite_from_.x;
+        const float dy = pos.y - animal_bite_from_.y;
+        const float dz = pos.z - animal_bite_from_.z;
+        sense.moved_since_bite = std::sqrt(dx * dx + dy * dy + dz * dz);
+    } else {
+        animal_bite_from_ = sense.pose.origin;
+        animal_bite_valid_ = animal_session_.attack.phase == animal_controls::AttackPhase::Bite;
+    }
+
+    const bool need_target = sense.attack_edge ||
+                             animal_session_.attack.phase != animal_controls::AttackPhase::Idle;
+    if (need_target) {
+        auto accept_target = [&](vise::NativeHandle candidate) {
+            if (!candidate.valid() || handles_equal(candidate, ped)) {
+                return;
+            }
+            if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, candidate) ||
+                inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, candidate) ||
+                inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, candidate)) {
+                return;
+            }
+            const vise::Vec3 at = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, candidate, true);
+            if (!std::isfinite(at.x) || !std::isfinite(at.y) || !std::isfinite(at.z)) {
+                return;
+            }
+            const float dx = at.x - pos.x;
+            const float dy = at.y - pos.y;
+            const float dz = at.z - pos.z;
+            animal_target_ = candidate;
+            sense.target_valid = true;
+            sense.target_pos = {at.x, at.y, at.z};
+            sense.target_distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+        natives::AlignedHandle aimed{};
+        const int32_t player = inv_.call<int32_t>(natives::hash::PLAYER_ID);
+        if (inv_.call<bool>(natives::hash::GET_PLAYER_TARGET_ENTITY, player, &aimed)) {
+            accept_target(aimed.to_handle());
+        }
+        if (!sense.target_valid) {
+            natives::AlignedHandle closest{};
+            if (inv_.call<bool>(natives::hash::GET_CLOSEST_PED, pos, 18.0f, true, true, &closest,
+                                false, false, static_cast<int32_t>(-1), false)) {
+                accept_target(closest.to_handle());
+            }
+        }
+    } else {
+        animal_target_ = {};
+    }
+
+    const animal_controls::Orders orders = animal_controls::evaluate(
+        animal_session_, true, animal_cls_, sense, uptime_seconds_);
+    animal_latched_ = orders.ran;
+    if (animal_session_.attack.phase == animal_controls::AttackPhase::Bite && !animal_bite_valid_) {
+        animal_bite_from_ = sense.pose.origin;
+        animal_bite_valid_ = true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(hud_mutex_);
+        if (orders.hint != nullptr) {
+            if (hud_.animal_hint != orders.hint) {
+                hud_.animal_hint.assign(orders.hint);
+            }
+        } else if (!hud_.animal_hint.empty()) {
+            hud_.animal_hint.clear();
+        }
+    }
+    if (!orders.ran) {
+        return;
+    }
+
+    if (orders.drift.action == animal_controls::DriftAction::ClearImmediate) {
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+        animal_task_held_ = false;
+    } else if (orders.drift.action == animal_controls::DriftAction::ClearTasks ||
+               orders.attack.clear_tasks || orders.flight.clear_tasks) {
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS, ped, false, false);
+        animal_task_held_ = false;
+    }
+
+    if (orders.attack.face && std::isfinite(orders.attack.heading)) {
+        inv_.call<void>(natives::hash::SET_PED_DESIRED_HEADING, ped, orders.attack.heading);
+    }
+    if (orders.attack.velocity) {
+        inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, ped,
+                        vise::Vec3{orders.attack.vx, orders.attack.vy, orders.attack.vz});
+        animal_task_held_ = true;
+    }
+    if (orders.attack.charge && animal_target_.valid()) {
+        inv_.call<void>(natives::hash::TASK_COMBAT_ANIMAL_CHARGE_PED, ped, animal_target_);
+        animal_task_held_ = true;
+    }
+    if (orders.attack.apply_damage && animal_target_.valid() && orders.attack.damage > 0) {
+        inv_.call<void>(natives::hash::APPLY_DAMAGE_TO_PED, animal_target_,
+                        static_cast<int32_t>(orders.attack.damage), static_cast<int32_t>(0),
+                        ped, false, static_cast<uint32_t>(0));
+    }
+    if (orders.attack.snap) {
+        inv_.call<void>(natives::hash::SET_PED_DESIRED_HEADING, ped, sense.pose.heading + 0.6f);
+    }
+    if (orders.flight.issue && std::isfinite(orders.flight.speed) &&
+        std::isfinite(orders.flight.target.x) && std::isfinite(orders.flight.target.y) &&
+        std::isfinite(orders.flight.target.z)) {
+        inv_.call<void>(natives::hash::TASK_FLY_TO_COORD, ped, orders.flight.speed,
+                        vise::Vec3{orders.flight.target.x, orders.flight.target.y, orders.flight.target.z},
+                        false, false);
+        animal_task_held_ = true;
+    }
+    if (animal_session_.flight.phase != animal_controls::FlightPhase::Grounded) {
+        disable_flight_controls(inv_);
+    }
 }
 
 void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     WantedState wst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -2656,43 +3726,48 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         prev_crimes_no_stars_ = false;
     }
 
-    auto set_story_ignore_flags = [this](vise::NativeHandle p, bool police_only, bool enable) {
-        if (!p.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, p)) {
-            return;
+    // Per-ped CPedECS_C4A+0x10 bit 24 (SuppressWitnessReports); same (Ped, BOOL)
+    // layout as vise::game::Law::suppress_witness_reports_for_ped.
+    if (wst.auto_suppress_witness_reports) {
+        if (ext.witness_reports_ped.valid() && !handles_equal(ext.witness_reports_ped, ped) &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
+            inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
         }
-        // Story-mode ePedScriptConfigFlags (credit: joeplenty/menyoo-dx12):
-        // 7=DontInfluenceWantedLevel, 96=DontBehaveLikeLaw, 97=DisablePoliceInvestigatingBody,
-        // 113=CantWitnessCrimes, 57=Avoidance_Ignored_by_All, 193=DontAttackPlayerWithoutWantedLevel.
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(7), enable);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(96), enable);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(97), enable);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(113), enable);
-        if (!police_only) {
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(57), enable);
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(193), enable);
+        inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ped, true);
+        ext.witness_reports_ped = ped;
+        prev_suppress_witness_reports_ = true;
+    } else if (prev_suppress_witness_reports_ || ext.witness_reports_ped.valid()) {
+        if (ext.witness_reports_ped.valid() && !handles_equal(ext.witness_reports_ped, ped) &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
+            inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
         }
-    };
+        inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ped, false);
+        ext.witness_reports_ped = {};
+        prev_suppress_witness_reports_ = false;
+    }
 
+    if (uptime_seconds_ >= next_law_pursuers_poll_ && gameplay_ped_ready(inv_, ped)) {
+        law_pursuers_cached_.store(inv_.call<uint32_t>(natives::hash::GET_NUM_LAW_PURSUERS, ped),
+                                   std::memory_order_release);
+        next_law_pursuers_poll_ = uptime_seconds_ + 0.5;
+    }
+
+    // The story player has dedicated ignore bits. Leave AI, witness and
+    // avoidance flags owned by the game, including when switching characters.
     if (wst.police_ignore) {
         if (ext.police_ignore_ped.valid() && !handles_equal(ext.police_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.police_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ext.police_ignore_ped, false);
-            set_story_ignore_flags(ext.police_ignore_ped, true, false);
         }
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ped, true);
-        set_story_ignore_flags(ped, true, true);
         ext.police_ignore_ped = ped;
         prev_police_ignore_ = true;
     } else if (prev_police_ignore_ || ext.police_ignore_ped.valid()) {
         if (ext.police_ignore_ped.valid() && !handles_equal(ext.police_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.police_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ext.police_ignore_ped, false);
-            set_story_ignore_flags(ext.police_ignore_ped, true, false);
         }
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ped, false);
-        if (!wst.everyone_ignore) {
-            set_story_ignore_flags(ped, true, false);
-        }
         ext.police_ignore_ped = {};
         prev_police_ignore_ = false;
     }
@@ -2701,37 +3776,866 @@ void Trainer::apply_wanted_tick(vise::NativeHandle ped) {
         if (ext.everyone_ignore_ped.valid() && !handles_equal(ext.everyone_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.everyone_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ext.everyone_ignore_ped, false);
-            set_story_ignore_flags(ext.everyone_ignore_ped, false, false);
         }
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ped, true);
-        set_story_ignore_flags(ped, false, true);
         ext.everyone_ignore_ped = ped;
         prev_everyone_ignore_ = true;
     } else if (prev_everyone_ignore_ || ext.everyone_ignore_ped.valid()) {
         if (ext.everyone_ignore_ped.valid() && !handles_equal(ext.everyone_ignore_ped, ped) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.everyone_ignore_ped)) {
             inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ext.everyone_ignore_ped, false);
-            set_story_ignore_flags(ext.everyone_ignore_ped, false, false);
         }
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ped, false);
-        set_story_ignore_flags(ped, false, false);
-        if (wst.police_ignore) {
-            set_story_ignore_flags(ped, true, true);
-        }
         ext.everyone_ignore_ped = {};
         prev_everyone_ignore_ = false;
     }
 }
 
+void Trainer::chaos_retire_gives() noexcept {
+    for (scarlett::AsyncEntityTask& task : chaos_gives_) {
+        if (!scarlett::async_entity_task_pinned(task)) {
+            task = {};
+            continue;
+        }
+        if (scarlett::retire_async_entity_task(task)) {
+            continue;
+        }
+        vise::NativeHandle unused{};
+        bool refused = false;
+        if (scarlett::poll_async_entity_task(task, unused, refused) != 0) {
+            task = {};
+        }
+    }
+}
+
+void Trainer::chaos_restore_wanted(vise::NativeHandle ped) {
+    if (!chaos_rt_.wanted.latched) {
+        return;
+    }
+    if (ped.valid() && !inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ped)) {
+        const int current = inv_.call<int32_t>(natives::hash::GET_PLAYER_WANTED_LEVEL, ped);
+        const auto decision = chaos_logic::decide_wanted(
+            0, false, true, current, chaos_rt_.wanted);
+        if (decision.op == chaos_logic::WantedOp::Set) {
+            inv_.call<void>(natives::hash::SET_PLAYER_WANTED_LEVEL, ped,
+                            static_cast<int32_t>(decision.level));
+        }
+    }
+    chaos_rt_.wanted = {};
+}
+
+void Trainer::chaos_restore_cop(vise::NativeHandle ped) {
+    if (!chaos_rt_.cop_armed) {
+        return;
+    }
+    if (ped.valid()) {
+        inv_.call<void>(natives::hash::RESET_WANTED_LEVEL_DIFFICULTY, ped);
+    }
+    inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, true);
+    if (chaos_rt_.last_incident >= 0) {
+        const int32_t incident = static_cast<int32_t>(chaos_rt_.last_incident);
+        inv_.call<void>(natives::hash::SET_INCIDENT_DISPATCH_ENABLED, incident, true);
+        inv_.call<void>(natives::hash::SET_USE_DISPATCH_RESPONSE, incident, true);
+        if (chaos_rt_.chase_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, incident, false);
+        }
+        if (chaos_rt_.response_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, incident, false);
+        }
+    }
+    chaos_rt_.cop_armed = false;
+    chaos_rt_.applied_cop_scale = 0;
+    chaos_rt_.last_incident = -1;
+    chaos_rt_.chase_forced = false;
+    chaos_rt_.response_forced = false;
+    chaos_rt_.force_max_sent = false;
+    chaos_rt_.cop_sweep.reset();
+}
+
+void Trainer::chaos_apply_cop(vise::NativeHandle ped, int scale) {
+    const chaos_logic::CopScalePlan plan = chaos_logic::plan_cop_scale(scale);
+    if (!plan.apply || !ped.valid()) {
+        return;
+    }
+    inv_.call<void>(natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED, ped, plan.difficulty);
+    inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, true);
+    const int incident = inv_.call<int32_t>(
+        natives::hash::GET_WANTED_INCIDENT_FOR_PED, ped, static_cast<int32_t>(0), false);
+    chaos_rt_.last_incident = incident;
+    if (incident >= 0) {
+        const int32_t id = static_cast<int32_t>(incident);
+        inv_.call<void>(natives::hash::SET_INCIDENT_DISPATCH_ENABLED, id, true);
+        inv_.call<void>(natives::hash::SET_USE_DISPATCH_RESPONSE, id, true);
+        if (plan.chase) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, id, true);
+            chaos_rt_.chase_forced = true;
+        } else if (chaos_rt_.chase_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, id, false);
+            chaos_rt_.chase_forced = false;
+        }
+        if (plan.response_flag) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, id, true);
+            chaos_rt_.response_forced = true;
+        } else if (chaos_rt_.response_forced) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, id, false);
+            chaos_rt_.response_forced = false;
+        }
+        if (plan.force_max && !chaos_rt_.force_max_sent) {
+            inv_.call<void>(natives::hash::SET_WANTED_FORCE_MAX_RESPONSE, id);
+            chaos_rt_.force_max_sent = true;
+        }
+    }
+    chaos_rt_.cop_armed = true;
+    chaos_rt_.applied_cop_scale = std::clamp(scale, 0, chaos_logic::kCopScaleMax);
+}
+
+void Trainer::chaos_calm_driver(const chaos_logic::TouchSlot& slot) {
+    const vise::NativeHandle driver{slot.lo, slot.hi};
+    if (!driver.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, driver)) {
+        return;
+    }
+    if ((slot.flags & chaos_logic::TouchDriver) != 0u) {
+        const chaos_logic::DriverTune calm = chaos_logic::calm_driver();
+        inv_.call<void>(natives::hash::SET_DRIVER_AGGRESSIVENESS, driver, calm.aggressiveness);
+        inv_.call<void>(natives::hash::SET_DRIVER_ABILITY, driver, calm.ability);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_CRUISE_SPEED, driver, calm.cruise_mps);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_DRIVING_STYLE, driver, calm.style);
+    }
+    if ((slot.flags & chaos_logic::TouchChase) != 0u) {
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, driver,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), false);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, driver,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFlee), true);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, driver,
+                        static_cast<int32_t>(chaos_logic::kAttrFleeInVehicle), true);
+        inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, driver, false);
+    }
+}
+
+void Trainer::chaos_restore_drivers() {
+    const uint8_t mask = static_cast<uint8_t>(chaos_logic::TouchDriver | chaos_logic::TouchChase);
+    if (!chaos_rt_.drive_armed && !chaos_rt_.any_touch(mask)) {
+        return;
+    }
+    for (const chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & mask) == 0u) {
+            continue;
+        }
+        chaos_calm_driver(slot);
+    }
+    chaos_rt_.clear_mask(mask);
+    chaos_rt_.drive_armed = false;
+}
+
+void Trainer::chaos_restore_weapons() {
+    const uint8_t weapon_mask = static_cast<uint8_t>(chaos_logic::TouchCombat | chaos_logic::TouchGranted);
+    if (!chaos_rt_.weapons_armed && !chaos_rt_.any_touch(weapon_mask)) {
+        chaos_retire_gives();
+        return;
+    }
+    for (const chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & weapon_mask) == 0u) {
+            continue;
+        }
+        const vise::NativeHandle ambient{slot.lo, slot.hi};
+        if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        if ((slot.flags & chaos_logic::TouchGranted) != 0u) {
+            inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
+        }
+        if ((slot.flags & chaos_logic::TouchCombat) != 0u) {
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
+                            static_cast<int32_t>(chaos_logic::kCombatAbilityPoor));
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                            static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), false);
+        }
+    }
+    chaos_rt_.clear_mask(weapon_mask);
+    chaos_rt_.weapons_armed = false;
+    chaos_retire_gives();
+}
+
+void Trainer::chaos_sweep_drivers(vise::NativeHandle ped, const chaos_logic::Config& cfg) {
+    const vise::NativeHandle player_veh = get_player_vehicle(ped);
+    alignas(16) uint64_t buf[8]{};
+    inv_.call<void>(natives::hash::GET_PED_NEARBY_VEHICLES, ped, buf);
+    std::vector<vise::NativeHandle> vehicles;
+    if (!scarlett::scan_managed_entity_array(
+            buf, vehicles, static_cast<std::size_t>(chaos_logic::kNearbyReadCap))) {
+        return;
+    }
+    int applied = 0;
+    for (const vise::NativeHandle& veh : vehicles) {
+        if (applied >= chaos_logic::kMaxDriversPerSweep) {
+            break;
+        }
+        if (!veh.valid() || (player_veh.valid() && handles_equal(veh, player_veh))) {
+            continue;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
+            continue;
+        }
+        const vise::NativeHandle driver = inv_.call<vise::NativeHandle>(
+            natives::hash::GET_PED_IN_VEHICLE_SEAT, veh, static_cast<int32_t>(-1));
+        if (!driver.valid() || handles_equal(driver, ped)) {
+            continue;
+        }
+        const bool is_player = inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, driver);
+        const bool dead = inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, driver);
+        const uint32_t population = inv_.call<uint32_t>(natives::hash::GET_ENTITY_POPULATION_TYPE, driver);
+        if (chaos_logic::skip_ambient_driver(is_player, dead, population, false)) {
+            continue;
+        }
+        bool damaged = false;
+        if (cfg.rage_drivers || cfg.rage_when_damaged) {
+            const int health = inv_.call<int32_t>(natives::hash::GET_ENTITY_HEALTH, veh);
+            const int max_health = inv_.call<int32_t>(natives::hash::GET_ENTITY_MAX_HEALTH, veh, false);
+            damaged = chaos_logic::damaged_vehicle(health, max_health);
+        }
+        const chaos_logic::DamagedRagePlan damaged_rage =
+            chaos_logic::plan_damaged_rage(cfg.rage_when_damaged, damaged, cfg.traffic_speed_mult);
+        const bool rage = cfg.rage_drivers || damaged_rage.apply;
+        const bool fast = chaos_logic::speed_active(cfg.traffic_speed_mult);
+        if (!rage && !fast) {
+            if (chaos_logic::TouchSlot* slot = chaos_rt_.find(driver.lo, driver.hi)) {
+                const uint8_t mask =
+                    static_cast<uint8_t>(chaos_logic::TouchDriver | chaos_logic::TouchChase);
+                if ((slot->flags & mask) != 0u) {
+                    chaos_calm_driver(*slot);
+                    slot->flags = static_cast<uint8_t>(slot->flags & static_cast<uint8_t>(~mask));
+                    if (slot->flags == 0u) {
+                        slot->lo = 0u;
+                        slot->hi = 0u;
+                    }
+                }
+            }
+            continue;
+        }
+        if (!chaos_rt_.note(driver.lo, driver.hi, chaos_logic::TouchDriver)) {
+            continue;
+        }
+        const chaos_logic::DriverTune tune = chaos_logic::tune_driver(
+            rage, (cfg.rage_drivers && damaged) || damaged_rage.apply, cfg.traffic_speed_mult);
+        inv_.call<void>(natives::hash::SET_DRIVER_AGGRESSIVENESS, driver, tune.aggressiveness);
+        inv_.call<void>(natives::hash::SET_DRIVER_ABILITY, driver, tune.ability);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_CRUISE_SPEED, driver, tune.cruise_mps);
+        inv_.call<void>(natives::hash::SET_DRIVE_TASK_DRIVING_STYLE, driver, tune.style);
+        if (tune.surge) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_FORWARD_SPEED, veh, tune.cruise_mps, true);
+        }
+        if (damaged_rage.suppress_flee &&
+            chaos_rt_.note(driver.lo, driver.hi, chaos_logic::TouchChase)) {
+            inv_.call<void>(natives::hash::SET_PED_FLEE_ATTRIBUTES, driver, static_cast<int32_t>(0), false);
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, driver,
+                            static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), true);
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, driver,
+                            static_cast<int32_t>(chaos_logic::kAttrAlwaysFlee), false);
+            inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, driver,
+                            static_cast<int32_t>(chaos_logic::kAttrFleeInVehicle), false);
+            inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, driver, true);
+        }
+        chaos_rt_.drive_armed = true;
+        ++applied;
+    }
+}
+
+void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
+    alignas(16) uint64_t buf[8]{};
+    inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, buf, static_cast<int32_t>(-1));
+    std::vector<vise::NativeHandle> peds;
+    if (!scarlett::scan_managed_entity_array(
+            buf, peds, static_cast<std::size_t>(chaos_logic::kNearbyReadCap))) {
+        return;
+    }
+    int applied = 0;
+    for (const vise::NativeHandle& ambient : peds) {
+        if (applied >= chaos_logic::kMaxWeaponPedsPerSweep) {
+            break;
+        }
+        if (!ambient.valid() || handles_equal(ambient, ped)) {
+            continue;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        const bool is_player = inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, ambient);
+        const bool dead = inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ambient);
+        const uint32_t population = inv_.call<uint32_t>(natives::hash::GET_ENTITY_POPULATION_TYPE, ambient);
+        const bool in_vehicle = inv_.call<bool>(
+            natives::hash::IS_PED_IN_ANY_VEHICLE, ambient, false, false, false);
+        if (chaos_logic::skip_ambient_ped(is_player, dead, population, in_vehicle)) {
+            continue;
+        }
+        const chaos_logic::ChaosWeapon& weapon = chaos_logic::pick_weapon(ambient.lo);
+        if (!inv_.call<bool>(natives::hash::IS_WEAPON_VALID, weapon.key)) {
+            continue;
+        }
+        if (!chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchCombat)) {
+            continue;
+        }
+        const bool owned = inv_.call<bool>(
+            natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key, static_cast<int32_t>(0), false);
+        if (owned) {
+            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ambient, weapon.key, true,
+                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
+        } else {
+            int free_slot = -1;
+            for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
+                if (!scarlett::async_entity_task_pinned(chaos_gives_[static_cast<std::size_t>(i)])) {
+                    free_slot = i;
+                    break;
+                }
+            }
+            if (free_slot < 0) {
+                chaos_retire_gives();
+                for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
+                    if (!scarlett::async_entity_task_pinned(chaos_gives_[static_cast<std::size_t>(i)])) {
+                        free_slot = i;
+                        break;
+                    }
+                }
+            }
+            if (free_slot >= 0) {
+                scarlett::AsyncEntityTask& slot = chaos_gives_[static_cast<std::size_t>(free_slot)];
+                slot = {};
+                if (scarlett::submit_give_item_task(inv_, ambient, weapon.key, weapon.ammo, slot)) {
+                    (void)chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchGranted);
+                    if (scarlett::async_entity_task_pinned(slot)) {
+                        (void)scarlett::retire_async_entity_task(slot);
+                    }
+                }
+            }
+        }
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
+                        static_cast<int32_t>(chaos_logic::kCombatAbilityProfessional));
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), true);
+        chaos_rt_.weapons_armed = true;
+        ++applied;
+    }
+}
+
+void Trainer::chaos_restore_arm() {
+    if (!chaos_rt_.arm_armed && !chaos_rt_.any_touch(chaos_logic::TouchArmed)) {
+        return;
+    }
+    for (const chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & chaos_logic::TouchArmed) == 0u) {
+            continue;
+        }
+        const vise::NativeHandle ambient{slot.lo, slot.hi};
+        if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        inv_.call<void>(natives::hash::REMOVE_PED_ALL_WEAPONS, ambient, true, true);
+    }
+    chaos_rt_.clear_mask(chaos_logic::TouchArmed);
+    chaos_rt_.arm_armed = false;
+    if (!chaos_rt_.weapons_armed) {
+        chaos_retire_gives();
+    }
+}
+
+void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
+    alignas(16) uint64_t buf[8]{};
+    inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, buf, static_cast<int32_t>(-1));
+    std::vector<vise::NativeHandle> peds;
+    if (!scarlett::scan_managed_entity_array(
+            buf, peds, static_cast<std::size_t>(chaos_logic::kNearbyReadCap))) {
+        return;
+    }
+    int applied = 0;
+    for (const vise::NativeHandle& ambient : peds) {
+        if (applied >= chaos_logic::kMaxWeaponPedsPerSweep) {
+            break;
+        }
+        if (!ambient.valid() || handles_equal(ambient, ped)) {
+            continue;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        if (!inv_.call<bool>(chaos_logic::kIsPedHuman, ambient)) {
+            continue;
+        }
+        const bool is_player = inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, ambient);
+        const bool dead = inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ambient);
+        const uint32_t population = inv_.call<uint32_t>(natives::hash::GET_ENTITY_POPULATION_TYPE, ambient);
+        const bool in_vehicle = inv_.call<bool>(
+            natives::hash::IS_PED_IN_ANY_VEHICLE, ambient, false, false, false);
+        if (chaos_logic::skip_ambient_ped(is_player, dead, population, in_vehicle)) {
+            continue;
+        }
+        const uint32_t best = inv_.call<uint32_t>(chaos_logic::kGetBestPedWeapon, ambient, false, false);
+        if (!chaos_logic::weapon_is_unarmed(best)) {
+            continue;
+        }
+        const chaos_logic::ChaosWeapon& weapon = chaos_logic::pick_weapon(ambient.lo);
+        if (!inv_.call<bool>(natives::hash::IS_WEAPON_VALID, weapon.key)) {
+            continue;
+        }
+        const bool owned = inv_.call<bool>(
+            natives::hash::HAS_PED_GOT_WEAPON, ambient, weapon.key, static_cast<int32_t>(0), false);
+        bool granted = false;
+        if (owned) {
+            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ambient, weapon.key, true,
+                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
+            granted = true;
+        } else {
+            int free_slot = -1;
+            for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
+                if (!scarlett::async_entity_task_pinned(chaos_gives_[static_cast<std::size_t>(i)])) {
+                    free_slot = i;
+                    break;
+                }
+            }
+            if (free_slot < 0) {
+                if (!chaos_rt_.weapons_armed) {
+                    chaos_retire_gives();
+                }
+                for (int i = 0; i < static_cast<int>(chaos_gives_.size()); ++i) {
+                    if (!scarlett::async_entity_task_pinned(chaos_gives_[static_cast<std::size_t>(i)])) {
+                        free_slot = i;
+                        break;
+                    }
+                }
+            }
+            if (free_slot >= 0) {
+                scarlett::AsyncEntityTask& slot = chaos_gives_[static_cast<std::size_t>(free_slot)];
+                slot = {};
+                if (scarlett::submit_give_item_task(inv_, ambient, weapon.key, weapon.ammo, slot)) {
+                    granted = true;
+                    if (scarlett::async_entity_task_pinned(slot)) {
+                        (void)scarlett::retire_async_entity_task(slot);
+                    }
+                }
+            }
+        }
+        if (!granted || !chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchArmed)) {
+            continue;
+        }
+        chaos_rt_.arm_armed = true;
+        ++applied;
+    }
+}
+
+void Trainer::chaos_restore_ambush() {
+    if (!chaos_rt_.ambush_armed && !chaos_rt_.any_touch(chaos_logic::TouchAmbush)) {
+        chaos_rt_.ambush_timer.reset();
+        return;
+    }
+    for (const chaos_logic::TouchSlot& slot : chaos_rt_.touches) {
+        if ((slot.flags & chaos_logic::TouchAmbush) == 0u) {
+            continue;
+        }
+        const vise::NativeHandle ambient{slot.lo, slot.hi};
+        if (!ambient.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ambient, false, false);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), false);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFlee), true);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrFleeInVehicle), true);
+        inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, ambient, false);
+    }
+    chaos_rt_.clear_mask(chaos_logic::TouchAmbush);
+    chaos_rt_.ambush_armed = false;
+    chaos_rt_.ambush_timer.reset();
+}
+
+void Trainer::chaos_sweep_ambush(vise::NativeHandle ped, int rate) {
+    const chaos_logic::AmbushPlan plan = chaos_logic::plan_ambush(rate);
+    if (!plan.apply || !ped.valid()) {
+        return;
+    }
+    alignas(16) uint64_t buf[8]{};
+    inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, buf, static_cast<int32_t>(-1));
+    std::vector<vise::NativeHandle> peds;
+    if (!scarlett::scan_managed_entity_array(
+            buf, peds, static_cast<std::size_t>(chaos_logic::kNearbyReadCap))) {
+        return;
+    }
+    const uint32_t player_rel = inv_.call<uint32_t>(natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, ped);
+    int applied = 0;
+    for (const vise::NativeHandle& ambient : peds) {
+        if (applied >= plan.batch) {
+            break;
+        }
+        if (!ambient.valid() || handles_equal(ambient, ped)) {
+            continue;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ambient)) {
+            continue;
+        }
+        if (!inv_.call<bool>(chaos_logic::kIsPedHuman, ambient)) {
+            continue;
+        }
+        const bool is_player = inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, ambient);
+        const bool dead = inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ambient);
+        const uint32_t population = inv_.call<uint32_t>(natives::hash::GET_ENTITY_POPULATION_TYPE, ambient);
+        const uint32_t relation = inv_.call<uint32_t>(natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, ambient);
+        const bool in_combat = inv_.call<bool>(chaos_logic::kIsPedInCombat, ambient, ped);
+        const uint32_t best = inv_.call<uint32_t>(chaos_logic::kGetBestPedWeapon, ambient, false, false);
+        if (!chaos_logic::ambush_candidate(is_player, dead, population, relation, player_rel, in_combat,
+                                           !chaos_logic::weapon_is_unarmed(best))) {
+            continue;
+        }
+        if (!chaos_rt_.note(ambient.lo, ambient.hi, chaos_logic::TouchAmbush)) {
+            continue;
+        }
+        inv_.call<void>(natives::hash::SET_PED_FLEE_ATTRIBUTES, ambient, static_cast<int32_t>(0), false);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFight), true);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrAlwaysFlee), false);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, ambient,
+                        static_cast<int32_t>(chaos_logic::kAttrFleeInVehicle), false);
+        inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, ambient,
+                        static_cast<int32_t>(chaos_logic::kCombatAbilityProfessional));
+        inv_.call<void>(chaos_logic::kTaskCombatPed, ambient, ped, static_cast<int32_t>(0),
+                        static_cast<int32_t>(0), static_cast<int32_t>(plan.combat_ms),
+                        static_cast<int32_t>(0));
+        inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, ambient, true);
+        chaos_rt_.ambush_armed = true;
+        ++applied;
+    }
+}
+
+void Trainer::chaos_restore_dispatch(vise::NativeHandle ped) {
+    if (!chaos_rt_.dispatch_armed) {
+        return;
+    }
+    if (ped.valid()) {
+        inv_.call<void>(natives::hash::RESET_WANTED_LEVEL_DIFFICULTY, ped);
+    }
+    inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, true);
+    if (chaos_rt_.dispatch_incident >= 0) {
+        const int32_t incident = static_cast<int32_t>(chaos_rt_.dispatch_incident);
+        inv_.call<void>(natives::hash::SET_INCIDENT_DISPATCH_ENABLED, incident, true);
+        inv_.call<void>(natives::hash::SET_USE_DISPATCH_RESPONSE, incident, true);
+        inv_.call<void>(chaos_logic::kSetDispatchCops, incident, true);
+        if (chaos_rt_.dispatch_chase) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, incident, false);
+        }
+        if (chaos_rt_.dispatch_response) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, incident, false);
+        }
+    }
+    chaos_rt_.dispatch_armed = false;
+    chaos_rt_.applied_dispatch = 0;
+    chaos_rt_.dispatch_incident = -1;
+    chaos_rt_.dispatch_chase = false;
+    chaos_rt_.dispatch_response = false;
+    chaos_rt_.dispatch_force = false;
+    chaos_rt_.dispatch_sweep.reset();
+}
+
+void Trainer::chaos_apply_dispatch(vise::NativeHandle ped, int rate) {
+    const chaos_logic::DispatchPlan plan = chaos_logic::plan_dispatch(rate);
+    if (!plan.apply || !ped.valid()) {
+        return;
+    }
+    if (!plan.force_max) {
+        chaos_rt_.dispatch_force = false;
+    }
+    if (plan.disable) {
+        inv_.call<void>(natives::hash::RESET_WANTED_LEVEL_DIFFICULTY, ped);
+        inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, false);
+    } else {
+        inv_.call<void>(natives::hash::SET_WANTED_LEVEL_DIFFICULTY_FOR_PED, ped, plan.difficulty);
+        inv_.call<void>(natives::hash::SET_CREATE_RANDOM_COPS, true);
+    }
+    const int incident = inv_.call<int32_t>(
+        natives::hash::GET_WANTED_INCIDENT_FOR_PED, ped, static_cast<int32_t>(0), false);
+    chaos_rt_.dispatch_incident = incident;
+    if (incident >= 0) {
+        const int32_t id = static_cast<int32_t>(incident);
+        inv_.call<void>(natives::hash::SET_INCIDENT_DISPATCH_ENABLED, id, plan.dispatch);
+        inv_.call<void>(natives::hash::SET_USE_DISPATCH_RESPONSE, id, plan.dispatch);
+        inv_.call<void>(chaos_logic::kSetDispatchCops, id, plan.cops);
+        if (plan.chase) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, id, true);
+            chaos_rt_.dispatch_chase = true;
+        } else if (chaos_rt_.dispatch_chase) {
+            inv_.call<void>(natives::hash::SET_WANTED_CHASE_ENABLED, id, false);
+            chaos_rt_.dispatch_chase = false;
+        }
+        if (plan.response_flag) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, id, true);
+            chaos_rt_.dispatch_response = true;
+        } else if (chaos_rt_.dispatch_response) {
+            inv_.call<void>(natives::hash::SET_WANTED_DISPATCH_RESPONSE_FLAG, id, false);
+            chaos_rt_.dispatch_response = false;
+        }
+        if (plan.force_max && !chaos_rt_.dispatch_force) {
+            inv_.call<void>(natives::hash::SET_WANTED_FORCE_MAX_RESPONSE, id);
+            chaos_rt_.dispatch_force = true;
+        }
+    }
+    chaos_rt_.dispatch_armed = true;
+    chaos_rt_.applied_dispatch = chaos_logic::clamp_dispatch(rate);
+}
+
+void Trainer::chaos_restore_longarm(vise::NativeHandle ped) {
+    if (!chaos_rt_.longarm_applied) {
+        return;
+    }
+    if (ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        inv_.call<void>(chaos_logic::kSetPedWeaponBlocking, ped, true);
+        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagOpenDoorArmIk,
+                        chaos_rt_.saved_door_ik);
+        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagAllowEntryInterrupt,
+                        chaos_rt_.saved_entry_interrupt);
+    }
+    chaos_rt_.longarm_applied = false;
+    chaos_rt_.saved_door_ik = false;
+    chaos_rt_.saved_entry_interrupt = false;
+}
+
+void Trainer::chaos_apply_longarm(vise::NativeHandle ped, bool enabled) {
+    if (!enabled || !ped.valid()) {
+        chaos_restore_longarm(ped);
+        return;
+    }
+    uint32_t weapon = 0u;
+    const bool read = inv_.call<bool>(natives::hash::GET_CURRENT_PED_WEAPON, ped, &weapon,
+                                      static_cast<int32_t>(0), false);
+    const bool holding = read && !chaos_logic::weapon_is_unarmed(weapon) &&
+                         inv_.call<bool>(chaos_logic::kIsWeaponLongarm, weapon);
+    const chaos_logic::LongArmPlan plan = chaos_logic::plan_longarm(true, holding);
+    if (!plan.apply) {
+        chaos_restore_longarm(ped);
+        return;
+    }
+    if (!chaos_rt_.longarm_applied) {
+        chaos_rt_.saved_door_ik = inv_.call<bool>(natives::hash::GET_PED_CONFIG_FLAG, ped,
+                                                  chaos_logic::kFlagOpenDoorArmIk);
+        chaos_rt_.saved_entry_interrupt = inv_.call<bool>(
+            natives::hash::GET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagAllowEntryInterrupt);
+        chaos_rt_.longarm_applied = true;
+    }
+    inv_.call<void>(chaos_logic::kSetPedWeaponBlocking, ped, plan.weapon_blocking);
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagOpenDoorArmIk,
+                    plan.open_door_ik);
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, ped, chaos_logic::kFlagAllowEntryInterrupt,
+                    plan.allow_entry_interrupt);
+}
+
+void Trainer::apply_chaos_tick(vise::NativeHandle ped, double dt) {
+    chaos_logic::Config cfg{};
+    bool never_wanted = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cfg = chaos_logic::sanitize(chaos_);
+        never_wanted = wanted_.never_wanted;
+    }
+    const bool pins = std::any_of(chaos_gives_.begin(), chaos_gives_.end(), [](const scarlett::AsyncEntityTask& task) {
+        return scarlett::async_entity_task_pinned(task);
+    });
+    if (chaos_logic::is_idle(cfg) && !chaos_rt_.busy() && !pins) {
+        return;
+    }
+    if (!ped.valid()) {
+        return;
+    }
+
+    if (cfg.wanted_floor > 0 || chaos_rt_.wanted.latched) {
+        const bool alive = !inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ped);
+        const int current = inv_.call<int32_t>(natives::hash::GET_PLAYER_WANTED_LEVEL, ped);
+        const chaos_logic::WantedDecision decision = chaos_logic::decide_wanted(
+            cfg.wanted_floor, never_wanted, alive, current, chaos_rt_.wanted);
+        if (decision.op == chaos_logic::WantedOp::Set) {
+            inv_.call<void>(natives::hash::SET_PLAYER_WANTED_LEVEL, ped,
+                            static_cast<int32_t>(decision.level));
+        }
+    }
+
+    if (cfg.starting_wanted > 0 && !never_wanted &&
+        !inv_.call<bool>(natives::hash::IS_ENTITY_DEAD, ped)) {
+        const int current = inv_.call<int32_t>(natives::hash::GET_PLAYER_WANTED_LEVEL, ped);
+        const chaos_logic::WantedDecision decision =
+            chaos_logic::decide_starting_wanted(cfg.starting_wanted, current);
+        if (decision.op == chaos_logic::WantedOp::Set) {
+            inv_.call<void>(natives::hash::SET_PLAYER_WANTED_LEVEL, ped,
+                            static_cast<int32_t>(decision.level));
+        }
+    }
+
+    const bool cop_on = cfg.cop_scale > 0;
+    const bool cop_change = cop_on && (!chaos_rt_.cop_armed || chaos_rt_.applied_cop_scale != cfg.cop_scale);
+    const bool cop_due = cop_change || chaos_rt_.cop_sweep.step(cop_on, dt);
+    if (cop_on && cop_due) {
+        if (cop_change) {
+            chaos_rt_.cop_sweep.reset();
+        }
+        chaos_apply_cop(ped, cfg.cop_scale);
+    } else if (!cop_on && chaos_rt_.cop_armed) {
+        chaos_restore_cop(ped);
+    }
+
+    const bool dispatch_on = chaos_logic::wants_dispatch(cfg);
+    const bool dispatch_change =
+        dispatch_on && (!chaos_rt_.dispatch_armed || chaos_rt_.applied_dispatch != cfg.dispatch_rate);
+    const bool dispatch_due = dispatch_change || chaos_rt_.dispatch_sweep.step(dispatch_on, dt);
+    if (dispatch_on && dispatch_due) {
+        if (dispatch_change) {
+            chaos_rt_.dispatch_sweep.reset();
+        }
+        chaos_apply_dispatch(ped, cfg.dispatch_rate);
+    } else if (!dispatch_on && chaos_rt_.dispatch_armed) {
+        chaos_restore_dispatch(ped);
+    }
+
+    if (cfg.longarm_bypass || chaos_rt_.longarm_applied) {
+        chaos_apply_longarm(ped, cfg.longarm_bypass);
+    }
+
+    const bool drive = chaos_logic::wants_drive_scan(cfg);
+    const bool weapons = chaos_logic::wants_weapon_scan(cfg);
+    const bool arm = chaos_logic::wants_arm_scan(cfg);
+    if (!drive && chaos_rt_.drive_armed) {
+        chaos_restore_drivers();
+    }
+    if (!weapons && (chaos_rt_.weapons_armed || (pins && !arm))) {
+        chaos_restore_weapons();
+    }
+    if (!arm && (chaos_rt_.arm_armed || chaos_rt_.any_touch(chaos_logic::TouchArmed))) {
+        chaos_restore_arm();
+    }
+
+    const chaos_logic::AmbushPlan ambush = chaos_logic::plan_ambush(cfg.gang_ambush);
+    if (!ambush.apply && (chaos_rt_.ambush_armed || chaos_rt_.any_touch(chaos_logic::TouchAmbush))) {
+        chaos_restore_ambush();
+    }
+
+    const bool scan = drive || weapons || arm;
+    const bool rising = scan && !chaos_rt_.sweep_armed;
+    if (!scan) {
+        chaos_rt_.sweep_armed = false;
+        chaos_rt_.sweep.reset();
+    }
+    if (scan && (rising || chaos_rt_.sweep.step(scan, dt))) {
+        if (rising) {
+            chaos_rt_.sweep.reset();
+        }
+        chaos_rt_.sweep_armed = true;
+        if (drive) {
+            chaos_sweep_drivers(ped, cfg);
+        }
+        if (weapons) {
+            chaos_sweep_weapons(ped);
+        }
+        if (arm) {
+            chaos_sweep_arm(ped);
+        }
+    }
+
+    const bool ambush_rising = ambush.apply && !chaos_rt_.ambush_armed;
+    if (ambush.apply && (ambush_rising ||
+                         chaos_rt_.ambush_timer.step(true, ambush.interval_sec, dt))) {
+        chaos_rt_.ambush_armed = true;
+        chaos_sweep_ambush(ped, cfg.gang_ambush);
+    }
+}
+
+void Trainer::restore_world_chaos() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        chaos_ = {};
+    }
+    if (inv_.ready()) {
+        const vise::NativeHandle ped = get_player_ped();
+        chaos_restore_wanted(ped);
+        chaos_restore_cop(ped);
+        chaos_restore_dispatch(ped);
+        chaos_restore_drivers();
+        chaos_restore_weapons();
+        chaos_restore_arm();
+        chaos_restore_ambush();
+        chaos_restore_longarm(ped);
+    } else {
+        chaos_retire_gives();
+    }
+    chaos_rt_.reset();
+}
+
+bool Trainer::apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset) {
+    if (uptime_seconds_ >= next_paint_catalog_scan_ && cached_paint_catalog_.empty()) {
+        cached_paint_catalog_ = scarlett::enumerate_paint_mod_items(inv_);
+        next_paint_catalog_scan_ = uptime_seconds_ + 2.0;
+    }
+    const auto apply_slot = [&](uint32_t slot, uint8_t r, uint8_t g, uint8_t b) {
+        const auto install = [&](const std::vector<scarlett::PaintModItem>& items) {
+            uint32_t hash = 0;
+            const bool found = scarlett::find_closest_paint_mod_item(items, r, g, b, slot, hash);
+            if (!found || std::none_of(items.begin(), items.end(), [=](const auto& item) {
+                    return item.slot_hash == slot && item.mod_item_hash == hash;
+                })) {
+                return false;
+            }
+            vise::NativeCall call{};
+            call.push_handle(vehicle);
+            call.push_u32(hash);
+            call.push_bool(false);
+            return inv_.call_raw(natives::hash::SET_VEHICLE_MOD_ADD, call);
+        };
+        if (install(cached_paint_catalog_)) {
+            return true;
+        }
+        if (!handles_equal(paint_catalog_vehicle_, vehicle)) {
+            paint_catalog_vehicle_ = vehicle;
+            vehicle_paint_catalog_.clear();
+            next_vehicle_paint_scan_ = 0.0;
+        }
+        if (vehicle_paint_catalog_.empty() && uptime_seconds_ >= next_vehicle_paint_scan_) {
+            vehicle_paint_catalog_ = scarlett::enumerate_vehicle_paint_items(inv_, vehicle);
+            next_vehicle_paint_scan_ = uptime_seconds_ + 2.0;
+        }
+        return install(vehicle_paint_catalog_);
+    };
+    const bool primary = apply_slot(scarlett::kSlotPaint1, preset.primary_r, preset.primary_g, preset.primary_b);
+    const bool secondary = apply_slot(scarlett::kSlotPaint2, preset.secondary_r, preset.secondary_g, preset.secondary_b);
+    return primary || secondary;
+}
+
+void Trainer::set_hazard_lights(bool on) {
+    { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = on; }
+    enqueue([this, on]() {
+        auto& ext = *runtime_ext_;
+        const auto veh = get_player_vehicle(get_player_ped());
+        // Switching on in another vehicle, or switching off, hands the old vehicle's indicators back.
+        const vise::NativeHandle old_veh = ext.hazards_veh;
+        if (old_veh.valid() && (!on || !handles_equal(old_veh, veh))) {
+            release_hazard_lights(inv_, old_veh, hazard_keep_for(ext, old_veh));
+        }
+        ext.hazards_veh = {};
+        ext.hazard_reassert.reset();
+        if (!veh.valid()) {
+            if (on || !old_veh.valid()) notify("Not in a vehicle");
+            return;
+        }
+        if (on) {
+            apply_hazard_lights(inv_, veh);
+            ext.hazards_veh = veh;
+        } else if (!old_veh.valid()) {
+            release_hazard_lights(inv_, veh, hazard_keep_for(ext, veh));
+        }
+    });
+}
+
 void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
+    const auto veh = get_player_vehicle(ped);
+    select_garage_handling(veh);
     VehicleState vst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         vst = vehicle_;
     }
-
-    const auto veh = get_player_vehicle(ped);
 
     if (!vst.no_gravity && (prev_veh_no_grav_ || ext.no_gravity_veh.valid())) {
         if (ext.no_gravity_veh.valid() && !handles_equal(ext.no_gravity_veh, veh)) {
@@ -2766,6 +4670,39 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         }
         ext.inf_fuel_veh = {};
         prev_veh_inf_fuel_ = false;
+    }
+
+    // Auto drive to the player waypoint (TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2).
+    {
+        const bool waypoint_active = vst.auto_drive && veh.valid() &&
+                                     inv_.call<bool>(natives::hash::IS_WAYPOINT_ACTIVE);
+        auto_drive::Point wp{};
+        if (waypoint_active) {
+            const vise::Vec3 coords = inv_.call<vise::Vec3>(natives::hash::GET_WAYPOINT_COORDS);
+            wp.x = coords.x;
+            wp.y = coords.y;
+            wp.z = coords.z;
+        }
+        const auto_drive::Point last{ext.auto_drive_x, ext.auto_drive_y, ext.auto_drive_z};
+        const auto action = auto_drive::decide(
+            vst.auto_drive, veh.valid(), waypoint_active, wp, ext.auto_drive_issued, last,
+            handles_equal(ext.auto_drive_veh, veh));
+        if (action == auto_drive::Action::Issue) {
+            inv_.call<void>(natives::hash::TASK_VEHICLE_DRIVE_TO_COORD_2, veh, vise::Vec3{wp.x, wp.y, wp.z},
+                            auto_drive::kSpeedMps, auto_drive::kDrivingMode, auto_drive::kDrivingFlags,
+                            auto_drive::kStopRangeM, auto_drive::kStraightLineDistM);
+            ext.auto_drive_issued = true;
+            ext.auto_drive_veh = veh;
+            ext.auto_drive_x = wp.x;
+            ext.auto_drive_y = wp.y;
+            ext.auto_drive_z = wp.z;
+        } else if (action == auto_drive::Action::Cancel) {
+            if (ped.valid()) {
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+            }
+            ext.auto_drive_issued = false;
+            ext.auto_drive_veh = {};
+        }
     }
 
     if (!vst.burnout && (prev_veh_burnout_ || ext.burnout_veh.valid())) {
@@ -2867,7 +4804,13 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         }
     }
 
+    // Hazard Lights: keep both indicator overrides applied while the player stays in that vehicle.
+    if (ext.hazard_reassert.step(vst.hazards && veh.valid() && handles_equal(ext.hazards_veh, veh), dt)) {
+        set_hazard_indicator_overrides(inv_, veh);
+    }
+
     if (!veh.valid()) {
+        ext.handling_tracker.invalidate_on_vehicle_exit();
         last_veh_handle_ = {};
         veh_rainbow_timer_ = 0.0;
         return;
@@ -2898,7 +4841,7 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         if (veh_repair_timer_ >= 0.5) {
             veh_repair_timer_ = 0.0;
             bool any_burst = false;
-            for (int32_t tyre = 0; tyre < 6; ++tyre) {
+            for (int32_t tyre = 0; tyre < 8; ++tyre) {
                 if (inv_.call<bool>(natives::hash::IS_VEHICLE_TYRE_BURST, veh, tyre, false)) {
                     any_burst = true;
                     inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, tyre);
@@ -2918,6 +4861,8 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, veh, 1.0f);
                 inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, veh, 1.0f);
                 inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, veh, 1.0f);
+                // SET_VEHICLE_FIXED can reset vehicle physics/rig state in 1.0.2.1; re-sync handling & stance once.
+                ext.handling_tracker.invalidate_on_vehicle_exit();
             }
         }
     }
@@ -2927,10 +4872,8 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_VEHICLE_TYRES_CAN_BURST, veh, false);
     }
 
-    // Auto-clean (exterior + interior)
     if (vst.auto_clean) {
-        inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-        inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+        clean_vehicle(inv_, veh);
     }
 
     // Auto-flip upright (binary-verified 5-cell SET_VEHICLE_ON_GROUND_PROPERLY: veh, false, 0, false)
@@ -2968,13 +4911,129 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         }
     }
 
-    // Top speed multiplier (converts 1.0x..5.0x into pctDelta [-99..100] + cheat power mult)
-    if (vst.top_speed_mult > 1.01f) {
-        apply_vehicle_top_speed_mult(inv_, veh, vst.top_speed_mult);
-        ext.top_speed_veh = veh;
-    } else if (ext.top_speed_veh.valid() && handles_equal(ext.top_speed_veh, veh)) {
-        apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
-        ext.top_speed_veh = {};
+    // Vehicle Handling / Drift / Power / Top Speed / Brake Assist / Stance (1.0.2.1)
+    {
+        const EffectiveVehicleHandling eff =
+            compute_effective_vehicle_handling(vst.handling, vst.top_speed_mult);
+        const VehicleHandlingTuning& h = eff.tuning;
+        auto& stance = stance_controller_for(veh, ext.stance_ctrl);
+
+        if (ext.handling_veh.valid() && !handles_equal(ext.handling_veh, veh)) {
+            if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.handling_veh)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, ext.handling_veh, 0.0f);
+                if (ext.handling_handbrake_pulsed) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, ext.handling_veh, false);
+                }
+                if (!garage_handling_for(ext.handling_veh)) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
+                    inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, ext.handling_veh, 0.0f);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, ext.handling_veh, 1.0f);
+                }
+            }
+            if (ext.stance_ctrl.has_binding() &&
+                handles_equal(ext.stance_ctrl.bound_handle(), ext.handling_veh)) {
+                (void)ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+                ext.stance_ctrl.clear_binding();
+            }
+            ext.handling_tracker.clear_vehicle(ext.handling_veh);
+            ext.handling_veh = {};
+            ext.handling_handbrake_pulsed = false;
+        }
+
+        if (eff.active) {
+            const bool explicit_req = ext.stance_apply_requested;
+            ext.stance_apply_requested = false;
+
+            if (ext.handling_tracker.needs_base_apply(veh, eff, explicit_req)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
+                ext.handling_tracker.record_base_applied(veh, eff);
+
+                const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+            }
+            ext.top_speed_veh = veh;
+            ext.handling_veh = veh;
+
+            // Brake Strength & Brake Bias assist while braking.
+            if (eff.has_brake_assist) {
+                float brake_in = 0.0f;
+                float throttle_in = 0.0f;
+                (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
+                                      veh, static_cast<uint64_t>(kVehicleInputBrake), &brake_in);
+                (void)inv_.call<bool>(natives::hash::TRY_GET_VEHICLE_CONTROL_INPUT_VALUE,
+                                      veh, static_cast<uint64_t>(kVehicleInputThrottle), &throttle_in);
+                const float speed_mps = inv_.call<float>(natives::hash::GET_ENTITY_SPEED, veh);
+                const BrakeAssistOutput ba = compute_brake_assist(
+                    brake_in, throttle_in, speed_mps, h.brake_strength, h.brake_bias, dt);
+                if (ba.active) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, ba.brake_native_amount);
+                    if (ba.speed_scale_factor < 0.999f) {
+                        auto vel = get_entity_root_velocity(inv_, veh);
+                        if (finite_vec3(vel)) {
+                            vel.x *= ba.speed_scale_factor;
+                            vel.y *= ba.speed_scale_factor;
+                            inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, veh, vel);
+                        }
+                    }
+                    if (ba.pulse_handbrake) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, true);
+                        ext.handling_handbrake_pulsed = true;
+                    } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                        inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                        ext.handling_handbrake_pulsed = false;
+                    }
+                } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                    ext.handling_handbrake_pulsed = false;
+                }
+            } else if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                ext.handling_handbrake_pulsed = false;
+            }
+
+            // Per-instance 1.0.2.1 wheel stance (suspension height, camber, track width).
+            // Never probe the stance backend when no stance offsets are active and nothing is bound.
+            if (eff.has_stance) {
+                if (ext.handling_tracker.should_apply_stance(veh, eff, dt, explicit_req)) {
+                    const StanceApplyResult sres =
+                        stance.apply(veh, h, scarlett::vehicle_stance_backend_ops());
+                    ext.handling_tracker.record_stance_result(veh, h, sres);
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.last_stance_result = sres;
+                }
+            } else if (stance.has_binding()) {
+                const StanceApplyResult rres =
+                    stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+                ext.handling_tracker.clear_stance();
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.last_stance_result = rres;
+            }
+        } else {
+            ext.stance_apply_requested = false;
+            if (ext.handling_veh.valid() && handles_equal(ext.handling_veh, veh)) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                if (ext.handling_handbrake_pulsed && !vst.handbrake) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, veh, false);
+                }
+                ext.handling_handbrake_pulsed = false;
+                ext.handling_veh = {};
+            }
+            if (stance.has_binding()) {
+                const StanceApplyResult rres =
+                    stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.last_stance_result = rres;
+            }
+            if (ext.top_speed_veh.valid() && handles_equal(ext.top_speed_veh, veh)) {
+                apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
+                ext.top_speed_veh = {};
+            }
+            ext.handling_tracker.reset();
+        }
     }
 
     // Horn Boost ('E' / VK_E while menu is closed adds smooth forward velocity)
@@ -3014,26 +5073,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
             const auto& preset = scarlett::kVehiclePaintPresets[
                 veh_rainbow_index_ % scarlett::kVehiclePaintPresets.size()];
             veh_rainbow_index_ = (veh_rainbow_index_ + 1u) % scarlett::kVehiclePaintPresets.size();
-            {
+            if (apply_paint_preset(veh, preset)) {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.last_paint_preset_name = preset.name;
-            }
-            if (cached_paint_catalog_.empty()) {
-                cached_paint_catalog_ = scarlett::enumerate_paint_mod_items(inv_);
-            }
-            uint32_t primary_hash = 0u;
-            uint32_t secondary_hash = 0u;
-            const bool ok1 = scarlett::find_closest_paint_mod_item(
-                cached_paint_catalog_, preset.primary_r, preset.primary_g, preset.primary_b,
-                scarlett::kSlotPaint1, primary_hash);
-            const bool ok2 = scarlett::find_closest_paint_mod_item(
-                cached_paint_catalog_, preset.secondary_r, preset.secondary_g, preset.secondary_b,
-                scarlett::kSlotPaint2, secondary_hash);
-            if (ok1) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, primary_hash, false);
-            }
-            if (ok2 && secondary_hash != primary_hash) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, secondary_hash, false);
             }
         }
     } else {
@@ -3068,9 +5110,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_NITROUS_LEVEL, veh, 1.0f);
 
         if (!nitrous_.installing && !nitrous_.active) {
+            nitrous_.vehicle = veh;
             uint32_t orig_part = 0u;
             if (scarlett::read_vehicle_mod_part(veh, scarlett::kNitrousCategoryHash, orig_part)) {
-                nitrous_.vehicle = veh;
                 nitrous_.original_part = orig_part;
                 nitrous_.installing = true;
                 nitrous_.active = false;
@@ -3081,6 +5123,9 @@ void Trainer::apply_vehicle_tick(vise::NativeHandle ped, double dt) {
                     }
                     inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, scarlett::kNitrousPartHash, false);
                 }
+            } else {
+                nitrous_.original_part = scarlett::kNitrousPartHash;
+                nitrous_.active = true;
             }
         } else if (nitrous_.installing) {
             nitrous_.elapsed_sec += dt;
@@ -3156,11 +5201,32 @@ bool Trainer::raycast_from_camera_ex(vise::NativeHandle ignore_ent, float max_di
 }
 
 void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
     WeaponState wst{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         wst = weapon_;
+    }
+
+    auto& ammo = ext.ammo;
+    if (!ammo.pending.empty()) {
+        const auto current = current_weapon_key(inv_, ped);
+        const auto inventory = inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+        for (auto& job : ammo.pending) {
+            const bool active = ammo.ped == ped && job.key != 0;
+            const bool filled = active && ammo.fill(inv_, job, current, inventory);
+            if (active && !filled && --job.ticks_left > 0) continue;
+            job.ticks_left = 0;
+            if (job.report) notify(filled ? "Current weapon ammo refilled" : "Weapon refill not confirmed");
+            if (filled && ammo.report_all) ++ammo.confirmed;
+        }
+        std::erase_if(ammo.pending, [](const AmmoRefill& job) { return job.ticks_left == 0; });
+        if (ammo.pending.empty() && ammo.report_all) {
+            notify(ammo.confirmed ? "Refilled ammo for " + std::to_string(ammo.confirmed) +
+                                     (ammo.confirmed == 1 ? " weapon" : " weapons")
+                                  : "No weapon refill confirmed");
+            ammo = {};
+        }
     }
 
     // Infinite Ammo (all weapons) -> WEAPON::_SET_PED_INFINITE_AMMO_ALL
@@ -3266,6 +5332,7 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     if (special_ammo_cooldown_ > 0.0) {
         special_ammo_cooldown_ = std::max(0.0, special_ammo_cooldown_ - dt);
     }
+    cannon_shot_cooldown_sec_ = sandbox::cannon_cooldown_remaining(cannon_shot_cooldown_sec_, dt);
 
     const bool any_special = wst.teleport_gun || wst.explosion_gun || wst.airstrike_gun ||
                              wst.delete_gun || wst.vehicle_cannon || wst.launch_gun;
@@ -3285,34 +5352,31 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     vise::Vec3 aim_fwd{};
     const bool hit_ok = raycast_from_camera_ex(ignore_ent, 250.0f, impact, hit_ent, &aim_fwd);
 
-    if (wst.vehicle_cannon && scarlett::vehicle_spawner_ready()) {
-        constexpr std::array<uint64_t, 6> kCannonModels = {{
-            0x81C17FD1616D25F4ULL, // akane
-            0x4892BE1F9E76DE37ULL, // banshee
-            0x9132B1FA6B156C7CULL, // emerus
-            0xF061C09618DF81F2ULL, // comet7
-            0x96F79E5E3405B7E9ULL, // coquette4
-            0x98616824B640027AULL, // thrax
-        }};
-        const std::size_t idx = static_cast<std::size_t>(
-            std::clamp(wst.vehicle_cannon_model_idx, 0, static_cast<int>(kCannonModels.size()) - 1));
-        const uint64_t mhash = kCannonModels[idx];
+    if (wst.vehicle_cannon && sandbox::cannon_shot_allowed(cannon_shot_cooldown_sec_)) {
+        const uint64_t mhash = sandbox::vehicle_cannon_model_hash(wst.vehicle_cannon_model_idx);
         const auto ped_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
         const auto cam_pos = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_COORD);
         const auto cam_rot = inv_.call<vise::Vec3>(natives::hash::GET_GAMEPLAY_CAM_ROT, static_cast<int32_t>(2));
         if (finite_vec3(ped_pos) && finite_vec3(cam_pos) && finite_vec3(cam_rot) &&
             inv_.call<bool>(natives::hash::IS_MODEL_VALID, mhash)) {
-            const VehicleCannonLaunch pose = compute_vehicle_cannon_launch(ped_pos, cam_pos, cam_rot);
-            if (cannon_preloaded_model_ != 0u && cannon_preloaded_model_ != mhash) {
-                inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
-                cannon_preloaded_model_ = 0u;
+            float obstacle_dist = -1.0f;
+            if (hit_ok && finite_vec3(impact)) {
+                const float dx = impact.x - cam_pos.x;
+                const float dy = impact.y - cam_pos.y;
+                const float dz = impact.z - cam_pos.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (std::isfinite(dist)) {
+                    obstacle_dist = dist;
+                }
             }
-            if (cannon_preloaded_model_ != mhash) {
-                inv_.call<void>(natives::hash::REQUEST_MODEL, mhash);
-                cannon_preloaded_model_ = mhash;
-            }
+            const VehicleCannonLaunch pose =
+                compute_vehicle_cannon_launch(ped_pos, cam_pos, cam_rot, obstacle_dist);
+            sync_cannon_preloaded_model(true, wst.vehicle_cannon_model_idx);
             inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pose.spawn_pos);
-            if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle) {
+            // The shell is created by the async task. Never snapshot the vehicle pool here.
+            const bool slot_free = pending_cannon_veh_.phase == CannonVehiclePhase::Idle &&
+                                   !scarlett::async_entity_task_pinned(cannon_spawn_task_);
+            if (slot_free) {
                 pending_cannon_veh_ = {};
                 pending_cannon_veh_.phase = CannonVehiclePhase::WaitingModel;
                 pending_cannon_veh_.model_hash = mhash;
@@ -3320,12 +5384,11 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
                 pending_cannon_veh_.launch_dir = pose.launch_dir;
                 pending_cannon_veh_.spawn_heading = pose.heading_rad;
             } else {
-                // Queue latest follow-up shot instead of silently dropping it while a spawn settles.
                 queued_cannon_shot_.valid = true;
                 queued_cannon_shot_.model_hash = mhash;
                 queued_cannon_shot_.pose = pose;
             }
-            special_ammo_cooldown_ = 0.25;
+            cannon_shot_cooldown_sec_ = sandbox::kVehicleCannonShotCooldownSec;
         }
     }
 
@@ -3790,62 +5853,29 @@ float Trainer::carry_hold_distance() const noexcept {
 }
 
 void Trainer::begin_vehicle_spawn(const std::string& model_name, const std::string& display_name,
-                                  std::optional<VehiclePreset> preset) {
+                                  std::optional<VehiclePreset> preset, uint32_t factory_preset) {
     const uint64_t mhash = natives::model_hash64(model_name);
-    begin_vehicle_spawn_by_hash(mhash, model_name, display_name, std::move(preset), false);
-}
-
-void Trainer::update_addon_removal(bool request) {
-    const auto h = addon_.handle;
-    const auto result = request
-        ? addon_.request(inv_, uptime_seconds_, pending_spawn_.phase != SpawnPhase::Idle)
-        : addon_.poll(inv_, uptime_seconds_);
-    using Result = TrackedAddon::Result;
-    switch (result) {
-    case Result::NoMatch: notify("No matching add-on entity"); break;
-    case Result::Occupied: notify("Vehicle occupied"); break;
-    case Result::NotOwned: notify("Removal refused: current script does not own this add-on"); break;
-    case Result::Busy: notify("Vehicle operation pending"); break;
-    case Result::Unavailable: notify("Cannot verify add-on removal. Try again later."); break;
-    case Result::Requested: notify("Removal requested"); break;
-    case Result::Pending: break;
-    case Result::TimedOut: notify("Deletion not confirmed. Select Delete last add-on to retry."); break;
-    case Result::Confirmed:
-        remove_spawned_vehicle_blip(h);
-        if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
-        if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
-        notify("Add-on removal confirmed");
-        break;
-    }
-}
-
-bool Trainer::can_start_vehicle_spawn(bool is_addon) {
-    if (addon_.pending() || pending_spawn_.phase != SpawnPhase::Idle) {
-        notify("Vehicle operation pending");
-        return false;
-    }
-    // Recheck a timed-out request without issuing another delete. Only a new
-    // add-on would overwrite the handle we still need to verify.
-    if (is_addon && addon_.unresolved()) {
-        update_addon_removal(/*request=*/false);
-        return !addon_.unresolved();
-    }
-    return true;
+    begin_vehicle_spawn_by_hash(mhash, model_name, display_name, std::move(preset), false, factory_preset);
 }
 
 void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                           const std::string& display_name,
                                           std::optional<VehiclePreset> preset,
-                                          bool spawn_beside, std::optional<bool> addon_seat) {
+                                          bool spawn_beside, uint32_t factory_preset,
+                                          std::optional<bool> addon_seat) {
+    hover_preview_.activate(inv_, HoverPreviewKind::Vehicle);
     if (!inv_.ready()) {
         notify("Natives unavailable");
         return;
     }
-    if (!scarlett::vehicle_spawner_ready()) {
+    if (!scarlett::async_task_spawner_ready()) {
         notify("Vehicle spawner unavailable (game image not ready)");
         return;
     }
-    if (!can_start_vehicle_spawn(addon_seat.has_value())) return;
+    if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+        notify("Vehicle operation pending");
+        return;
+    }
 
     const auto ped = get_player_ped();
     if (!ped.valid()) {
@@ -3897,39 +5927,33 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
     pending_spawn_.spawn_heading = hdg_rad;
     pending_spawn_.spawn_pos = spawn_pos;
     pending_spawn_.preset_to_apply = std::move(preset);
+    pending_spawn_.factory_preset = factory_preset;
 
     inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash);
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pending_spawn_.spawn_pos);
     notify((spawn_beside ? "Cloning " : "Loading ") + display_name + "...");
 }
 
-void Trainer::delete_previous_spawn(vise::NativeHandle found, vise::NativeHandle active) {
-    const auto previous = last_spawned_veh_;
-    // Tracked add-ons can only be retired by the guarded removal action.
-    if (!previous.valid() || handles_equal(previous, addon_.handle) ||
-        handles_equal(previous, found) || handles_equal(previous, active) ||
-        !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, previous)) return;
-
-    remove_spawned_vehicle_blip(previous);
-    runtime_ext(this).clear_vehicle_refs(previous);
-    inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, previous, true, true);
-    inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, previous);
-}
-
 void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
     if (pending_spawn_.phase == SpawnPhase::Idle) {
         return;
     }
-    auto& ext = runtime_ext(this);
-    pending_spawn_.elapsed_sec += dt;
-    pending_spawn_.poll_timer_sec += dt;
+    auto& ext = *runtime_ext_;
+    if (std::isfinite(dt) && dt > 0.0) pending_spawn_.elapsed_sec += dt;
+    const double elapsed = pending_spawn_.elapsed_sec;
+    auto& timing = pending_spawn_.timing;
 
     auto abort_spawn = [&](const std::string& msg) {
+        discard_unfinished_garage_spawn();
         if (pending_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_spawn_.model_hash);
         }
         pending_spawn_ = {};
         notify(msg);
+    };
+    const auto spawn_message = [&](const char* success) {
+        return std::string(success) + pending_spawn_.display_name +
+               ((pending_spawn_.garage && pending_spawn_.garage->failed) ? " (some customization could not be restored)" : "");
     };
 
     if (!handles_equal(ped, pending_spawn_.owner_ped)) {
@@ -3937,97 +5961,120 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         return;
     }
 
-    if (pending_spawn_.elapsed_sec > 20.0) {
-        abort_spawn("Vehicle spawn timed out: " + pending_spawn_.display_name);
+    if (pending_spawn_.phase != SpawnPhase::PostProcessing && !pending_spawn_.result_vehicle.valid() && elapsed >= 20.0) {
+        const char* stage = "loading model";
+        if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult) {
+            stage = "waiting for vehicle creation";
+        } else if (pending_spawn_.waiting_for_task_token) {
+            stage = "waiting for script context";
+        }
+        abort_spawn(std::string("Vehicle spawn timed out (") + stage + "): " + pending_spawn_.display_name);
         return;
     }
-
-    if (pending_spawn_.poll_timer_sec < 0.1) {
+    if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult &&
+        pending_spawn_.result_vehicle.valid() &&
+        pending_spawn_.modkit_wait_ticks > 0) {
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_spawn_.result_vehicle)) {
+            abort_spawn(pending_spawn_.factory_preset != 0u
+                ? "Vehicle disappeared before preset could be applied"
+                : "Vehicle disappeared before setup could finish");
+            return;
+        }
+        --pending_spawn_.modkit_wait_ticks;
+        if (pending_spawn_.modkit_wait_ticks > 0) {
+            return;
+        }
+    } else if (!timing.poll(elapsed)) {
         return;
     }
-    pending_spawn_.poll_timer_sec = 0.0;
-
-    inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pending_spawn_.spawn_pos);
 
     if (pending_spawn_.phase == SpawnPhase::WaitingModel) {
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_spawn_.model_hash)) {
-            return;
-        }
-        if (!scarlett::snapshot_vehicle_pool(pending_spawn_.pool_before)) {
-            abort_spawn("Vehicle pool unavailable");
+            pending_spawn_.waiting_for_task_token = false;
+            if (timing.refresh_model(elapsed)) {
+                inv_.call<void>(natives::hash::REQUEST_MODEL, pending_spawn_.model_hash);
+            }
             return;
         }
 
-        if (pending_spawn_.addon_seat.has_value()) {
-            const auto prior=inv_.call<vise::NativeHandle>(0xC9BAE7E4AD0BA2FCULL,
-                pending_spawn_.spawn_pos,30.f,pending_spawn_.model_hash,70);
-            if (prior.valid()) {
-                abort_spawn("Same model nearby. Move to a clear area before spawning.");
-                return;
-            }
-            pending_spawn_.addon_area_clear=true;
-        }
-        uint32_t req_id = 0xFFFFFFFFu;
-        int status = -1;
-        const bool accepted = scarlett::submit_vehicle_create(
+        std::string reason;
+        if (!scarlett::submit_vehicle_create_task(
+            inv_,
             pending_spawn_.model_hash,
             pending_spawn_.spawn_pos,
             pending_spawn_.spawn_heading,
-            req_id,
-            status);
-
-        if (status == 1 && req_id == 0xFFFFFFFFu) {
-            // Queue temporarily busy; retry next poll.
-            pending_spawn_.poll_timer_sec = -0.15;
-            return;
-        }
-        if (!accepted) {
-            abort_spawn("Vehicle spawn rejected (status=" + std::to_string(status) + ")");
+            vehicle_spawn_task_, &reason)) {
+            if (reason == "holder_still_pinned" || scarlett::is_transient_task_token_reason(reason)) {
+                pending_spawn_.waiting_for_task_token = true;
+                timing.back_off(elapsed);
+                return;
+            }
+            abort_spawn("Vehicle spawn failed: " + pending_spawn_.display_name + " (" + reason + ")");
             return;
         }
 
-        pending_spawn_.request_id = req_id;
-        pending_spawn_.phase = SpawnPhase::WaitingPoolResult;
+        timing.submitted(elapsed);
+        pending_spawn_.phase = SpawnPhase::WaitingTaskResult;
         notify("Spawning " + pending_spawn_.display_name + "...");
         return;
     }
 
-    if (pending_spawn_.phase == SpawnPhase::WaitingPoolResult) {
-        vise::NativeHandle found{};
-        int match = scarlett::find_spawned_vehicle(
-            inv_, pending_spawn_.pool_before,
-            pending_spawn_.model_hash, pending_spawn_.spawn_pos, found);
+    auto cleanup_previous = [&](vise::NativeHandle active_veh_after) {
+        const auto previous = pending_spawn_.previous_vehicle;
+        if (previous.valid() &&
+            !handles_equal(previous, pending_spawn_.result_vehicle) &&
+            !handles_equal(previous, active_veh_after) &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, previous)) {
+            remove_spawned_vehicle_blip(previous);
+            tracker_strip_queue_.remove(previous);
+            ext.clear_vehicle_refs(previous);
+            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, previous, true, true);
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, previous);
+        }
+    };
 
-        // A newly streamed add-on can be visible to the native model
-        // query before the reference pool reader recognizes its archetype.
-        if (match==0 && pending_spawn_.addon_area_clear) {
-            const auto vehicle=inv_.call<vise::NativeHandle>(0xC9BAE7E4AD0BA2FCULL,
-                pending_spawn_.spawn_pos,30.f,pending_spawn_.model_hash,70);
-            if (vehicle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST,vehicle) &&
-                inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL,vehicle)==pending_spawn_.model_hash) {
-                const auto p=inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS,vehicle,true);
-                const auto t=pending_spawn_.spawn_pos;
-                if (std::hypot(p.x-t.x,p.y-t.y,p.z-t.z)<6.0f &&
-                    !inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT,vehicle,-1).valid()) {
-                    found=vehicle;
-                    match=1;
+    if (pending_spawn_.phase == SpawnPhase::WaitingTaskResult) {
+        auto found = pending_spawn_.result_vehicle;
+        if (!found.valid()) {
+            bool refused = false;
+            const int result = scarlett::poll_async_entity_task(vehicle_spawn_task_, found, refused);
+            if (result < 0) {
+                abort_spawn(std::string(refused ? "Vehicle spawn rejected: " : "Vehicle spawn failed: ") +
+                            pending_spawn_.display_name);
+                return;
+            }
+            if (result == 0) return;
+
+            bool wait_for_modkit = (pending_spawn_.factory_preset != 0u);
+            if (!wait_for_modkit) {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                const bool want_seat = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
+                wait_for_modkit = want_seat && vehicle_.remove_trackers_on_spawn;
+            }
+            if (pending_spawn_.garage || wait_for_modkit) {
+                pending_spawn_.result_vehicle = found;
+                inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
+                if (wait_for_modkit) {
+                    // GTA VI 1.0.2.1 populates default vehicle modkit/parts (including anti-theft
+                    // trackers) over the first few script ticks after pool creation. Wait 4 ticks
+                    // before applying presets or warping the player in so default parts neither
+                    // overwrite presets nor trigger a tracker ping on entry.
+                    pending_spawn_.modkit_wait_ticks = 4;
+                    return;
                 }
             }
         }
-        if (match < 0) {
-            abort_spawn("Vehicle pool changed during spawn");
-            return;
-        }
-        if (match > 1) {
-            abort_spawn("Spawned " + pending_spawn_.display_name + " (multiple nearby matches)");
-            return;
-        }
-        if (match == 0) {
-            return;
+        if (pending_spawn_.garage) {
+            if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, found)) {
+                abort_spawn("Garage vehicle disappeared during customization");
+                return;
+            }
+            if (!advance_garage_restore(found, elapsed)) return;
         }
 
         bool spawn_inside = true;
         bool unlock_spawn = true;
+        bool remove_trackers = true;
         bool delete_prev = true;
         bool spawn_upgraded = false;
         bool spawn_god = false;
@@ -4036,6 +6083,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             std::lock_guard<std::mutex> lk(state_mutex_);
             spawn_inside = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
             unlock_spawn = vehicle_.unlock_on_spawn;
+            remove_trackers = vehicle_.remove_trackers_on_spawn;
             delete_prev = !pending_spawn_.addon_seat.has_value() && vehicle_.delete_previous_spawn;
             spawn_upgraded = vehicle_.spawn_upgraded;
             spawn_god = vehicle_.spawn_godmode;
@@ -4043,18 +6091,40 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         }
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
+        if (pending_spawn_.factory_preset != 0u) {
+            vise::NativeCall preset_call{};
+            preset_call.push_handle(found);
+            preset_call.push_u32(pending_spawn_.factory_preset);
+            const bool fitted = apply_vehicle_kit(pending_spawn_.factory_preset,
+                [&](uint32_t part) { return inv_.call<bool>(natives::hash::IS_MOD_INSTALLED_ON_VEHICLE, found, part); },
+                [&]() { return inv_.call_raw(natives::hash::APPLY_VEHICLE_PRESET_BY_HASH, preset_call); },
+                [&](uint32_t part) { inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, found, part, false); });
+            if (!fitted) {
+                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, found);
+                abort_spawn("Could not apply vehicle preset: " + pending_spawn_.display_name);
+                return;
+            }
+        }
+        if (remove_trackers) {
+            (void)scarlett::remove_vehicle_trackers(inv_, found);
+            scarlett::clear_vehicle_theft_and_alarm_state(inv_, found);
+        }
         if (unlock_spawn) {
             scarlett::unlock_and_clear_hotwire(inv_, found);
         }
-        if (spawn_upgraded) {
-            repair_vehicle_full(inv_, found);
+        if (spawn_upgraded && !pending_spawn_.garage) {
+            if (pending_spawn_.factory_preset == 0u) {
+                repair_vehicle_full(inv_, found);
+            } else {
+                // SET_VEHICLE_FIXED resets vehicle presets in 1.0.2.1; top up health without wiping the preset.
+                inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_HEALTH, found, 1.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BODY_HEALTH, found, 1.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_PETROL_TANK_HEALTH, found, 1.0f);
+            }
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(6));
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, found, static_cast<int32_t>(7));
             inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, found, true);
-            inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, found, 0.0f);
-            inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, found, 0.0f);
-            inv_.call<void>(natives::hash::SET_MUD_LEVEL_FOR_VEHICLE, found, 0.0f);
-            inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, found);
+            clean_vehicle(inv_, found);
             inv_.call<void>(natives::hash::SET_VEHICLE_TYRES_CAN_BURST, found, false);
             refill_vehicle_nitrous_and_fuel(inv_, found);
         }
@@ -4071,8 +6141,7 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRES_CAN_BURST, found, false);
             }
             if (pr.clean) {
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, found, 0.0f);
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, found);
+                clean_vehicle(inv_, found);
             }
             apply_vehicle_headlights_mode(inv_, found, pr.lights_mode);
             if (pr.top_speed_mult > 1.01f) {
@@ -4097,7 +6166,8 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             last_spawned_model_ = pending_spawn_.model_name;
-            favorites_.record_recent_spawn(pending_spawn_.model_name, pending_spawn_.display_name);
+            favorites_.record_recent_spawn(pending_spawn_.model_name, pending_spawn_.display_name,
+                                           pending_spawn_.factory_preset);
         }
         save_favorites();
         if (spawn_inside) {
@@ -4112,44 +6182,72 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
             }
             inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, ped, found, static_cast<int32_t>(-1));
             inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_ON, found, true, true, false);
-            pending_spawn_.seating_sent = true;
         }
 
-        if (delete_prev) delete_previous_spawn(found, get_player_vehicle(ped));
-
+        if (delete_prev) pending_spawn_.previous_vehicle = last_spawned_veh_;
         if (pending_spawn_.addon_seat.has_value()) {
-            addon_ = {found, pending_spawn_.model_hash};
+            addon_handle_ = found;
+            addon_hash_ = pending_spawn_.model_hash;
         }
         last_spawned_veh_ = found;
+        if (remove_trackers || unlock_spawn) {
+            tracker_strip_queue_.enqueue(found, remove_trackers, unlock_spawn);
+        }
         if (tag_blip) {
             attach_spawned_vehicle_blip(found);
         }
         pending_spawn_.result_vehicle = found;
-        pending_spawn_.post_elapsed_sec = 0.0;
-
-        if (pending_spawn_.seating_sent) {
+        if (spawn_inside) {
+            // Warp is asynchronous. Only retire the old car once the new seat is confirmed.
             pending_spawn_.phase = SpawnPhase::PostProcessing;
+            timing.seating(elapsed);
         } else {
-            abort_spawn("Spawned " + pending_spawn_.display_name);
+            cleanup_previous(get_player_vehicle(ped));
+            pending_spawn_.phase = SpawnPhase::PostProcessing;
+            abort_spawn(spawn_message("Spawned "));
         }
         return;
     }
 
     if (pending_spawn_.phase == SpawnPhase::PostProcessing) {
-        pending_spawn_.post_elapsed_sec += 0.1;
         const auto cur_veh = get_player_vehicle(ped);
         if (handles_equal(cur_veh, pending_spawn_.result_vehicle)) {
-            abort_spawn("Spawned & entered " + pending_spawn_.display_name);
+            cleanup_previous(cur_veh);
+            abort_spawn(spawn_message("Spawned & entered "));
             return;
         }
-        if (pending_spawn_.post_elapsed_sec >= 2.0) {
-            abort_spawn("Spawned " + pending_spawn_.display_name);
+        if (elapsed >= timing.seat_deadline) {
+            abort_spawn(spawn_message("Spawned "));
         }
     }
 }
 
+void Trainer::advance_tracker_strip_jobs(double dt) {
+    if (!inv_.ready() || tracker_strip_queue_.empty()) {
+        return;
+    }
+    tracker_strip_queue_.tick(
+        dt,
+        [this](vise::NativeHandle veh) {
+            return veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh);
+        },
+        [this](vise::NativeHandle veh, std::size_t /*stage*/,
+               const tracker_logic::TrackerStripStageAction& action) {
+            if (action.strip_trackers) {
+                (void)scarlett::remove_vehicle_trackers(inv_, veh);
+            }
+            if (action.clear_theft_alarm) {
+                scarlett::clear_vehicle_theft_and_alarm_state(inv_, veh);
+            }
+            if (action.reassert_unlock) {
+                scarlett::unlock_and_clear_hotwire(inv_, veh);
+            }
+        });
+}
+
 void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                                    const std::string& display_name, uint32_t ammo_qty) {
+    hover_preview_.activate(inv_, HoverPreviewKind::Weapon);
     if (!inv_.ready() || !ped.valid() || weapon_key == 0u) {
         notify("Player or natives unavailable");
         return;
@@ -4159,20 +6257,45 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         return;
     }
 
+    if (pending_weapon_.active || !release_pending_weapon()) {
+        notify("Weapon request already pending");
+        return;
+    }
+
     const bool owned = inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON,
                                        ped, weapon_key, static_cast<int32_t>(0), false);
     if (owned) {
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, weapon_key, true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-        notify("Equipped " + display_name);
+        runtime_ext_->ammo.request(ped, weapon_key);
+        notify((weapon_key == kCoilShocker ? "Equip requested for " : "Equipped ") + display_name);
         return;
     }
 
-    if (pending_weapon_.active) {
-        notify("Weapon request already pending");
+    scarlett::AsyncEntityTask give_task{};
+    std::string give_reason;
+    if (scarlett::submit_give_item_task_ex(
+            inv_, ped, weapon_key, 1, scarlett::GiveItemFit::SwapRemove, give_task, &give_reason)) {
+        pending_weapon_ = {};
+        pending_weapon_.active = true;
+        pending_weapon_.owner_ped = ped;
+        pending_weapon_.weapon_key = weapon_key;
+        pending_weapon_.display_name = display_name;
+        pending_weapon_.use_give_task = true;
+        pending_weapon_.give_task = give_task;
+        notify("Acquiring " + display_name + "...");
         return;
     }
+    if (scarlett::is_transient_task_token_reason(give_reason)) {
+        pending_weapon_.active = true;
+        pending_weapon_.owner_ped = ped;
+        pending_weapon_.weapon_key = weapon_key;
+        pending_weapon_.display_name = display_name;
+        pending_weapon_.awaiting_give_submit = true;
+        notify("Acquiring " + display_name + "...");
+        return;
+    }
+
     if (!scarlett::weapon_acquire_ready()) {
         notify("Weapon inventory bridge unavailable");
         return;
@@ -4182,7 +6305,6 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         return;
     }
 
-    pending_weapon_ = {};
     pending_weapon_.active = true;
     pending_weapon_.owner_ped = ped;
     pending_weapon_.weapon_key = weapon_key;
@@ -4190,6 +6312,48 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
     pending_weapon_.already_owned = false;
     pending_weapon_.elapsed_sec = 0.0;
     notify("Acquiring " + display_name + "...");
+}
+
+bool Trainer::release_pending_weapon() {
+    if (!scarlett::retire_async_entity_task(pending_weapon_.give_task)) {
+        return false;
+    }
+    pending_weapon_ = {};
+    return true;
+}
+
+void Trainer::park_live_async_tasks() noexcept {
+    (void)scarlett::retire_async_entity_task(vehicle_spawn_task_);
+    (void)scarlett::retire_async_entity_task(cannon_spawn_task_);
+    (void)scarlett::retire_async_entity_task(pending_weapon_.give_task);
+    (void)scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_wardrobe_op_.give_task);
+}
+
+void Trainer::defer_outfit_collection_release(uint32_t handle) {
+    enqueue_deferred_outfit_collection(deferred_outfit_collections_, handle, [this](uint32_t ready) {
+        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
+}
+
+void Trainer::poll_deferred_outfit_collections(double dt) {
+    if (!inv_.ready()) {
+        return;
+    }
+    vise_menu::poll_deferred_outfit_collections(deferred_outfit_collections_, dt, [this](uint32_t ready) {
+        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
+}
+
+void Trainer::flush_deferred_outfit_collections() {
+    if (!inv_.ready()) {
+        return;
+    }
+    vise_menu::flush_deferred_outfit_collections(deferred_outfit_collections_, [this](uint32_t ready) {
+        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
 }
 
 void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
@@ -4202,11 +6366,44 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
     pending_weapon_.elapsed_sec += dt;
 
     if (!handles_equal(ped, pending_weapon_.owner_ped)) {
-        pending_weapon_ = {};
+        if (!release_pending_weapon()) {
+            return;
+        }
         pending_weapon_kit_queue_.clear();
         pending_kit_name_.clear();
         pending_kit_granted_ = 0;
         return;
+    }
+
+    if (pending_weapon_.awaiting_give_submit) {
+        scarlett::AsyncEntityTask give_task{};
+        std::string give_reason;
+        if (scarlett::submit_give_item_task_ex(
+                inv_, ped, pending_weapon_.weapon_key, 1,
+                scarlett::GiveItemFit::SwapRemove, give_task, &give_reason)) {
+            pending_weapon_.awaiting_give_submit = false;
+            pending_weapon_.use_give_task = true;
+            pending_weapon_.give_task = give_task;
+        } else if (scarlett::is_transient_task_token_reason(give_reason) &&
+                   pending_weapon_.elapsed_sec < 4.0) {
+            return;
+        } else if (scarlett::weapon_acquire_ready() &&
+                   scarlett::submit_weapon_acquire(ped, pending_weapon_.weapon_key, 120u)) {
+            pending_weapon_.awaiting_give_submit = false;
+            pending_weapon_.use_give_task = false;
+        } else {
+            const std::string name = pending_weapon_.display_name;
+            const bool quiet = pending_weapon_.quiet_toast;
+            if (!release_pending_weapon()) {
+                return;
+            }
+            if (!quiet) {
+                notify("Inventory rejected " + name);
+            } else {
+                advance_weapon_kit_queue(ped);
+            }
+            return;
+        }
     }
 
     if (pending_weapon_.use_give_task && pending_weapon_.give_task.active) {
@@ -4216,7 +6413,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
         if (poll_rc < 0 && refused) {
             const std::string name = pending_weapon_.display_name;
             const bool quiet = pending_weapon_.quiet_toast;
-            pending_weapon_ = {};
+            if (!release_pending_weapon()) {
+                return;
+            }
             if (quiet) {
                 advance_weapon_kit_queue(ped);
             } else {
@@ -4231,28 +6430,20 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
                        inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON,
                                        ped, pending_weapon_.weapon_key);
     if (owned) {
-        const uint32_t ammo_type = inv_.call<uint32_t>(
-            natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON, ped, pending_weapon_.weapon_key);
-        if (ammo_type != 0u) {
-            int32_t max_ammo = 0;
-            (void)inv_.call<bool>(natives::hash::GET_MAX_AMMO, ped, &max_ammo, pending_weapon_.weapon_key);
-            if (max_ammo <= 0) {
-                max_ammo = 9999;
-            }
-            inv_.call<void>(natives::hash::SET_PED_AMMO_BY_TYPE, ped, ammo_type, max_ammo, static_cast<uint32_t>(0));
-        }
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, pending_weapon_.weapon_key, true,
                         static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
+        runtime_ext_->ammo.request(ped, pending_weapon_.weapon_key);
         const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
-        pending_weapon_ = {};
+        if (!release_pending_weapon()) {
+            return;
+        }
         if (quiet) {
             ++pending_kit_granted_;
             advance_weapon_kit_queue(ped);
         } else {
-            notify("Acquired & equipped " + name);
+            notify(name == "Coil Shocker" ? "Acquired Coil Shocker. Equip requested." : "Acquired & equipped " + name);
         }
         return;
     }
@@ -4260,7 +6451,9 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
     if (pending_weapon_.elapsed_sec >= 4.0) {
         const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
-        pending_weapon_ = {};
+        if (!release_pending_weapon()) {
+            return;
+        }
         if (quiet) {
             advance_weapon_kit_queue(ped);
         } else {
@@ -4307,7 +6500,10 @@ void Trainer::begin_weapon_loadout_preset(vise::NativeHandle ped, std::size_t pr
     }
 
     const auto& preset = kWeaponLoadoutPresets[preset_index];
-    pending_weapon_ = {};
+    if (!release_pending_weapon()) {
+        notify("Weapon request already pending");
+        return;
+    }
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = preset.name;
     pending_kit_granted_ = 0;
@@ -4419,7 +6615,10 @@ void Trainer::apply_saved_weapon_loadout(vise::NativeHandle ped) {
         return QueuedWeaponAcquire{key, "Weapon", 120u};
     };
 
-    pending_weapon_ = {};
+    if (!release_pending_weapon()) {
+        notify("Weapon request already pending");
+        return;
+    }
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = "Saved Loadout";
     pending_kit_granted_ = 0;
@@ -4448,7 +6647,7 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
     }
 
     while (!pending_weapon_kit_queue_.empty()) {
-        if (pending_weapon_.active) {
+        if (pending_weapon_.active || !release_pending_weapon()) {
             return;
         }
         const QueuedWeaponAcquire item = pending_weapon_kit_queue_.front();
@@ -4462,20 +6661,10 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
         const bool owned = inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON,
                                            ped, item.weapon_key, static_cast<int32_t>(0), false);
         if (owned) {
-            const uint32_t ammo_type = inv_.call<uint32_t>(
-                natives::hash::GET_PED_AMMO_TYPE_FROM_WEAPON, ped, item.weapon_key);
-            if (ammo_type != 0u) {
-                int32_t max_ammo = 0;
-                (void)inv_.call<bool>(natives::hash::GET_MAX_AMMO, ped, &max_ammo, item.weapon_key);
-                if (max_ammo <= 0) {
-                    max_ammo = 9999;
-                }
-                inv_.call<void>(natives::hash::SET_PED_AMMO_BY_TYPE, ped, ammo_type, max_ammo, static_cast<uint32_t>(0));
-            }
             inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                             ped, item.weapon_key, true,
                             static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-            inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
+            runtime_ext_->ammo.request(ped, item.weapon_key);
             ++pending_kit_granted_;
             continue;
         }
@@ -4483,8 +6672,9 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
         // Prefer 1.0.2.1 VI_GIVE_ITEM_TO_PED_ASYNC with GiveItemFit::SwapRemove (MIT credit: ACDevkit/Kerosene)
         // so full carry slots replace cleanly without dropping weapons on the ground; fall back to Scarlett tx bridge.
         scarlett::AsyncEntityTask give_task{};
+        std::string give_reason;
         if (scarlett::submit_give_item_task_ex(
-                inv_, ped, item.weapon_key, 1, scarlett::GiveItemFit::SwapRemove, give_task, nullptr)) {
+                inv_, ped, item.weapon_key, 1, scarlett::GiveItemFit::SwapRemove, give_task, &give_reason)) {
             pending_weapon_ = {};
             pending_weapon_.active = true;
             pending_weapon_.owner_ped = ped;
@@ -4494,6 +6684,17 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
             pending_weapon_.quiet_toast = true;
             pending_weapon_.use_give_task = true;
             pending_weapon_.give_task = give_task;
+            pending_weapon_.elapsed_sec = 0.0;
+            return;
+        }
+        if (scarlett::is_transient_task_token_reason(give_reason)) {
+            pending_weapon_ = {};
+            pending_weapon_.active = true;
+            pending_weapon_.owner_ped = ped;
+            pending_weapon_.weapon_key = item.weapon_key;
+            pending_weapon_.display_name = item.display_name;
+            pending_weapon_.quiet_toast = true;
+            pending_weapon_.awaiting_give_submit = true;
             pending_weapon_.elapsed_sec = 0.0;
             return;
         }
@@ -4532,37 +6733,17 @@ void Trainer::refill_all_weapon_ammo(vise::NativeHandle ped) {
         return;
     }
 
-    uint32_t orig_weapon = 0u;
-    const bool had_current = inv_.call<bool>(natives::hash::GET_CURRENT_PED_WEAPON,
-                                             ped, &orig_weapon, static_cast<int32_t>(0), false);
-    inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-
-    int refilled_count = 0;
+    const auto current = current_weapon_key(inv_, ped);
+    auto& ammo = runtime_ext_->ammo;
+    ammo.request(ped, current);
+    ammo.report_all = true;
+    ammo.confirmed = 0;
     for (const auto& entry : kWeaponCatalog) {
-        if (entry.default_ammo <= 1u) {
-            continue;
+        if (entry.default_ammo <= 1u || entry.key == current) continue;
+        if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ped, entry.key, 0, false) ||
+            inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON, ped, entry.key)) {
+            ammo.request(ped, entry.key);
         }
-        if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON,
-                            ped, entry.key, static_cast<int32_t>(0), false)) {
-            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
-                            ped, entry.key, true,
-                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-            inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-            ++refilled_count;
-        }
-    }
-
-    if (had_current && orig_weapon != 0u) {
-        inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
-                        ped, orig_weapon, true,
-                        static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-    }
-
-    if (refilled_count > 0) {
-        notify("Refilled ammo for " + std::to_string(refilled_count) + " weapons");
-    } else {
-        notify("All carried weapon ammo refilled");
     }
 }
 
@@ -4654,6 +6835,7 @@ void Trainer::teleport_entity_safe(vise::NativeHandle ped, vise::Vec3 pos, float
 
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, pos);
     inv_.call<void>(natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF, target, pos, heading, false, false, 0.0f);
+    inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
     if (prev_noclip_) {
         noclip_pos_ = pos;
         noclip_has_pos_ = true;
@@ -4691,6 +6873,11 @@ void Trainer::begin_ground_sweep_teleport(vise::NativeHandle ped, float x, float
             pending_tp_.target_entity.valid() &&
             !handles_equal(pending_tp_.target_entity, target) &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_tp_.target_entity)) {
+            if (handles_equal(pending_tp_.target_entity, pending_tp_.owner_ped)) {
+                const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+                (void)scarlett::clear_ped_script_lock(
+                    pending_tp_.target_entity, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+            }
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, pending_tp_.target_entity, false);
         }
     } else if (finite_vec3(cur)) {
@@ -4720,8 +6907,16 @@ void Trainer::begin_ground_sweep_teleport(vise::NativeHandle ped, float x, float
     pending_tp_.target_entity = target;
     pending_tp_.label = label;
 
-    inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target, true);
-    pending_tp_.froze_entity = true;
+    bool noclip_on = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        noclip_on = self_.noclip;
+    }
+    const bool skip_ped_freeze = noclip_on && handles_equal(target, ped);
+    if (!skip_ped_freeze) {
+        inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target, true);
+        pending_tp_.froze_entity = true;
+    }
 
     const vise::Vec3 focus_pos{x, y, std::max(fallback_z, 50.0f)};
     inv_.call<void>(natives::hash::SET_FOCUS_POS_AND_VEL, focus_pos, vise::Vec3{0.0f, 0.0f, 0.0f});
@@ -4778,6 +6973,11 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
         if (pending_tp_.froze_entity && !noclip_active &&
             pending_tp_.target_entity.valid() &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_tp_.target_entity)) {
+            if (handles_equal(pending_tp_.target_entity, pending_tp_.owner_ped)) {
+                const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+                (void)scarlett::clear_ped_script_lock(
+                    pending_tp_.target_entity, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+            }
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, pending_tp_.target_entity, false);
         }
         pending_tp_ = {};
@@ -4803,6 +7003,7 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
         const vise::Vec3 fallback{pending_tp_.target_x, pending_tp_.target_y, pending_tp_.fallback_z};
         inv_.call<void>(natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF,
                         target, fallback, pending_tp_.target_heading, false, false, 0.0f);
+        inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
         if (prev_noclip_) {
             noclip_pos_ = fallback;
             noclip_has_pos_ = true;
@@ -4813,6 +7014,10 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
 
     const vise::Vec3 probe{pending_tp_.target_x, pending_tp_.target_y, 1000.0f};
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, probe);
+    if (pending_tp_.need_ground) {
+        inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD,
+                        vise::Vec3{pending_tp_.target_x, pending_tp_.target_y, 25.0f});
+    }
 
     if (pending_tp_.load_scene_started && !pending_tp_.load_scene_ready) {
         if (inv_.call<bool>(natives::hash::IS_LOAD_SCENE_LOADED)) {
@@ -4830,9 +7035,40 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
         float gz = 0.0f;
         if (!inv_.call<bool>(natives::hash::GET_GROUND_Z_AND_NORMAL, probe, &gz, &normal) ||
             !std::isfinite(gz) || gz < -150.0f) {
+            // If initial high focus hasn't streamed low terrain yet, pull streaming focus
+            // down through ground-level bands (40m -> 8m -> 140m) so flat Leonida tiles load.
+            if (pending_tp_.elapsed_sec >= 1.2) {
+                static constexpr float kSweepHeights[3] = {40.0f, 8.0f, 140.0f};
+                const int band = static_cast<int>(pending_tp_.elapsed_sec / 1.5) % 3;
+                const vise::Vec3 low_focus{pending_tp_.target_x, pending_tp_.target_y, kSweepHeights[band]};
+                inv_.call<void>(natives::hash::SET_FOCUS_POS_AND_VEL, low_focus, vise::Vec3{0.0f, 0.0f, 0.0f});
+                inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, low_focus);
+            }
             return;
         }
-        ground_z = gz + (handles_equal(target, ped) ? 0.6f : 1.2f);
+        // Check water surface above ground so teleporting over rivers/canals/ocean never lands on the seabed.
+        float surface_z = gz;
+        bool on_water = false;
+        const float water_refs[2] = {gz + 3.0f, std::max(gz, 0.0f) + 40.0f};
+        for (const float ref_z : water_refs) {
+            alignas(16) float water_buf[4]{};
+            if (inv_.call<bool>(natives::hash::GET_WATER_HEIGHT_NO_WAVES,
+                                vise::Vec3{pending_tp_.target_x, pending_tp_.target_y, ref_z},
+                                water_buf)) {
+                const float w = water_buf[0];
+                if (std::isfinite(w) && w > gz + 0.3f && w < gz + 80.0f && w > -20.0f && w < 300.0f) {
+                    surface_z = w;
+                    on_water = true;
+                    break;
+                }
+            }
+        }
+        if (!on_water && gz < -0.5f) {
+            surface_z = 0.0f;
+            on_water = true;
+        }
+        const float lift = handles_equal(target, ped) ? (on_water ? 0.5f : 0.6f) : 1.2f;
+        ground_z = surface_z + lift;
     }
 
     const vise::Vec3 land{pending_tp_.target_x, pending_tp_.target_y, ground_z};
@@ -4846,6 +7082,7 @@ void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
 
     inv_.call<void>(natives::hash::SET_ENTITY_COORDS_HEADING_NO_OFF,
                     target, land, pending_tp_.target_heading, false, false, 0.0f);
+    inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, target, vise::Vec3{0.0f, 0.0f, 0.0f});
     if (prev_noclip_) {
         noclip_pos_ = land;
         noclip_has_pos_ = true;
@@ -4997,7 +7234,7 @@ std::string Trainer::format_telemetry_snapshot_line() const {
                   std::clamp(d.wanted_level, 0, kMaxWantedStars),
                   radio.c_str(),
                   d.active_luau_scripts,
-                  kLuauActiveScriptLimit);
+                  d.active_luau_limit);
     return line;
 }
 
@@ -5086,24 +7323,45 @@ void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHan
         inv_.call<void>(natives::hash::SET_PED_CAN_TELEPORT_TO_LEADER, guard_ped, group, true);
     }
 
-    // Match player's live relationship group (no hardcoded GTA V strings needed).
+    // Match player's live relationship group AND override the ped's default group
+    // (otherwise COP/SWAT peds revert to their default law group when a crime triggers!).
     const uint32_t player_rel = inv_.call<uint32_t>(
         natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, player_ped);
     if (player_rel != 0u) {
+        inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_DEFAULT, guard_ped, player_rel);
         inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_HASH, guard_ped, player_rel);
     }
 
-    // Verified 1.0.2.1 ePedScriptConfigFlags (replaces removed SET_PED_NEVER_LEAVES_GROUP).
+    // Verified 1.0.2.1 ePedScriptConfigFlags (replaces removed SET_PED_NEVER_LEAVES_GROUP)
+    // plus law/friendly-fire guards so SWAT/police bodyguards never turn on you during crimes.
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
+                    natives::ped_config_flag::DONT_INFLUENCE_WANTED_LEVEL, true);
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
+                    natives::ped_config_flag::CAN_ATTACK_FRIENDLY, false);
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
+                    natives::ped_config_flag::DONT_ENTER_VEHICLES_IN_PLAYERS_GROUP, false);
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
+                    natives::ped_config_flag::LAW_WILL_ONLY_ATTACK_IF_WANTED, false);
+    inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
+                    natives::ped_config_flag::DISABLE_EXPLOSION_REACTIONS, true);
     inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
                     natives::ped_config_flag::NEVER_LEAVES_GROUP, true);
     inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
                     natives::ped_config_flag::KEEP_RELATIONSHIP_GROUP_AFTER_CLEANUP, true);
     inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, guard_ped, true);
+    inv_.call<void>(natives::hash::SET_PED_FLEE_ATTRIBUTES, guard_ped, static_cast<int32_t>(0), false);
 
     // Verified 1.0.2.1 combat attributes, ability & accuracy (100 auto-sets PerfectAccuracy).
+    // Also explicitly clear AlwaysFlee (8) & FleeWhilstInVehicle (65) and disable entry/bullet
+    // panic reactions (36, 38, 42) so bodyguards never flee when you carjack or start a fight.
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(6), true);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(7), true);
+    inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(8), false);
+    inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(36), true);
+    inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(38), true);
+    inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(42), true);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(43), true);
+    inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(65), false);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(107), true);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, guard_ped, static_cast<int32_t>(2));
     inv_.call<void>(natives::hash::SET_PED_ACCURACY, guard_ped, static_cast<int32_t>(100));
@@ -5118,7 +7376,6 @@ void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHan
 }
 
 void Trainer::apply_bodyguards_tick(vise::NativeHandle ped) {
-    (void)ped;
     if (bodyguards_.empty()) {
         bodyguard_count_cached_.store(0u, std::memory_order_release);
         return;
@@ -5129,23 +7386,55 @@ void Trainer::apply_bodyguards_tick(vise::NativeHandle ped) {
         std::lock_guard<std::mutex> lk(state_mutex_);
         bg_god = bodyguard_cfg_.god_mode;
     }
-    if (bg_god) {
-        for (const auto& bg : bodyguards_) {
+    const uint32_t player_rel = ped.valid()
+        ? inv_.call<uint32_t>(natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, ped)
+        : 0u;
+    for (const auto& bg : bodyguards_) {
+        if (bg_god) {
             inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, bg.handle, true);
+        }
+        if (player_rel != 0u) {
+            inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_DEFAULT, bg.handle, player_rel);
+            inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_HASH, bg.handle, player_rel);
+            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, bg.handle,
+                            natives::ped_config_flag::CAN_ATTACK_FRIENDLY, false);
+        }
+        if (inv_.call<bool>(natives::hash::IS_PED_FLEEING, bg.handle)) {
+            inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, bg.handle, false, false);
         }
     }
 }
 
 void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
+    if (!entity_guid_callable(ped) || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        return;
+    }
     int speedo_mode = 0;
     bool noclip_active = false;
     std::size_t active_luau = 0u;
+    std::size_t active_luau_limit = kLuauActiveScriptLimit;
+    SaveWarning protection_warning = SaveWarning::none;
+    double warning_remaining = 0.0;
+    SaveWarningMode warning_mode = SaveWarningMode::Temporary;
+    bool freecam_on = false;
+    bool hide_game_hud = false;
+    bool photo_hud_hidden = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         speedo_mode = vehicle_.speedometer_mode;
         noclip_active = self_.noclip;
         active_luau = luau_snapshot_loaded_ ? luau_snapshot_.active_count : 0u;
+        active_luau_limit = luau_snapshot_loaded_ ? luau_snapshot_.active_script_limit : kLuauActiveScriptLimit;
+        protection_warning = save_warning_;
+        warning_remaining = save_warning_banner_.remaining_sec();
+        warning_mode = settings_.save_warning_mode;
+        freecam_on = camera_.freecam;
+        hide_game_hud = misc_.hide_hud;
+        photo_hud_hidden = freecam_photo_hid_hud_;
     }
+    const bool photo_clean = freecam_photo_hud_hides_save_warning(freecam_on, hide_game_hud, photo_hud_hidden);
+    const SaveWarningBannerView save_banner = resolve_save_warning_banner(
+        protection_warning, warning_mode, warning_remaining, photo_clean);
 
     const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
     const auto veh = get_player_vehicle(ped);
@@ -5183,6 +7472,9 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     uint32_t crossing_hash = 0u;
     bool on_road = false;
     float road_speed_mph = -1.0f;
+    int64_t wallet_cash = -1;
+    int64_t bank_cash = -1;
+    int64_t stash_cash = -1;
     {
         std::lock_guard<std::mutex> hlk(hud_mutex_);
         clock_h = hud_.clock_hour;
@@ -5200,14 +7492,26 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
         crossing_hash = diag_.crossing_hash;
         on_road = diag_.on_road;
         road_speed_mph = diag_.road_speed_limit_mph;
+        wallet_cash = diag_.wallet_cash;
+        bank_cash = diag_.bank_cash;
+        stash_cash = diag_.stash_cash;
     }
 
     const std::string zone_name = classify_leonida_region(pos.x, pos.y);
     const bool veh_changed = !handles_equal(veh, diag_last_veh_);
-    diag_last_veh_ = veh;
+    const bool menu_open_now = menu_open_.load(std::memory_order_acquire);
+    const bool menu_just_opened = menu_open_now && !prev_hud_menu_open_;
+    prev_hud_menu_open_ = menu_open_now;
+    const bool refresh_diag = should_refresh_menu_diagnostics(menu_open_now);
 
-    hud_clock_timer_ += 1.0;
-    const bool slow_refresh = (hud_clock_timer_ >= 15.0);
+    if (menu_just_opened) {
+        hud_clock_timer_ = 15.0;
+    } else {
+        hud_clock_timer_ = std::min(hud_clock_timer_ + 1.0, 15.0);
+    }
+    const bool refresh_due = hud_clock_timer_ >= 15.0;
+    const bool can_refresh = (refresh_due || veh_changed) && gameplay_ped_ready(inv_, ped);
+    const bool slow_refresh = refresh_due && can_refresh;
     if (slow_refresh) {
         hud_clock_timer_ = 0.0;
         clock_h = inv_.call<int32_t>(natives::hash::GET_CLOCK_HOURS);
@@ -5218,6 +7522,10 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
             natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0));
         radio_hash = inv_.call<uint32_t>(natives::hash::GET_PLAYER_RADIO_STATION_HASH);
         protag_name = scarlett::protagonist_name_from_hash(char_hash);
+        // VISE::_ADD_CASH with delta 0 only reads the balance (one inventory lookup, no HUD write).
+        wallet_cash = add_cash_native(inv_, scarlett::CashBucket::Wallet, 0);
+        bank_cash = add_cash_native(inv_, scarlett::CashBucket::Bank, 0);
+        stash_cash = add_cash_native(inv_, scarlett::CashBucket::Stash, 0);
 
         // Binary-verified 1.0.2.1 PATH:: street/road telemetry.
         street_hash = 0u;
@@ -5237,11 +7545,9 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
                 road_speed_mph = raw_mph;
             }
         }
-        bool protag_changed = false;
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             if (char_hash != 0u && char_hash != cached_protagonist_hash_) {
-                protag_changed = true;
                 wardrobe_inventory_loaded_ = false;
                 wardrobe_owned_map_.clear();
                 wardrobe_is_male_ = (char_hash != scarlett::kPersCharLucia);
@@ -5252,22 +7558,19 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
             wardrobe_state_.equipped_outfit_hash =
                 inv_.call<uint32_t>(natives::hash::GET_EQUIPPED_OUTFIT_FOR_PED, ped);
         }
-        if (protag_changed &&
-            (char_hash == scarlett::kPersCharJason || char_hash == scarlett::kPersCharLucia)) {
-            scarlett::PlayerWardrobeState refreshed{};
-            if (scarlett::load_player_wardrobe(inv_, ped, refreshed, -1)) {
-                sync_player_wardrobe_cache(refreshed);
-            }
-        }
+        // Wardrobe inventory is walked only when that menu is opened.
+        // A protagonist change used to scan up to 8,192 children on this tick.
     }
 
     if (!in_veh) {
+        diag_last_veh_ = {};
         veh_model_hash = 0u;
         veh_display.clear();
         engine_pct = 0.0f;
         fuel_pct = -1.0f;
         plate_text.clear();
-    } else if (slow_refresh || veh_changed) {
+    } else if (can_refresh) {
+        diag_last_veh_ = veh;
         veh_model_hash = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, veh);
         veh_display = lookup_vehicle_display_name(veh_model_hash);
         const float raw_eng = inv_.call<float>(natives::hash::GET_VEHICLE_ENGINE_HEALTH, veh);
@@ -5280,14 +7583,19 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
         } else {
             fuel_pct = -1.0f;
         }
-        std::string live_plate;
-        if (scarlett::read_vehicle_plate_text(veh, live_plate)) {
-            plate_text = std::move(live_plate);
+        if (refresh_diag) {
+            std::string live_plate;
+            if (scarlett::read_vehicle_plate_text(veh, live_plate)) {
+                plate_text = std::move(live_plate);
+            } else if (veh_changed) {
+                plate_text.clear();
+            }
         } else if (veh_changed) {
             plate_text.clear();
         }
     }
 
+    const PerfProfilerSnapshot perf_snap = perf_profiler_.snapshot();
     std::lock_guard<std::mutex> hlk(hud_mutex_);
     hud_.show_speedometer = (speedo_mode != 0);
     hud_.use_mph = (speedo_mode == 2);
@@ -5304,10 +7612,17 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     hud_.noclip_active = noclip_active;
     hud_.freecam_active = (freecam_handle_ >= 0 && freecam_has_state_);
     hud_.natives_ready = true;
+    hud_.fps = static_cast<float>(perf_snap.game_fps);
+    hud_.tick_last_ms = static_cast<float>(perf_snap.total().last_ms);
+    hud_.tick_avg_ms = static_cast<float>(perf_snap.total().avg_ms);
+    hud_.tick_max_ms = static_cast<float>(perf_snap.total().max_ms);
+    hud_.tick_hz = static_cast<float>(perf_snap.tick_hz);
     hud_.protagonist_name = protag_name;
     hud_.zone_name = zone_name;
     hud_.street_hash = street_hash;
     hud_.on_road = on_road;
+    hud_.save_warning = save_banner.warning;
+    hud_.save_warning_opacity_sec = save_banner.opacity_sec;
 
     diag_.natives_ready = true;
     diag_.protagonist_hash = char_hash;
@@ -5327,11 +7642,15 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
     diag_.wanted_level = wanted_lvl;
     diag_.radio_station_hash = radio_hash;
     diag_.active_luau_scripts = active_luau;
+    diag_.active_luau_limit = active_luau_limit;
     diag_.zone_name = zone_name;
     diag_.street_hash = street_hash;
     diag_.crossing_hash = crossing_hash;
     diag_.on_road = on_road;
     diag_.road_speed_limit_mph = road_speed_mph;
+    diag_.wallet_cash = wallet_cash;
+    diag_.bank_cash = bank_cash;
+    diag_.stash_cash = stash_cash;
 }
 
 void Trainer::try_swap_protagonist_path_a(uint32_t target_perschar_hash) {
@@ -5403,9 +7722,16 @@ void Trainer::try_swap_protagonist_path_a(uint32_t target_perschar_hash) {
         return;
     }
 
-    // Record pre-swap position & heading BEFORE switching so the player can safely
-    // teleport back via the explicit multi-tick ground-sweep action if the partner
-    // was inside a locked interior.
+    if (pending_protag_bring_.phase == ProtagBringPhase::PreSwapBring &&
+        pending_protag_bring_.target_perschar_hash == target_perschar_hash) {
+        return;
+    }
+
+    // Record pre-swap position & heading BEFORE switching, plus target_ped's current
+    // coordinates so if Jason/Lucia is parked across the map (e.g. inside a locked
+    // safehouse like Starlet Motel), we pull target_ped to the player's current spot
+    // BEFORE calling CHANGE_PLAYER_TO_PED — avoiding any Starlet Motel flash or
+    // multi-second "Loading terrain..." screen.
     bool captured_pre_swap = false;
     vise::Vec3 pre_swap_pos{};
     float pre_swap_hdg = 0.0f;
@@ -5419,7 +7745,76 @@ void Trainer::try_swap_protagonist_path_a(uint32_t target_perschar_hash) {
             captured_pre_swap = true;
         }
     }
+    const auto target_cur_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, target_ped, true);
 
+    bool need_pre_bring = false;
+    if (captured_pre_swap) {
+        if (!finite_vec3(target_cur_pos)) {
+            need_pre_bring = true;
+        } else {
+            const float dx = target_cur_pos.x - pre_swap_pos.x;
+            const float dy = target_cur_pos.y - pre_swap_pos.y;
+            const float dz = target_cur_pos.z - pre_swap_pos.z;
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist > 10.0f) {
+                need_pre_bring = true;
+            }
+        }
+    }
+
+    if (need_pre_bring) {
+        const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+        (void)scarlett::clear_ped_script_lock(target_ped, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+        (void)scarlett::clear_ped_script_lock(target_ped, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
+        inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target_ped, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, target_ped, true, true, false);
+        inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, target_ped, false, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_COORDS_NO_OFFSET,
+                        target_ped,
+                        vise::Vec3{pre_swap_pos.x, pre_swap_pos.y, pre_swap_pos.z + 0.05f},
+                        false, false, false, 0.0f);
+        inv_.call<void>(natives::hash::SET_ENTITY_HEADING, target_ped, pre_swap_hdg);
+
+        const auto after_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, target_ped, true);
+        char log_buf[256]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "[vise-menu] pre-swap bring %s: from=(%.1f,%.1f,%.1f) target=(%.1f,%.1f,%.1f) now=(%.1f,%.1f,%.1f)",
+                      target_name.c_str(),
+                      target_cur_pos.x, target_cur_pos.y, target_cur_pos.z,
+                      pre_swap_pos.x, pre_swap_pos.y, pre_swap_pos.z,
+                      after_pos.x, after_pos.y, after_pos.z);
+        log(VISE_LOG_INFO, log_buf);
+
+        pending_protag_bring_ = {};
+        pending_protag_bring_.phase = ProtagBringPhase::PreSwapBring;
+        pending_protag_bring_.wait_ticks = 3;
+        pending_protag_bring_.ticks_elapsed = 0;
+        pending_protag_bring_.target_ped = target_ped;
+        pending_protag_bring_.target_perschar_hash = target_perschar_hash;
+        pending_protag_bring_.target_pos = pre_swap_pos;
+        pending_protag_bring_.target_heading = pre_swap_hdg;
+        pending_protag_bring_.captured_pre_swap = captured_pre_swap;
+        pending_protag_bring_.target_name = target_name;
+        return;
+    }
+
+    (void)execute_protagonist_swap(
+        target_ped,
+        target_perschar_hash,
+        target_name,
+        captured_pre_swap,
+        pre_swap_pos,
+        pre_swap_hdg,
+        false);
+}
+
+bool Trainer::execute_protagonist_swap(vise::NativeHandle target_ped,
+                                       uint32_t target_perschar_hash,
+                                       const std::string& target_name,
+                                       bool captured_pre_swap,
+                                       const vise::Vec3& pre_swap_pos,
+                                       float pre_swap_hdg,
+                                       bool arm_post_verify) {
     // Exact 5-arg (6-cell) ABI for PLAYER::_CHANGE_PLAYER_TO_PED (0x0AB768C90340657C):
     //   +0x00 playerIndex=0, +0x08..+0x10 Ped (16B), +0x18 bKeepTasks=0, +0x20 p3=0, +0x28 p4=0.
     // Note: do NOT call CLEAR_PED_TASKS_IMMEDIATELY or SET_ENTITY_COORDS_NO_OFFSET
@@ -5428,43 +7823,230 @@ void Trainer::try_swap_protagonist_path_a(uint32_t target_perschar_hash) {
     const bool swapped = inv_.call<bool>(
         natives::hash::CHANGE_PLAYER_TO_PED,
         static_cast<int32_t>(0), target_ped, false, false, false);
-    if (swapped) {
-        if (!original_protagonist_hidden_) {
-            original_protagonist_ped_ = {};
-            original_protagonist_model_hash_ = 0u;
-            original_protagonist_perschar_hash_ = 0u;
-        }
-        {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            cached_protagonist_hash_ = target_perschar_hash;
-            wardrobe_inventory_loaded_ = false;
-            wardrobe_owned_map_.clear();
-            wardrobe_is_male_ = (target_perschar_hash != scarlett::kPersCharLucia);
-            if (captured_pre_swap) {
-                last_pre_swap_pos_ = pre_swap_pos;
-                last_pre_swap_hdg_ = pre_swap_hdg;
-                has_pre_swap_spot_ = true;
-            }
-        }
-        {
-            std::lock_guard<std::mutex> hlk(hud_mutex_);
-            hud_.protagonist_name = target_name;
-        }
-        refresh_player_wardrobe(true);
-        notify("Switched protagonist to " + target_name);
-    } else {
+    if (!swapped) {
+        pending_protag_bring_ = {};
         notify("Protagonist switch to " + target_name + " declined by game");
+        return false;
+    }
+
+    if (!original_protagonist_hidden_) {
+        original_protagonist_ped_ = {};
+        original_protagonist_model_hash_ = 0u;
+        original_protagonist_perschar_hash_ = 0u;
+    }
+    pending_live_dress_cleanup_ = {};
+
+    if (arm_post_verify && captured_pre_swap) {
+        pending_protag_bring_ = {};
+        pending_protag_bring_.phase = ProtagBringPhase::PostSwapVerify;
+        pending_protag_bring_.wait_ticks = 4;
+        pending_protag_bring_.ticks_elapsed = 0;
+        pending_protag_bring_.target_ped = target_ped;
+        pending_protag_bring_.target_perschar_hash = target_perschar_hash;
+        pending_protag_bring_.target_pos = pre_swap_pos;
+        pending_protag_bring_.target_heading = pre_swap_hdg;
+        pending_protag_bring_.captured_pre_swap = true;
+        pending_protag_bring_.target_name = target_name;
+    } else {
+        pending_protag_bring_ = {};
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cached_protagonist_hash_ = target_perschar_hash;
+        wardrobe_inventory_loaded_ = false;
+        wardrobe_owned_map_.clear();
+        wardrobe_is_male_ = (target_perschar_hash != scarlett::kPersCharLucia);
+        if (captured_pre_swap) {
+            last_pre_swap_pos_ = pre_swap_pos;
+            last_pre_swap_hdg_ = pre_swap_hdg;
+            has_pre_swap_spot_ = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> hlk(hud_mutex_);
+        hud_.protagonist_name = target_name;
+    }
+    notify("Switched protagonist to " + target_name);
+    return true;
+}
+
+void Trainer::advance_protag_bring(vise::NativeHandle ped) {
+    if (pending_protag_bring_.phase == ProtagBringPhase::Idle) {
+        return;
+    }
+    if (!inv_.ready()) {
+        pending_protag_bring_ = {};
+        return;
+    }
+
+    if (pending_protag_bring_.phase == ProtagBringPhase::PreSwapBring) {
+        const auto target_ped = pending_protag_bring_.target_ped;
+        if (!target_ped.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target_ped)) {
+            const std::string name = pending_protag_bring_.target_name;
+            pending_protag_bring_ = {};
+            notify("Protagonist switch aborted (" + name + " unavailable)");
+            return;
+        }
+
+        ++pending_protag_bring_.ticks_elapsed;
+        const vise::Vec3 want_pos = pending_protag_bring_.target_pos;
+        const float want_hdg = pending_protag_bring_.target_heading;
+        const auto cur_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, target_ped, true);
+        float dist = 99999.0f;
+        if (finite_vec3(cur_pos)) {
+            const float dx = cur_pos.x - want_pos.x;
+            const float dy = cur_pos.y - want_pos.y;
+            const float dz = cur_pos.z - want_pos.z;
+            dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        if (dist > 10.0f) {
+            if (pending_protag_bring_.ticks_elapsed <= 12) {
+                if ((pending_protag_bring_.ticks_elapsed % 2) == 0) {
+                    const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+                    (void)scarlett::clear_ped_script_lock(target_ped, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+                    (void)scarlett::clear_ped_script_lock(target_ped, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
+                    inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, target_ped, false);
+                    inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, target_ped, true, true, false);
+                    inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, target_ped, false, false);
+                    inv_.call<void>(natives::hash::SET_ENTITY_COORDS_NO_OFFSET,
+                                    target_ped,
+                                    vise::Vec3{want_pos.x, want_pos.y, want_pos.z + 0.05f},
+                                    false, false, false, 0.0f);
+                    inv_.call<void>(natives::hash::SET_ENTITY_HEADING, target_ped, want_hdg);
+                }
+                pending_protag_bring_.wait_ticks = 2;
+                return;
+            }
+            // Fallback: background script kept target_ped locked remotely; swap and recover right after.
+            log(VISE_LOG_INFO, "[vise-menu] pre-swap bring could not pull target before swap; using post-swap recovery");
+            const uint32_t hash = pending_protag_bring_.target_perschar_hash;
+            const std::string name = pending_protag_bring_.target_name;
+            const bool captured = pending_protag_bring_.captured_pre_swap;
+            pending_protag_bring_ = {};
+            (void)execute_protagonist_swap(target_ped, hash, name, captured, want_pos, want_hdg, true);
+            return;
+        }
+
+        if (pending_protag_bring_.wait_ticks > 0) {
+            --pending_protag_bring_.wait_ticks;
+            return;
+        }
+
+        if (!inv_.call<bool>(natives::hash::IS_PROTAGONIST_PED_READY_FOR_SWITCH, target_ped) &&
+            pending_protag_bring_.ticks_elapsed < 20) {
+            return;
+        }
+
+        const uint32_t hash = pending_protag_bring_.target_perschar_hash;
+        const std::string name = pending_protag_bring_.target_name;
+        const bool captured = pending_protag_bring_.captured_pre_swap;
+        pending_protag_bring_ = {};
+        (void)execute_protagonist_swap(target_ped, hash, name, captured, want_pos, want_hdg, true);
+        return;
+    }
+
+    if (pending_protag_bring_.phase == ProtagBringPhase::PostSwapVerify) {
+        if (!ped.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+            pending_protag_bring_ = {};
+            return;
+        }
+        if (pending_protag_bring_.wait_ticks > 0) {
+            --pending_protag_bring_.wait_ticks;
+            return;
+        }
+
+        const vise::Vec3 pos = pending_protag_bring_.target_pos;
+        const float hdg = pending_protag_bring_.target_heading;
+        const std::string name = pending_protag_bring_.target_name;
+        pending_protag_bring_ = {};
+
+        const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+        (void)scarlett::clear_ped_script_lock(ped, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+        (void)scarlett::clear_ped_script_lock(ped, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
+        inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, ped, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, ped, true, true, false);
+
+        const auto cur_pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+        float dist = 99999.0f;
+        if (finite_vec3(cur_pos)) {
+            const float dx = cur_pos.x - pos.x;
+            const float dy = cur_pos.y - pos.y;
+            const float dz = cur_pos.z - pos.z;
+            dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        if (dist > 15.0f) {
+            inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+            // pre_swap_pos.z is already exact ground height — skip slow sky ground sweep.
+            begin_ground_sweep_teleport(ped, pos.x, pos.y, name + " (your location)", pos.z, false, hdg);
+        }
+    }
+}
+
+void Trainer::advance_live_dress_cleanup(vise::NativeHandle ped) {
+    if (!pending_live_dress_cleanup_.active) {
+        return;
+    }
+    if (!inv_.ready() || !ped.valid() ||
+        !handles_equal(ped, pending_live_dress_cleanup_.expected_ped) ||
+        !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        pending_live_dress_cleanup_ = {};
+        return;
+    }
+    if (pending_live_dress_cleanup_.wait_ticks > 0) {
+        --pending_live_dress_cleanup_.wait_ticks;
+        return;
+    }
+    const uint32_t item_hash = pending_live_dress_cleanup_.item_hash;
+    const std::vector<uint32_t> other_cats = std::move(pending_live_dress_cleanup_.other_cats);
+    pending_live_dress_cleanup_ = {};
+
+    if (!other_cats.empty()) {
+        std::string rm_reason;
+        (void)scarlett::remove_ped_metaped_categories(
+            inv_, ped, other_cats.data(), other_cats.size(), &rm_reason);
+        if (item_hash != 0u) {
+            std::string dress_reason;
+            uint32_t fill_rc = 0u;
+            const bool ok = scarlett::dress_ped_live_items(
+                inv_, ped, &item_hash, 1u, &dress_reason, &fill_rc);
+            char log_buf[192]{};
+            std::snprintf(log_buf, sizeof(log_buf),
+                          "[wardrobe] live dress phase2: item=0x%08X rm_other=%zu ok=%d fill_rc=0x%X reason=%s",
+                          item_hash, other_cats.size(), ok ? 1 : 0, fill_rc,
+                          dress_reason.empty() ? "-" : dress_reason.c_str());
+            log(VISE_LOG_INFO, log_buf);
+        }
     }
 }
 
 HudState Trainer::hud_snapshot() const {
     std::lock_guard<std::mutex> lk(hud_mutex_);
-    return hud_;
+    auto snapshot = hud_;
+    if (script_tick_count_.load(std::memory_order_acquire) == 0) {
+        snapshot.script_tick_status = ScriptTickStatus::Waiting;
+    } else {
+        const auto age = std::chrono::steady_clock::now() -
+                         last_script_tick_.load(std::memory_order_relaxed);
+        const double age_sec = std::chrono::duration<double>(age).count();
+        if (age_sec > 2.0) {
+            snapshot.script_tick_status = ScriptTickStatus::Stalled;
+            snapshot.fps = 0.0f;
+        } else if (age_sec > 0.65 && snapshot.fps > 0.0f) {
+            snapshot.fps = std::min(snapshot.fps, static_cast<float>(1.0 / age_sec));
+        }
+    }
+    return snapshot;
 }
 
 LiveDiagnosticsSnapshot Trainer::diagnostics_snapshot() const {
     std::lock_guard<std::mutex> lk(hud_mutex_);
-    return diag_;
+    LiveDiagnosticsSnapshot snap = diag_;
+    snap.active_gamepad_kind = active_gamepad_kind_;
+    snap.active_gamepad_backend = active_gamepad_backend_;
+    snap.active_gamepad_name = active_gamepad_name_;
+    return snap;
 }
 
 void Trainer::trigger_quick_waypoint() {
@@ -5593,6 +8175,7 @@ void Trainer::trigger_quick_heal_and_repair() {
         const auto veh = get_player_vehicle(ped);
         if (veh.valid()) {
             repair_vehicle_full(inv_, veh);
+            runtime_ext_->handling_tracker.clear_vehicle(veh);
             notify("Healed, Armor refilled & Vehicle repaired");
         } else {
             notify("Health & 6-Zone Armor refilled");
@@ -5815,9 +8398,9 @@ void Trainer::apply_blips_tick() {
     }
 
     for (auto it = spawned_vehicle_blips_.begin(); it != spawned_vehicle_blips_.end(); ) {
-        // Preserve the marker when the host cannot answer this tick.
-        if (!it->vehicle.valid() ||
-            natives::query_entity_bool(inv_, natives::hash::DOES_ENTITY_EXIST, it->vehicle) == false) {
+        const bool veh_alive = it->vehicle.valid() &&
+                               inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, it->vehicle);
+        if (!veh_alive) {
             natives::remove_blip_safe(inv_, it->blip);
             it = spawned_vehicle_blips_.erase(it);
         } else {
@@ -5843,6 +8426,272 @@ void Trainer::set_quick_hotkeys(const QuickHotkeyBindings& bindings) {
         quick_hotkeys_ = clean;
     }
     maybe_auto_save_profile();
+}
+
+// ---------------------------------------------------------------------------
+// Row key bindings (issue #219)
+// ---------------------------------------------------------------------------
+
+RowKeyBindingSet Trainer::row_key_bindings() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return row_bindings_;
+}
+
+std::uint64_t Trainer::row_key_bindings_revision() const noexcept {
+    return row_bindings_rev_.load(std::memory_order_acquire);
+}
+
+void Trainer::on_row_key_bindings_changed() {
+    row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
+    maybe_auto_save_profile();
+}
+
+void Trainer::set_row_key_bindings_enabled(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        row_bindings_.enabled = enabled;
+    }
+    on_row_key_bindings_changed();
+}
+
+RowBindCheck Trainer::bind_row_key(const std::string& row_id, const std::string& label, const KeyChord& chord) {
+    RowBindCheck check{};
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        RowBindingConflictContext ctx{};
+        ctx.menu_toggle_vks = menu_toggle_keys(settings_.toggle_vk, menu_kerosene_coexists());
+        ctx.quick_hotkey_vks = {quick_hotkeys_.noclip_vk, quick_hotkeys_.freecam_vk,
+                                quick_hotkeys_.waypoint_tp_vk, quick_hotkeys_.heal_vk,
+                                quick_hotkeys_.firstperson_vk};
+        check = check_row_binding(chord, row_id, row_bindings_.items, ctx);
+        if (check.verdict != RowBindVerdict::Refuse) {
+            const std::size_t idx = find_row_binding(row_bindings_.items, row_id);
+            if (idx < row_bindings_.items.size()) {
+                row_bindings_.items[idx].chord = chord;
+                row_bindings_.items[idx].label = sanitize_row_binding_label(label);
+            } else {
+                RowKeyBinding b{};
+                b.row_id = row_id;
+                b.chord = chord;
+                b.label = sanitize_row_binding_label(label);
+                row_bindings_.items.push_back(std::move(b));
+            }
+            row_bindings_ = sanitize_row_key_bindings(std::move(row_bindings_));
+        }
+        enabled = row_bindings_.enabled;
+    }
+    if (check.verdict == RowBindVerdict::Refuse) {
+        notify("Not bound: " + check.reason);
+        return check;
+    }
+    on_row_key_bindings_changed();
+    std::string msg = format_key_chord(chord) + " -> " + tr(label);
+    if (check.verdict == RowBindVerdict::Warn) {
+        msg += " (" + check.reason + ")";
+    }
+    if (!enabled) {
+        msg += " - turn on Settings > Key Bindings";
+    }
+    notify(std::move(msg));
+    return check;
+}
+
+bool Trainer::clear_row_key_binding(const std::string& row_id) {
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        const std::size_t idx = find_row_binding(row_bindings_.items, row_id);
+        if (idx < row_bindings_.items.size()) {
+            row_bindings_.items.erase(row_bindings_.items.begin() + static_cast<std::ptrdiff_t>(idx));
+            removed = true;
+        }
+    }
+    if (removed) {
+        on_row_key_bindings_changed();
+    }
+    return removed;
+}
+
+void Trainer::cycle_row_key_binding_condition(const std::string& row_id) {
+    BindCondition next = BindCondition::Always;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        const std::size_t idx = find_row_binding(row_bindings_.items, row_id);
+        if (idx < row_bindings_.items.size()) {
+            next = next_bind_condition(row_bindings_.items[idx].condition);
+            row_bindings_.items[idx].condition = next;
+            found = true;
+        }
+    }
+    if (found) {
+        on_row_key_bindings_changed();
+        notify(std::string("When: ") + bind_condition_label(next));
+    }
+}
+
+void Trainer::clear_all_row_key_bindings() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        row_bindings_.items.clear();
+    }
+    on_row_key_bindings_changed();
+}
+
+std::vector<bool> Trainer::row_bindings_availability(const std::vector<RowKeyBinding>& items) {
+    constexpr auto kMaxAge = std::chrono::seconds(3);
+    constexpr std::size_t kStalePagesPerCall = 1u;
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::string> pages;
+    {
+        std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+        for (auto it = row_binding_avail_.begin(); it != row_binding_avail_.end();) {
+            if (find_row_binding(items, it->first) >= items.size()) {
+                it = row_binding_avail_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        pages = row_availability_pages_to_check(items, row_binding_avail_, now, kMaxAge, kStalePagesPerCall);
+    }
+    // Build each page outside the lock (builders may take their own locks), once
+    // for all the bindings on it.
+    for (const std::string& page_id : pages) {
+        std::unordered_set<std::string> present;
+        if (page_id == "settings_key_bindings") {
+            // This page lists the bindings themselves; building it here would recurse.
+            for (const auto& b : items) {
+                if (row_id_page(b.row_id) == page_id) {
+                    present.insert(b.row_id);
+                }
+            }
+        } else {
+            try {
+                MenuPage page = build_page(page_id);
+                assign_menu_row_ids(page, page_id);
+                if (page.bindable) {
+                    for (const auto& row : page.rows) {
+                        if (!row.id.empty() && is_row_kind_bindable(row.kind)) {
+                            present.insert(row.id);
+                        }
+                    }
+                }
+            } catch (...) {
+                present.clear();
+            }
+        }
+        std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+        for (const auto& b : items) {
+            if (row_id_page(b.row_id) == page_id) {
+                row_binding_avail_[b.row_id] = RowAvailabilityEntry{present.count(b.row_id) != 0u, now};
+            }
+        }
+    }
+    std::vector<bool> out;
+    out.reserve(items.size());
+    std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+    for (const auto& b : items) {
+        const auto it = row_binding_avail_.find(b.row_id);
+        out.push_back(it != row_binding_avail_.end() && it->second.available);
+    }
+    return out;
+}
+
+MenuPage Trainer::build_settings_key_bindings_page() {
+    const RowKeyBindingSet set = row_key_bindings();
+    const QuickHotkeyBindings hk = quick_hotkeys();
+    const auto toggle_keys = menu_toggle_keys(menu_settings().toggle_vk, menu_kerosene_coexists());
+
+    MenuPage p{};
+    p.id = "settings_key_bindings";
+    p.subtitle = "KEY BINDINGS";
+
+    p.rows.push_back(make_toggle("Enable Key Bindings",
+        "Master switch (default Off). Bound keys never fire while the menu, a search or a text prompt "
+        "is open, or while the game window is not focused. One press runs the row once.",
+        set.enabled,
+        [this](bool v) {
+            set_row_key_bindings_enabled(v);
+            notify(v ? "Key Bindings ON" : "Key Bindings OFF");
+        }));
+
+    p.rows.push_back(make_action("How to Bind a Row",
+        "Highlight any action or toggle row and press Ctrl+K, then press a key or Ctrl/Alt/Shift + key. "
+        "Esc cancels; Delete removes that row's binding. A bound key does what Enter does on the row "
+        "(toggles flip, sliders apply their value, choices step to the next option). "
+        "Submenus, text prompts and search rows cannot be bound.",
+        [this]() { notify("Highlight a row, press Ctrl+K, then press a key"); }));
+
+    p.rows.push_back(make_section("BOUND ROWS"));
+    if (set.items.empty()) {
+        p.rows.push_back(make_action("No Key Bindings Yet",
+            "Highlight a row anywhere in the menu and press Ctrl+K to bind it.", {}));
+        return p;
+    }
+
+    const std::vector<bool> availability = row_bindings_availability(set.items);
+    for (std::size_t bi = 0u; bi < set.items.size(); ++bi) {
+        const RowKeyBinding& b = set.items[bi];
+        const bool available = bi < availability.size() && availability[bi];
+        const bool clashes =
+            std::find(toggle_keys.begin(), toggle_keys.end(), b.chord.vk) != toggle_keys.end() ||
+            b.chord.vk == hk.noclip_vk || b.chord.vk == hk.freecam_vk || b.chord.vk == hk.waypoint_tp_vk ||
+            b.chord.vk == hk.heal_vk || b.chord.vk == hk.firstperson_vk;
+
+        std::string right = format_key_chord(b.chord);
+        if (b.condition == BindCondition::OnFoot) {
+            right += " | Foot";
+        } else if (b.condition == BindCondition::InVehicle) {
+            right += " | Vehicle";
+        }
+        if (!available) {
+            right += " | N/A";
+        }
+
+        std::string desc;
+        if (!available) {
+            desc += "Unavailable: this row is not on its page right now. The binding is kept and works again "
+                    "if the row comes back. ";
+        }
+        if (clashes) {
+            desc += "Conflict: this key is now also the menu key or a Quick Hotkey. ";
+        }
+        desc += std::string("When: ") + bind_condition_label(b.condition) +
+                ". Enter cycles Always / On foot only / In a vehicle only. "
+                "Secondary (F7, X / Square) removes this binding. Row id: " + b.row_id;
+
+        MenuRow row = make_action(b.label.empty() ? b.row_id : b.label, std::move(desc),
+            [this, id = b.row_id]() { cycle_row_key_binding_condition(id); },
+            std::move(right));
+        row.on_secondary = [this, id = b.row_id, label = b.label]() {
+            if (clear_row_key_binding(id)) {
+                notify("Key binding removed: " + tr(label.empty() ? id : label));
+            }
+        };
+        p.rows.push_back(std::move(row));
+    }
+
+    p.rows.push_back(make_section("MANAGE"));
+    p.rows.push_back(make_action("Remove All Key Bindings",
+        "Removes every row key binding. Press twice within 3 seconds to confirm.",
+        [this]() {
+            const auto now = std::chrono::steady_clock::now();
+            bool confirmed = false;
+            {
+                std::lock_guard<std::mutex> lk(row_binding_avail_mutex_);
+                confirmed = now < row_bindings_clear_armed_until_;
+                row_bindings_clear_armed_until_ = confirmed ? std::chrono::steady_clock::time_point{}
+                                                            : now + std::chrono::seconds(3);
+            }
+            if (confirmed) {
+                clear_all_row_key_bindings();
+                notify("All key bindings removed");
+            } else {
+                notify("Press again to remove all key bindings");
+            }
+        }));
+    return p;
 }
 
 void Trainer::poll_quick_hotkeys_with_state(bool foreground,
@@ -5953,8 +8802,312 @@ void Trainer::poll_quick_hotkeys() {
 }
 
 void Trainer::set_menu_input_state(bool menu_open, bool search_active) noexcept {
-    menu_open_.store(menu_open, std::memory_order_release);
+    const bool was_open = menu_open_.exchange(menu_open, std::memory_order_acq_rel);
     menu_search_active_.store(search_active, std::memory_order_release);
+    // A bound row can pause with the menu already closed. Only an actual
+    // close releases it. Retry a transient write failure on overlay frames.
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if ((was_open && !menu_open) || game_pause_.resume_pending()) {
+        (void)game_pause_.set(false);
+    }
+}
+
+bool Trainer::game_paused() const noexcept {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return game_pause_.active();
+}
+
+void Trainer::resume_game() noexcept {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    (void)game_pause_.set(false);
+}
+
+void Trainer::set_open_menu_page(std::string_view page_id) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if (open_menu_page_ == page_id) {
+        return;
+    }
+    open_menu_page_.assign(page_id.begin(), page_id.end());
+}
+
+void Trainer::set_hover_preview_selection(HoverPreviewSelection selection) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    hover_preview_selection_ = selection;
+}
+
+void Trainer::note_dev_state_requested() noexcept {
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                           std::chrono::duration<double>(kDevStateDemandWindowSec));
+    dev_state_requested_until_ns_.store(until.time_since_epoch().count(), std::memory_order_release);
+}
+
+std::string Trainer::dev_state_json() const {
+    auto append_escaped = [](std::string& dst, std::string_view sv) {
+        dst.push_back('"');
+        for (const unsigned char c : sv) {
+            if (c == '"' || c == '\\') {
+                dst.push_back('\\');
+                dst.push_back(static_cast<char>(c));
+            } else if (c < 0x20u) {
+                char hex[8]{};
+                std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+                dst += hex;
+            } else {
+                dst.push_back(static_cast<char>(c));
+            }
+        }
+        dst.push_back('"');
+    };
+    auto kind_name = [](HoverPreviewKind k) -> const char* {
+        switch (k) {
+        case HoverPreviewKind::Vehicle: return "vehicle";
+        case HoverPreviewKind::Weapon: return "weapon";
+        case HoverPreviewKind::Wardrobe: return "wardrobe";
+        default: return "none";
+        }
+    };
+
+    auto append_bool = [](std::string& dst, bool v) {
+        dst += (v ? "true" : "false");
+    };
+    auto append_f2 = [](std::string& dst, double v) {
+        char buf[32]{};
+        const double safe = std::isfinite(v) ? v : 0.0;
+        std::snprintf(buf, sizeof(buf), "%.2f", safe);
+        dst += buf;
+    };
+    auto append_f3 = [](std::string& dst, double v) {
+        char buf[32]{};
+        const double safe = std::isfinite(v) ? v : 0.0;
+        std::snprintf(buf, sizeof(buf), "%.3f", safe);
+        dst += buf;
+    };
+
+    const bool open = menu_open_.load(std::memory_order_acquire);
+    const bool search_active = menu_search_active_.load(std::memory_order_acquire);
+    const uint64_t ticks = script_tick_count_.load(std::memory_order_relaxed);
+    std::string page_id;
+    bool live_previews = false;
+    SelfState self_st{};
+    CameraState cam_st{};
+    VehicleState veh_st{};
+    WeaponState weap_st{};
+    WorldState world_st{};
+    PopulationState pop_st{};
+    sandbox::SandboxConfig sbx_st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        page_id = open_menu_page_;
+        live_previews = settings_.live_hover_previews;
+        self_st = self_;
+        cam_st = camera_;
+        veh_st = vehicle_;
+        weap_st = weapon_;
+        world_st = world_;
+        pop_st = pop_;
+        sbx_st = sandbox_cfg_;
+    }
+    const PerfProfilerSnapshot perf = perf_profiler_.snapshot();
+    const std::vector<const char*> active_toys = sandbox::active_toggle_names(sbx_st);
+    DevStateSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> dlk(dev_state_mutex_);
+        snap = dev_state_snapshot_;
+    }
+
+    char hex_buf[32]{};
+    std::string out;
+    out.reserve(2048u);
+    out += "{\"ok\":true,\"menu_open\":";
+    append_bool(out, open);
+    out += ",\"search_active\":";
+    append_bool(out, search_active);
+    out += ",\"current_page\":";
+    append_escaped(out, page_id);
+    out += ",\"live_hover_previews\":";
+    append_bool(out, live_previews);
+    out += ",\"script_ticks\":" + std::to_string(ticks);
+    out += ",\"perf\":{\"tick_hz\":";
+    append_f2(out, perf.tick_hz);
+    out += ",\"game_fps\":";
+    append_f2(out, perf.game_fps);
+    out += ",\"sections\":{";
+    for (std::size_t i = 0u; i < static_cast<std::size_t>(PerfSection::Count); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        const auto& sec = perf.sections[i];
+        append_escaped(out, perf_section_json_key(static_cast<PerfSection>(i)));
+        out += ":{\"last_ms\":";
+        append_f3(out, sec.last_ms);
+        out += ",\"avg_ms\":";
+        append_f3(out, sec.avg_ms);
+        out += ",\"max_ms\":";
+        append_f3(out, sec.max_ms);
+        out.push_back('}');
+    }
+    out += "}},\"toggles\":{\"self\":{\"god_mode\":";
+    append_bool(out, self_st.god_mode);
+    out += ",\"infinite_health\":";
+    append_bool(out, self_st.infinite_health);
+    out += ",\"infinite_stamina\":";
+    append_bool(out, self_st.infinite_stamina);
+    out += ",\"fast_run_mult\":";
+    append_f2(out, static_cast<double>(self_st.fast_run_mult));
+    out += ",\"super_jump\":";
+    append_bool(out, self_st.super_jump);
+    out += ",\"noclip\":";
+    append_bool(out, self_st.noclip);
+    out += ",\"invisible\":";
+    append_bool(out, self_st.invisible);
+    out += ",\"no_ragdoll\":";
+    append_bool(out, self_st.no_ragdoll);
+    out += ",\"low_gravity\":";
+    append_bool(out, self_st.low_gravity);
+    out += ",\"sprint_indoors\":";
+    append_bool(out, self_st.sprint_indoors);
+    out += ",\"no_restricted_areas\":";
+    append_bool(out, self_st.no_restricted_areas);
+    out += "},\"camera\":{\"freecam\":";
+    append_bool(out, cam_st.freecam);
+    out += ",\"first_person\":";
+    append_bool(out, cam_st.first_person);
+    out += "},\"vehicle\":{\"god_mode\":";
+    append_bool(out, veh_st.god_mode);
+    out += ",\"auto_repair\":";
+    append_bool(out, veh_st.auto_repair);
+    out += ",\"seatbelt\":";
+    append_bool(out, veh_st.seatbelt);
+    out += ",\"horn_boost\":";
+    append_bool(out, veh_st.horn_boost);
+    out += ",\"rainbow_paint\":";
+    append_bool(out, veh_st.rainbow_paint);
+    out += ",\"no_gravity\":";
+    append_bool(out, veh_st.no_gravity);
+    out += ",\"infinite_nitrous\":";
+    append_bool(out, veh_st.infinite_nitrous);
+    out += ",\"auto_drive\":";
+    append_bool(out, veh_st.auto_drive);
+    out += "},\"weapon\":{\"infinite_ammo\":";
+    append_bool(out, weap_st.infinite_ammo);
+    out += ",\"no_reload\":";
+    append_bool(out, weap_st.no_reload);
+    out += ",\"explosive_ammo\":";
+    append_bool(out, weap_st.explosive_ammo);
+    out += ",\"fire_ammo\":";
+    append_bool(out, weap_st.fire_ammo);
+    out += ",\"one_hit_kill\":";
+    append_bool(out, weap_st.one_hit_kill);
+    out += ",\"vehicle_cannon\":";
+    append_bool(out, weap_st.vehicle_cannon);
+    out += ",\"delete_gun\":";
+    append_bool(out, weap_st.delete_gun);
+    out += ",\"launch_gun\":";
+    append_bool(out, weap_st.launch_gun);
+    out += ",\"teleport_gun\":";
+    append_bool(out, weap_st.teleport_gun);
+    out += ",\"explosion_gun\":";
+    append_bool(out, weap_st.explosion_gun);
+    out += ",\"airstrike_gun\":";
+    append_bool(out, weap_st.airstrike_gun);
+    out += "},\"world\":{\"ghost_town\":";
+    append_bool(out, pop_st.ghost_town);
+    out += ",\"keep_area_clear\":";
+    append_bool(out, pop_st.keep_area_clear);
+    out += ",\"time_scale\":";
+    append_f2(out, static_cast<double>(world_st.time_scale));
+    out += "},\"sandbox_toys\":[";
+    for (std::size_t i = 0u; i < active_toys.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        append_escaped(out, active_toys[i]);
+    }
+    out += "]},\"hover_preview\":{\"kind\":";
+    append_escaped(out, kind_name(snap.hover.kind));
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%llX",
+                  static_cast<unsigned long long>(snap.hover.target_hash));
+    out += ",\"target_hash\":";
+    append_escaped(out, hex_buf);
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", snap.hover.target_variant);
+    out += ",\"target_variant\":";
+    append_escaped(out, hex_buf);
+    out += ",\"phase\":";
+    append_escaped(out, snap.hover.phase ? snap.hover.phase : "unknown");
+    out += ",\"activated\":";
+    out += (snap.hover.activated ? "true" : "false");
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%X", snap.hover.appearance_collection);
+    out += ",\"appearance_collection\":";
+    append_escaped(out, hex_buf);
+    out += ",\"appearance_changed\":";
+    out += (snap.hover.appearance_changed ? "true" : "false");
+    out += ",\"release_after_restore\":";
+    out += (snap.hover.release_after_restore ? "true" : "false");
+    out += ",\"restore_reapply_pending\":";
+    out += (snap.hover.restore_reapply_pending ? "true" : "false");
+    out += ",\"previewed_categories\":" + std::to_string(snap.hover.previewed_categories_count);
+    out += ",\"previewed_items\":" + std::to_string(snap.hover.previewed_items_count);
+    out += ",\"deferred_collections\":" + std::to_string(snap.hover.deferred_collections_count);
+    out += ",\"preview_count\":" + std::to_string(snap.hover.preview_count);
+    out += ",\"restore_count\":" + std::to_string(snap.hover.restore_count);
+    out += ",\"strip_count\":" + std::to_string(snap.hover.strip_count);
+    out += ",\"reapply_count\":" + std::to_string(snap.hover.reapply_count);
+    out += "},\"wardrobe\":{\"ped_valid\":";
+    out += (snap.ped_valid ? "true" : "false");
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", snap.protagonist_hash);
+    out += ",\"protagonist_hash\":";
+    append_escaped(out, hex_buf);
+    out += ",\"live_dress_cleanup_active\":";
+    out += (snap.live_dress_cleanup_active ? "true" : "false");
+    out += ",\"outfit_strip_active\":";
+    out += (snap.outfit_strip_active ? "true" : "false");
+    out += ",\"wardrobe_op_active\":";
+    out += (snap.wardrobe_op_active ? "true" : "false");
+    out += ",\"outfit_read_ok\":";
+    out += (snap.outfit_read_ok ? "true" : "false");
+    out += ",\"outfit_items\":[";
+    for (std::size_t i = 0u; i < snap.outfit_items.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        const uint32_t h = snap.outfit_items[i];
+        const auto* ci = wardrobe_catalog::find_wardrobe_item(h);
+        std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", h);
+        out += "{\"hash\":";
+        append_escaped(out, hex_buf);
+        if (ci != nullptr) {
+            out += ",\"name\":";
+            const std::string item_label = wardrobe_catalog::format_wardrobe_item_label(*ci);
+            append_escaped(out, item_label);
+            out += ",\"category_idx\":" + std::to_string(ci->category_idx);
+        }
+        out.push_back('}');
+    }
+    out += "]}}";
+    return out;
+}
+
+void Trainer::set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name) {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    active_gamepad_kind_ = kind;
+    active_gamepad_backend_ = backend;
+    active_gamepad_name_ = std::move(device_name);
+}
+
+GamepadKind Trainer::active_gamepad_kind() const noexcept {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    return active_gamepad_kind_;
+}
+
+GamepadBackend Trainer::active_gamepad_backend() const noexcept {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    return active_gamepad_backend_;
+}
+
+std::string Trainer::active_controller_diag_text() const {
+    std::lock_guard<std::mutex> lk(hud_mutex_);
+    return format_active_controller_diag(active_gamepad_kind_, active_gamepad_backend_);
 }
 
 bool Trainer::is_menu_search_active() const noexcept {
@@ -5991,6 +9144,22 @@ std::vector<RecentVehicleEntry> Trainer::recent_vehicle_spawns() const {
 
 void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
+    resume_game();
+    unsubscribe_custom_anim_events();
+    park_live_async_tasks();
+    if (inv_.ready()) {
+        if (animal_task_held_) {
+            const vise::NativeHandle animal_ped = get_player_ped();
+            if (animal_ped.valid()) {
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS, animal_ped, false, false);
+            }
+            animal_task_held_ = false;
+        }
+        scarlett::poll_retired_async_tasks(inv_);
+        flush_deferred_outfit_collections();
+    }
+    hover_preview_.shutdown(inv_);
+    freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
     {
         std::lock_guard<std::mutex> qlk(queue_mutex_);
@@ -5999,13 +9168,20 @@ void Trainer::shutdown_restore() {
     pending_weapon_kit_queue_.clear();
     pending_kit_name_.clear();
     pending_kit_granted_ = 0;
+    prop_set_playback_ = {};
+    reset_garage_handling();
+    shutdown_training_levels();
+    shutdown_sandbox_toys();
 
-    auto& ext = runtime_ext(this);
+    auto& ext = *runtime_ext_;
 
     if (!inv_.ready()) {
+        restore_world_chaos();
         ext.clear_all();
         pending_spawn_ = {};
-        pending_weapon_ = {};
+        if (release_pending_weapon()) {
+            pending_weapon_ = {};
+        }
         pending_tp_ = {};
         nitrous_ = {};
         noclip_target_ = {};
@@ -6014,6 +9190,11 @@ void Trainer::shutdown_restore() {
         noclip_has_pos_ = false;
         noclip_force_release_ = false;
         noclip_release_ticks_ = 0;
+        noclip_lock_has_tid_ = false;
+        noclip_lock_thread_id_ = 0;
+        noclip_locked_ent_ = {};
+        noclip_locked_is_ped_ = false;
+        noclip_unlock_elapsed_sec_ = 0.0;
         noclip_land_ent_ = {};
         noclip_land_ped_ = {};
         noclip_land_grace_sec_ = 0.0;
@@ -6021,17 +9202,25 @@ void Trainer::shutdown_restore() {
         prev_freecam_ = false;
         freecam_has_state_ = false;
         freecam_frozen_ent_ = {};
+        freecam_lock_has_tid_ = false;
+        freecam_lock_tid_ = 0;
         stop_first_person_unconditionally(true);
         keep_area_clear_timer_ = 0.0;
         carry_rt_ = {};
         bookmark_blips_.clear();
         spawned_vehicle_blips_.clear();
+        tracker_strip_queue_.clear();
         pending_bg_spawn_ = {};
         pending_obj_spawn_ = {};
         pending_ped_morph_ = {};
         pending_wardrobe_op_ = {};
         pending_outfit_strip_ = {};
+        pending_live_dress_cleanup_ = {};
+        pending_random_outfit_ = {};
+        pending_protag_bring_ = {};
         pending_cannon_veh_ = {};
+        anim_request_ = {};
+        mission_stream_ = {};
         original_protagonist_ped_ = {};
         original_protagonist_model_hash_ = 0u;
         original_protagonist_perschar_hash_ = 0u;
@@ -6057,7 +9246,6 @@ void Trainer::shutdown_restore() {
             vehicle_.god_mode = false;
             carry_.active = false;
             carry_.is_vehicle = false;
-            misc_.game_paused = false;
             fx_.night_vision = false;
             fx_.thermal_vision = false;
             fx_.suspend_postfx = false;
@@ -6066,17 +9254,23 @@ void Trainer::shutdown_restore() {
         return;
     }
 
+    restore_world_chaos();
+
     if (menu_control_suppressed_) {
         inv_.call<void>(natives::hash::SET_PLAYER_CONTROL,
                         static_cast<int32_t>(0), true, static_cast<int32_t>(0));
         menu_control_suppressed_ = false;
     }
 
+    discard_unfinished_garage_spawn();
+    tracker_strip_queue_.clear();
     if (pending_spawn_.phase != SpawnPhase::Idle && pending_spawn_.model_hash != 0u) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_spawn_.model_hash);
         pending_spawn_ = {};
     }
-    pending_weapon_ = {};
+    if (release_pending_weapon()) {
+        pending_weapon_ = {};
+    }
     if (pending_tp_.active) {
         if (pending_tp_.load_scene_started || inv_.call<bool>(natives::hash::IS_LOAD_SCENE_ACTIVE)) {
             inv_.call<void>(natives::hash::LOAD_SCENE_STOP);
@@ -6084,6 +9278,11 @@ void Trainer::shutdown_restore() {
         inv_.call<void>(natives::hash::CLEAR_FOCUS);
         if (pending_tp_.froze_entity && pending_tp_.target_entity.valid() &&
             inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_tp_.target_entity)) {
+            if (handles_equal(pending_tp_.target_entity, pending_tp_.owner_ped)) {
+                const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+                (void)scarlett::clear_ped_script_lock(
+                    pending_tp_.target_entity, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+            }
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, pending_tp_.target_entity, false);
         }
         pending_tp_ = {};
@@ -6141,7 +9340,8 @@ void Trainer::shutdown_restore() {
     noclip_release_ticks_ = 0;
     prev_noclip_ = false;
 
-    if (prev_freecam_ || freecam_handle_ >= 0 || freecam_frozen_ent_.valid()) {
+    if (prev_freecam_ || freecam_handle_ >= 0 || freecam_frozen_ent_.valid() ||
+        freecam_photo_hid_hud_ || freecam_photo_froze_clock_) {
         stop_freecam_unconditionally(ped);
     }
     stop_first_person_unconditionally(true);
@@ -6171,6 +9371,17 @@ void Trainer::shutdown_restore() {
     }
     if (ext.top_speed_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.top_speed_veh)) {
         apply_vehicle_top_speed_mult(inv_, ext.top_speed_veh, 1.0f);
+    }
+    if (ext.handling_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.handling_veh)) {
+        inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, ext.handling_veh, false);
+        inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, ext.handling_veh, 0.0f);
+        if (ext.handling_handbrake_pulsed) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, ext.handling_veh, false);
+        }
+    }
+    if (ext.stance_ctrl.has_binding()) {
+        (void)ext.stance_ctrl.restore_stock(scarlett::vehicle_stance_backend_ops());
+        ext.stance_ctrl.clear_binding();
     }
     if (ext.god_mode_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.god_mode_ped)) {
         inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, ext.god_mode_ped, false);
@@ -6213,10 +9424,8 @@ void Trainer::shutdown_restore() {
     for (const auto& tmp_ped : morphed_temp_peds_) {
         if (tmp_ped.valid() &&
             (!restored_ped.valid() || !handles_equal(tmp_ped, restored_ped)) &&
-            (!original_protagonist_ped_.valid() || !handles_equal(tmp_ped, original_protagonist_ped_)) &&
-            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, tmp_ped)) {
-            natives::AlignedHandle aligned(tmp_ped);
-            inv_.call<void>(natives::hash::DELETE_PED, &aligned);
+            (!original_protagonist_ped_.valid() || !handles_equal(tmp_ped, original_protagonist_ped_))) {
+            delete_replaced_morph_ped(inv_, tmp_ped);
         }
     }
     morphed_temp_peds_.clear();
@@ -6247,6 +9456,9 @@ void Trainer::shutdown_restore() {
         }
     }
     pending_wardrobe_op_ = {};
+    pending_live_dress_cleanup_ = {};
+    pending_random_outfit_ = {};
+    pending_protag_bring_ = {};
     release_pending_outfit_strip();
 
     if (pending_obj_spawn_.phase != ObjectSpawnPhase::Idle && pending_obj_spawn_.model_hash != 0u) {
@@ -6267,6 +9479,12 @@ void Trainer::shutdown_restore() {
     if (pending_cannon_veh_.phase != CannonVehiclePhase::Idle && pending_cannon_veh_.model_hash != 0u &&
         pending_cannon_veh_.model_hash != cannon_preloaded_model_) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_cannon_veh_.model_hash);
+    }
+    if (queued_cannon_shot_.valid && queued_cannon_shot_.model_hash != 0u &&
+        queued_cannon_shot_.model_hash != cannon_preloaded_model_ &&
+        (pending_cannon_veh_.phase == CannonVehiclePhase::Idle ||
+         queued_cannon_shot_.model_hash != pending_cannon_veh_.model_hash)) {
+        inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, queued_cannon_shot_.model_hash);
     }
     if (cannon_preloaded_model_ != 0u) {
         inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
@@ -6295,16 +9513,9 @@ void Trainer::shutdown_restore() {
     if (ext.crimes_no_stars_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.crimes_no_stars_ped)) {
         inv_.call<void>(natives::hash::SET_WANTED_ACTION_IGNORED_FOR_PED, ext.crimes_no_stars_ped, false);
     }
-    auto clear_story_ignore_flags = [this](vise::NativeHandle p, bool include_everyone) {
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(7), false);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(96), false);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(97), false);
-        inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(113), false);
-        if (include_everyone) {
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(57), false);
-            inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p, static_cast<int32_t>(193), false);
-        }
-    };
+    if (ext.witness_reports_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.witness_reports_ped)) {
+        inv_.call<void>(natives::hash::SUPPRESS_WITNESS_REPORTS_FOR_PED, ext.witness_reports_ped, false);
+    }
     auto clear_seatbelt_flags = [this](vise::NativeHandle p) {
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p,
                         natives::ped_config_flag::DISABLE_EXIT_THROUGH_WINDSCREEN, false);
@@ -6318,11 +9529,9 @@ void Trainer::shutdown_restore() {
 
     if (ext.police_ignore_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.police_ignore_ped)) {
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, ext.police_ignore_ped, false);
-        clear_story_ignore_flags(ext.police_ignore_ped, false);
     }
     if (ext.everyone_ignore_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.everyone_ignore_ped)) {
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, ext.everyone_ignore_ped, false);
-        clear_story_ignore_flags(ext.everyone_ignore_ped, true);
     }
     if (ext.proofs_ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.proofs_ped)) {
         inv_.call<void>(natives::hash::SET_ENTITY_PROOFS, ext.proofs_ped, static_cast<uint32_t>(0u), false);
@@ -6360,6 +9569,7 @@ void Trainer::shutdown_restore() {
                               static_cast<uint32_t>(kMinLongarmCarryLimit));
         (void)inv_.call<bool>(natives::hash::RESET_LONGARM_CARRY_LIMIT, ext.longarm_limit_inv_id);
     }
+    fast_run_engine_.shutdown();
     if (ext.fast_run_scripted) {
         inv_.call<void>(natives::hash::RESET_SCRIPTED_PLAYER_MOVE_SPEED_MULTIPLIER);
         ext.fast_run_scripted = false;
@@ -6371,8 +9581,10 @@ void Trainer::shutdown_restore() {
     if (ext.burnout_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.burnout_veh)) {
         inv_.call<void>(natives::hash::SET_VEHICLE_BURNOUT, ext.burnout_veh, false);
     }
-    if (ext.hazards_veh.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
-        apply_hazards(inv_, ext.hazards_veh, false);
+    if (ext.hazards_veh.valid()) {
+        // Unload hands everything back: both sides off, both groups released.
+        release_hazard_lights(inv_, ext.hazards_veh, HazardKeep{});
+        ext.hazard_reassert.reset();
     }
     if (ext.light_override_veh.valid() && ext.light_override_mask != 0u &&
         inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.light_override_veh)) {
@@ -6421,13 +9633,18 @@ void Trainer::shutdown_restore() {
         inv_.call<void>(natives::hash::SET_WANTED_ACTION_IGNORED_FOR_PED, p, false);
         inv_.call<void>(natives::hash::SET_POLICE_IGNORE_PLAYER, p, false);
         inv_.call<void>(natives::hash::SET_EVERYONE_IGNORE_PLAYER, p, false);
-        clear_story_ignore_flags(p, true);
         inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_ALL, p, false);
         inv_.call<void>(natives::hash::SET_PED_INFINITE_AMMO_CLIP, p, false);
         apply_outgoing_damage_modifier(inv_, p, 1.0f);
         clear_seatbelt_flags(p);
         inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, p,
                         natives::ped_config_flag::PREVENT_AUTO_SHUFFLE_TO_DRIVERS_SEAT, false);
+        anims::stop_active_animation(inv_, p, anim_request_);
+        if (mission_stream_.script_requested && mission_stream_.script_hash != 0u) {
+            inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, mission_stream_.script_hash);
+            mission_stream_.script_requested = false;
+        }
+        mission_stream_ = {};
 
         if (longarm_limit_modified_) {
             const int32_t cur_inv = inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, p);
@@ -6441,6 +9658,18 @@ void Trainer::shutdown_restore() {
     };
 
     const vise::NativeHandle active_ped = restored_ped.valid() ? restored_ped : ped;
+    {
+        stats::CoreStatsState ccopy{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            ccopy = core_stats_;
+        }
+        stats::restore_core_stats_defaults(inv_, active_ped, ccopy);
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            core_stats_ = std::move(ccopy);
+        }
+    }
     if (active_ped.valid()) {
         restore_ped_runtime_state(active_ped);
     }
@@ -6462,6 +9691,8 @@ void Trainer::shutdown_restore() {
         if (!handles_equal(v, ext.top_speed_veh)) {
             apply_vehicle_top_speed_mult(inv_, v, 1.0f);
         }
+        inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, v, false);
+        inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, v, 0.0f);
         bool restore_hazards = false;
         std::array<bool, scarlett::kVerifiedLightGroups.size()> restore_lights{};
         {
@@ -6470,7 +9701,7 @@ void Trainer::shutdown_restore() {
             restore_lights = vehicle_.light_group_overrides;
         }
         if (restore_hazards && !handles_equal(v, ext.hazards_veh)) {
-            apply_hazards(inv_, v, false);
+            release_hazard_lights(inv_, v, HazardKeep{});
         }
         if (!handles_equal(v, ext.light_override_veh)) {
             for (size_t i = 0u; i < scarlett::kVerifiedLightGroups.size(); ++i) {
@@ -6493,6 +9724,16 @@ void Trainer::shutdown_restore() {
 
     const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
     inv_.call<void>(natives::hash::SET_PLAYER_INVINCIBLE, pid, false);
+    auto clear_action_mode = [&](vise::NativeHandle p) {
+        if (!p.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, p)) {
+            return;
+        }
+        inv_.call<void>(natives::hash::SET_PED_USING_ACTION_MODE, p, false, int32_t{-1});
+    };
+    clear_action_mode(active_ped);
+    if (ped.valid() && !handles_equal(ped, active_ped)) {
+        clear_action_mode(ped);
+    }
     inv_.call<void>(natives::hash::SET_EXPLOSIVE_AMMO_CHEAT, pid, false);
     inv_.call<void>(natives::hash::SET_FORCE_PLAYER_CHEAT_FLAG, pid, false);
     inv_.call<void>(natives::hash::SET_MAX_WANTED_LEVEL, static_cast<int32_t>(kMaxWantedStars));
@@ -6513,15 +9754,19 @@ void Trainer::shutdown_restore() {
     }
 
     bool was_freeze_time = false;
+    bool was_reveal_map = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         was_freeze_time = world_.freeze_time;
+        was_reveal_map = world_.reveal_map;
     }
     inv_.call<void>(natives::hash::SET_TIME_SCALE, 1.0f);
     if (was_freeze_time) {
         (void)scarlett::set_clock_paused_safe(inv_, false);
     }
-    inv_.call<void>(natives::hash::SET_GAME_PAUSED, false);
+    if (was_reveal_map) {
+        inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, false);
+    }
     inv_.call<void>(natives::hash::SET_HUD_ENABLED, true);
     inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, true);
     {
@@ -6534,13 +9779,13 @@ void Trainer::shutdown_restore() {
         camera_.first_person = false;
         misc_.hide_hud = false;
         misc_.hide_minimap = false;
-        misc_.game_paused = false;
         world_.wetness_override = 0.0f;
         world_.wind_speed = 0.0f;
         world_.freeze_time = false;
         world_.time_scale = 1.0f;
         world_.clock_speed_mult = 1.0f;
         world_.blackout = false;
+        world_.reveal_map = false;
         world_.pausemap_zone_override = false;
         world_.beaufort_scale = -1;
         world_.water_height_offset = 0.0f;
@@ -6551,6 +9796,8 @@ void Trainer::shutdown_restore() {
         vehicle_.no_gravity = false;
         vehicle_.god_mode = false;
         vehicle_.hazards = false;
+        vehicle_.indicator_left = false;
+        vehicle_.indicator_right = false;
         vehicle_.light_group_overrides.fill(false);
         fx_.night_vision = false;
         fx_.thermal_vision = false;
@@ -6595,6 +9842,8 @@ void Trainer::shutdown_restore() {
     }
     prev_never_wanted_ = false;
     prev_crimes_no_stars_ = false;
+    prev_suppress_witness_reports_ = false;
+    law_pursuers_cached_.store(0u, std::memory_order_release);
     prev_police_ignore_ = false;
     prev_everyone_ignore_ = false;
     prev_veh_god_ = false;
@@ -6605,6 +9854,10 @@ void Trainer::shutdown_restore() {
     veh_rainbow_timer_ = 0.0;
     veh_rainbow_index_ = 0u;
     cached_paint_catalog_.clear();
+    vehicle_paint_catalog_.clear();
+    paint_catalog_vehicle_ = {};
+    next_paint_catalog_scan_ = 0.0;
+    next_vehicle_paint_scan_ = 0.0;
     prev_seatbelt_ = false;
     prev_prevent_auto_shuffle_ = false;
     last_proofs_mask_ = 0u;
@@ -6691,10 +9944,12 @@ MenuProfileData Trainer::capture_profile_locked() const {
     prof.prefs.noclip_speed = self_.noclip_speed;
     prof.prefs.freecam_speed = camera_.speed;
     prof.prefs.save_toggles = save_toggles_enabled_;
+    prof.prefs.save_protection = save_protection_enabled_;
     if (save_toggles_enabled_) {
         prof.prefs.godmode = self_.god_mode;
         prof.prefs.never_wanted = wanted_.never_wanted;
         prof.prefs.infinite_ammo = weapon_.infinite_ammo;
+        prof.prefs.infinite_focus = self_.infinite_focus;
         prof.prefs.vehicle_godmode = vehicle_.god_mode;
         prof.prefs.seatbelt = vehicle_.seatbelt;
     }
@@ -6703,8 +9958,14 @@ MenuProfileData Trainer::capture_profile_locked() const {
     prof.prefs.waypoint_tp_hotkey_vk = quick_hotkeys_.waypoint_tp_vk;
     prof.prefs.heal_hotkey_vk = quick_hotkeys_.heal_vk;
     prof.prefs.firstperson_hotkey_vk = quick_hotkeys_.firstperson_vk;
+    prof.prefs.criminal_profile_lock = criminal_.lock;
+    prof.prefs.criminal_profile_lock_key = criminal_.lock ? criminal_.lock_key : 0u;
+    prof.prefs.criminal_profile_lock_value = criminal_.lock_value;
+    prof.prefs.criminal_profile_lock_condition = criminal_.lock_condition;
+    prof.prefs.criminal_profile_character = criminal_.character;
     prof.prefs = sanitize_trainer_prefs(prof.prefs);
     prof.bookmarks = settings_store_.bookmarks();
+    prof.row_bindings = row_bindings_;
     return prof;
 }
 
@@ -6754,6 +10015,8 @@ MenuSettings Trainer::load_settings() {
         self_.noclip_speed = clean_prefs.noclip_speed;
         camera_.speed = clean_prefs.freecam_speed;
         save_toggles_enabled_ = clean_prefs.save_toggles;
+        save_protection_enabled_ = clean_prefs.save_protection;
+        self_.infinite_focus = clean_prefs.save_toggles && clean_prefs.infinite_focus;
         if (clean_prefs.save_toggles) {
             self_.god_mode = clean_prefs.godmode;
             wanted_.never_wanted = clean_prefs.never_wanted;
@@ -6766,13 +10029,31 @@ MenuSettings Trainer::load_settings() {
         quick_hotkeys_.waypoint_tp_vk = clean_prefs.waypoint_tp_hotkey_vk;
         quick_hotkeys_.heal_vk = clean_prefs.heal_hotkey_vk;
         quick_hotkeys_.firstperson_vk = clean_prefs.firstperson_hotkey_vk;
+        criminal_.lock = clean_prefs.criminal_profile_lock;
+        criminal_.lock_key = clean_prefs.criminal_profile_lock ? clean_prefs.criminal_profile_lock_key : 0u;
+        criminal_.lock_value = clean_prefs.criminal_profile_lock_value;
+        criminal_.lock_condition = clean_prefs.criminal_profile_lock_condition;
+        criminal_.character = clean_prefs.criminal_profile_character;
+        criminal_.lock_timer = 0.0;
+        if (criminal_.lock) {
+            criminal_.refresh_timer = 1.0;
+        }
+        row_bindings_ = sanitize_row_key_bindings(profile.row_bindings);
+        settings_store_.set_path(loader.path());
         auto_save_enabled_ = true;
     }
+    row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
 
     if (loaded_ok) {
         log(VISE_LOG_INFO, "vise-menu: loaded profile settings & " +
             std::to_string(profile.bookmarks.size()) + " bookmark(s)");
     }
+
+    auto& i18n = global_menu_i18n();
+    for (const auto& warning : i18n.take_load_warnings()) {
+        log(VISE_LOG_WARN, warning);
+    }
+    (void)i18n.set_language(clean_ui.language);
 
     std::function<void(const MenuSettings&)> sink;
     {
@@ -6803,6 +10084,7 @@ bool Trainer::save_settings(const MenuSettings& settings) {
 }
 
 void Trainer::reset_settings_to_defaults() {
+    resume_game();
     const MenuSettings defaults{};
     const TrainerPreferences default_prefs{};
     {
@@ -6810,12 +10092,14 @@ void Trainer::reset_settings_to_defaults() {
         settings_ = defaults;
         vehicle_.speedometer_mode = default_prefs.speedometer_mode();
         self_.fast_run_mult = default_prefs.fast_run_mult;
+        self_.infinite_focus = false;
         self_.super_jump = default_prefs.super_jump;
         vehicle_.boost_speed = default_prefs.boost_speed;
         weapon_.longarm_carry_limit = default_prefs.longarm_carry_limit;
         self_.noclip_speed = default_prefs.noclip_speed;
         camera_.speed = default_prefs.freecam_speed;
         save_toggles_enabled_ = default_prefs.save_toggles;
+        save_protection_enabled_ = default_prefs.save_protection;
         self_.god_mode = default_prefs.godmode;
         wanted_.never_wanted = default_prefs.never_wanted;
         weapon_.infinite_ammo = default_prefs.infinite_ammo;
@@ -6826,8 +10110,19 @@ void Trainer::reset_settings_to_defaults() {
         quick_hotkeys_.waypoint_tp_vk = default_prefs.waypoint_tp_hotkey_vk;
         quick_hotkeys_.heal_vk = default_prefs.heal_hotkey_vk;
         quick_hotkeys_.firstperson_vk = default_prefs.firstperson_hotkey_vk;
+        criminal_.lock = false;
+        criminal_.lock_key = 0u;
+        criminal_.lock_value = 0.0f;
+        criminal_.lock_condition = 0;
+        criminal_.character = 0;
+        criminal_.lock_timer = 0.0;
+        // Like bookmarks, the bound rows are kept; only the master switch goes back to Off.
+        row_bindings_.enabled = false;
         settings_store_.reset_settings_to_defaults(true);
     }
+    row_bindings_rev_.fetch_add(1u, std::memory_order_acq_rel);
+
+    (void)global_menu_i18n().set_language(defaults.language);
 
     std::function<void(const MenuSettings&)> sink;
     {
@@ -6840,12 +10135,160 @@ void Trainer::reset_settings_to_defaults() {
     maybe_auto_save_profile();
 }
 
+namespace {
+
+void vise_ini_module_anchor() noexcept {}
+
+[[nodiscard]] std::filesystem::path module_file_path(const void* anchor)
+{
+    HMODULE module = nullptr;
+    if (anchor != nullptr) {
+        if (::GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(anchor), &module) == 0) {
+            return {};
+        }
+    }
+    std::wstring buffer(32768, L'\0');
+    const DWORD copied = ::GetModuleFileNameW(
+        module, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (copied == 0u || copied >= buffer.size()) {
+        return {};
+    }
+    buffer.resize(copied);
+    return std::filesystem::path(std::move(buffer));
+}
+
+[[nodiscard]] bool is_vise_menu_filename(const std::filesystem::path& file)
+{
+    const std::wstring name = file.filename().wstring();
+    constexpr std::wstring_view expected = L"vise-menu.asi";
+    if (name.size() != expected.size()) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < name.size(); ++i) {
+        wchar_t got = name[i];
+        wchar_t want = expected[i];
+        if (got >= L'A' && got <= L'Z') {
+            got = static_cast<wchar_t>(got - L'A' + L'a');
+        }
+        if (want >= L'A' && want <= L'Z') {
+            want = static_cast<wchar_t>(want - L'A' + L'a');
+        }
+        if (got != want) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_regular_unlinked_file(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    return !ec && std::filesystem::is_regular_file(status);
+}
+
+[[nodiscard]] std::filesystem::path resolve_vise_ini_path()
+{
+    const std::filesystem::path module = module_file_path(
+        reinterpret_cast<const void*>(&vise_ini_module_anchor));
+    const std::filesystem::path executable = module_file_path(nullptr);
+    std::vector<std::filesystem::path> candidates;
+    if (!executable.empty() && !executable.parent_path().empty()) {
+        candidates.push_back(executable.parent_path() / L"vise.ini");
+    }
+    if (is_vise_menu_filename(module)) {
+        const std::filesystem::path plugins = module.parent_path();
+        if (!plugins.empty() && !plugins.parent_path().empty()) {
+            candidates.push_back(plugins.parent_path() / L"vise.ini");
+        }
+    }
+    for (const auto& candidate : candidates) {
+        if (is_regular_unlinked_file(candidate)) {
+            return candidate;
+        }
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        const auto parent = candidate.parent_path();
+        if (!parent.empty() && std::filesystem::is_directory(parent, ec) && !ec) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] bool read_vise_ini_text(const std::filesystem::path& path, std::string& text)
+{
+    if (!is_regular_unlinked_file(path)) {
+        text.clear();
+        return true;
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > 256u * 1024u) {
+        return false;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    text.assign(static_cast<std::size_t>(size), '\0');
+    if (size > 0u) {
+        input.read(text.data(), static_cast<std::streamsize>(size));
+        text.resize(static_cast<std::size_t>(input.gcount()));
+    }
+    return true;
+}
+
+bool write_vise_ini_reminder(bool enabled)
+{
+    const std::filesystem::path path = resolve_vise_ini_path();
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (!ec && (std::filesystem::is_symlink(status) || std::filesystem::is_directory(status))) {
+        return false;
+    }
+    std::string existing;
+    if (!read_vise_ini_text(path, existing)) {
+        return false;
+    }
+    const std::string updated = vise::core::rewrite_update_reminder_ini(existing, enabled);
+    const std::filesystem::path temp = path.parent_path() / L"vise.ini.vise-tmp";
+    {
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            return false;
+        }
+        output.write(updated.data(), static_cast<std::streamsize>(updated.size()));
+        output.flush();
+        if (!output.good()) {
+            output.close();
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+    if (::MoveFileExW(temp.c_str(), path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 void Trainer::set_menu_settings(const MenuSettings& settings) {
     const MenuSettings clean = sanitize_menu_settings(settings);
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         settings_ = clean;
     }
+    (void)global_menu_i18n().set_language(clean.language);
     std::function<void(const MenuSettings&)> sink;
     {
         std::lock_guard<std::mutex> lk(sink_mutex_);
@@ -6859,6 +10302,43 @@ void Trainer::set_menu_settings(const MenuSettings& settings) {
 MenuSettings Trainer::menu_settings() const {
     std::lock_guard<std::mutex> lk(state_mutex_);
     return settings_;
+}
+
+bool Trainer::update_reminder_enabled() const {
+    const int cached = update_reminder_cache_.load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    bool enabled = true;
+    try {
+        const std::filesystem::path path = resolve_vise_ini_path();
+        std::string text;
+        if (!path.empty() && read_vise_ini_text(path, text)) {
+            enabled = vise::core::read_update_reminder_enabled(text);
+        }
+    } catch (...) {
+        enabled = true;
+    }
+    const int loaded = enabled ? 1 : 0;
+    int expected = -1;
+    if (update_reminder_cache_.compare_exchange_strong(
+            expected, loaded, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return enabled;
+    }
+    return expected != 0;
+}
+
+void Trainer::set_update_reminder_enabled(bool enabled) {
+    update_reminder_cache_.store(enabled ? 1 : 0, std::memory_order_release);
+    try {
+        (void)write_vise_ini_reminder(enabled);
+    } catch (...) {
+    }
+    enqueue([this, enabled]() {
+        (void)inv_.call<int32_t>(vise::core::update_reminder_set_native_hash,
+                                 enabled ? static_cast<int32_t>(1) : static_cast<int32_t>(0));
+    });
+    notify(enabled ? "Outdated VISE watermark ON" : "Outdated VISE watermark OFF");
 }
 
 std::vector<CustomBookmark> Trainer::custom_bookmarks() const {
@@ -6981,7 +10461,7 @@ void Trainer::apply_loadout_preset(const LoadoutPreset& raw_preset) {
         std::lock_guard<std::mutex> lk(state_mutex_);
         self_.god_mode = preset.god_mode;
         self_.super_jump = preset.super_jump;
-        self_.fast_run_mult = preset.fast_run_mult;
+        self_.fast_run_mult = sanitize_fast_run_multiplier(preset.fast_run_mult);
         wanted_.never_wanted = preset.never_wanted;
         weapon_.infinite_ammo = preset.infinite_ammo;
         weapon_.no_reload = preset.no_reload;
@@ -7060,16 +10540,56 @@ void Trainer::apply_loadout_preset(const LoadoutPreset& raw_preset) {
 // Hierarchical Menu Page Builders
 // ---------------------------------------------------------------------------
 
+bool Trainer::is_tracked_bodyguard(vise::NativeHandle h) const noexcept {
+    if (!h.valid()) {
+        return false;
+    }
+    for (const auto& bg : bodyguards_) {
+        if (handles_equal(bg.handle, h)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "main")            return build_main_page();
     if (menu_id == "self")            return build_self_page();
     if (menu_id == "self_protagonist") return build_protagonist_page();
+    if (menu_id == "self_criminal_profile") return build_criminal_profile_page();
+    if (menu_id == "self_relationship") return build_self_relationship_page();
     if (menu_id == "self_bodyguards") return build_bodyguards_page();
+    if (menu_id == "bg_spawn_hub")    return build_bodyguard_spawn_hub_page();
+    if (menu_id == "bg_spawn_quick")  return build_bodyguard_spawn_quick_picks_page();
+    if (menu_id == "bg_spawn_all")    return build_bodyguard_spawn_all_page();
+    {
+        std::size_t bg_cat_idx = 0u;
+        if (parse_menu_suffix_index(menu_id, "bg_spawn_cat_", bg_cat_idx)) {
+            return build_bodyguard_spawn_category_page(bg_cat_idx);
+        }
+    }
+    if (menu_id == "self_scenarios")  return build_self_scenarios_page();
+    if (menu_id == "self_scen_all")   return build_self_scenarios_all_page();
+    if (menu_id.rfind("scen_cat_", 0) == 0) return build_self_scenario_category_page(menu_id);
+    if (menu_id == "self_animations")     return build_self_animations_page();
+    if (menu_id == "self_anim_custom")    return build_self_anim_custom_page();
+    if (menu_id.rfind("self_anim_zcd_", 0) == 0) return build_self_anim_zcd_page(menu_id);
+    if (menu_id == "self_anim_favorites") return build_self_anim_favorites_page();
+    if (menu_id == "self_anim_all")       return build_self_anim_all_page();
+    if (menu_id.rfind("anim_cat_", 0) == 0) return build_self_anim_category_page(menu_id);
+    if (menu_id == "self_core_stats")     return build_self_core_stats_page();
+    if (menu_id == "self_training" || menu_id == "self_training_jason" || menu_id == "self_training_lucia") {
+        return build_training_page(menu_id);
+    }
     if (menu_id == "wanted")          return build_wanted_page();
+    if (menu_id == "wanted_record")   return build_wanted_record_page();
     if (menu_id == "vehicle")         return build_vehicle_page();
+    if (menu_id == "veh_garage" || menu_id.starts_with("veh_garage/")) return build_garage_page(menu_id);
     if (menu_id == "veh_mods")        return build_vehicle_mods_page();
     if (menu_id == "veh_extras")      return build_vehicle_extras_page();
+    if (menu_id == "veh_handling")    return build_vehicle_handling_page();
     if (menu_id == "veh_spawner")     return build_vehicle_spawner_page();
+    if (menu_id == "veh_versions" || menu_id.starts_with("veh_versions_")) return build_vehicle_versions_page(menu_id);
     if (menu_id == "veh_favorites")   return build_vehicle_favorites_page();
     if (menu_id == "veh_recent")      return build_vehicle_recent_page();
     if (menu_id == "veh_search")      return build_vehicle_search_page();
@@ -7082,19 +10602,41 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id.rfind("weap_cat_", 0) == 0) return build_weapon_category_page(menu_id);
     if (menu_id == "teleport")        return build_teleport_page();
     if (menu_id == "tp_presets")      return build_teleport_presets_page();
+    if (menu_id == "tp_pois")         return build_teleport_pois_page();
+    if (menu_id == "tp_poi_all")      return build_teleport_pois_all_page();
+    if (menu_id.rfind("poi_cat_", 0) == 0) return build_teleport_poi_category_page(menu_id);
     if (menu_id == "tp_saved_locations") return build_saved_locations_page();
     if (menu_id == "tp_saved" || menu_id == "tp_bookmarks") return build_saved_positions_page();
     if (menu_id == "tp_saved_delete") return build_saved_bookmarks_delete_page();
     if (menu_id == "camera")          return build_camera_page();
     if (menu_id == "camera_freecam")  return build_camera_freecam_page();
     if (menu_id == "world")           return build_world_page();
+    {
+        MenuPage story_page{};
+        if (try_build_story_flow_page(menu_id, story_page))
+            return story_page;
+    }
+    if (menu_id == "world_missions")          return build_world_missions_page();
+    if (menu_id == "world_missions_verified") return build_world_missions_list_page(true);
+    if (menu_id == "world_missions_all")      return build_world_missions_list_page(false);
+    {
+        std::size_t mission_idx = 0u;
+        if (parse_menu_suffix_index(menu_id, "mission_detail_", mission_idx)) {
+            return build_mission_detail_page(mission_idx);
+        }
+    }
+    if (menu_id == "obj_sets" || menu_id.starts_with("obj_sets/")) return build_prop_sets_page(menu_id);
     if (menu_id == "world_carry")     return build_world_carry_page();
+    if (menu_id == "world_sandbox" || menu_id.starts_with("world_sandbox_")) {
+        return build_sandbox_page(menu_id);
+    }
     if (menu_id == "world_zones")     return build_world_zones_page();
     if (menu_id == "world_audio")     return build_world_audio_page();
     if (menu_id == "world_weather")   return build_weather_page();
     if (menu_id == "world_water")     return build_water_page();
     if (menu_id == "world_fx")        return build_world_fx_page();
     if (menu_id == "world_pop")       return build_world_pop_page();
+    if (menu_id == "world_chaos")     return build_world_chaos_page();
     if (menu_id == "world_time")      return build_time_page();
     if (menu_id == "luau_scripts")    return build_luau_scripts_page();
     if (menu_id == "luau_examples")   return build_luau_examples_page();
@@ -7106,9 +10648,14 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "misc_diagnostics") return build_live_diagnostics_page();
     if (menu_id == "loadouts")        return build_loadouts_page();
     if (menu_id == "loadouts_delete") return build_loadouts_delete_page();
-    if (menu_id == "settings")        return build_settings_page();
+    if (menu_id == "settings")             return build_settings_page();
+    if (menu_id == "settings_diagnostics") return build_settings_diagnostics_page();
+    if (menu_id == "settings_perf")        return build_settings_perf_page();
+    if (menu_id == "settings_key_bindings") return build_settings_key_bindings_page();
     if (menu_id == "obj_spawner")     return build_object_spawner_page();
     if (menu_id == "obj_verified")    return build_object_verified_page();
+    if (menu_id == "obj_catalog" || menu_id == "obj_all" || menu_id == "obj_pictures" ||
+        menu_id.rfind("obj_group_", 0) == 0) return build_prop_catalog_page(menu_id);
     if (menu_id == "obj_live")        return build_object_live_page();
     if (menu_id == "obj_manage")      return build_object_manage_page();
     {
@@ -7252,6 +10799,39 @@ MenuPage Trainer::build_self_page() {
     }
 
     {
+        CriminalProfileState crim{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            crim = criminal_;
+        }
+        MenuRow crim_row = make_submenu(
+            "Criminal Profile",
+            "Read and set Jason's or Lucia's story Criminal Profile (Professional .. Irredeemable), with an optional Lock.",
+            "self_criminal_profile");
+        if (crim.have_read) {
+            crim_row.right_text = criminal_profile::tier_name(
+                criminal_profile::tier_from_game(crim.level, crim.condition, crim.value));
+        }
+        p.rows.push_back(std::move(crim_row));
+    }
+
+    {
+        relationship::Snapshot rsnap{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            rsnap = relationship_snap_;
+        }
+        MenuRow rel_row = make_submenu(
+            "Jason & Lucia Relationship",
+            "Read and set the Jason & Lucia relationship value (0-100), tier, and level lock. Changes your story save. (unconfirmed on 1.0.2.1)",
+            "self_relationship");
+        if (rsnap.valid) {
+            rel_row.right_text = relationship::format_summary(rsnap);
+        }
+        p.rows.push_back(std::move(rel_row));
+    }
+
+    {
         const std::size_t bg_count = bodyguard_count_cached_.load(std::memory_order_acquire);
         MenuRow bg_row = make_submenu(
             "Bodyguards & Companions",
@@ -7263,7 +10843,68 @@ MenuPage Trainer::build_self_page() {
         p.rows.push_back(std::move(bg_row));
     }
 
-    p.rows.push_back(make_toggle("God Mode", "Applies both player and entity invincibility.", st.god_mode,
+    {
+        MenuRow scen_row = make_submenu(
+            "Scenarios & Emotes",
+            "Play any of 742 live-registry-verified 1.0.2.1 NPC scenarios (TASK_START_SCENARIO_IN_PLACE_HASH) with '/' search.",
+            "self_scenarios");
+        scen_row.right_text = std::to_string(kScenarioCatalog.size());
+        p.rows.push_back(std::move(scen_row));
+    }
+
+    {
+        std::size_t fav_count = 0u;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            fav_count = anim_favorites_.count();
+        }
+        MenuRow anim_row = make_submenu(
+            "Animation Player",
+            "Curated 1.0.2.1 ped animations, favorites, '/' search, and custom REQUEST_ANIM_DICT + PLAY_ENTITY_SCRIPTED_ANIM player.",
+            "self_animations");
+        anim_row.right_text = (fav_count > 0u)
+            ? (std::to_string(anims::kCuratedAnimPresets.size()) + " | " + std::to_string(fav_count) + " fav")
+            : std::to_string(anims::kCuratedAnimPresets.size());
+        p.rows.push_back(std::move(anim_row));
+    }
+
+    {
+        stats::CoreStatsSnapshot csnap{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            csnap = core_stats_snap_;
+        }
+        MenuRow core_row = make_submenu(
+            "Protagonist Core Stats",
+            "Verified 1.0.2.1 health, stamina, focus, 6-zone armor, breath, core boosts, and ATTRIBUTE base ranks.",
+            "self_core_stats");
+        if (csnap.valid) {
+            core_row.right_text = stats::format_core_summary(csnap);
+        }
+        p.rows.push_back(std::move(core_row));
+    }
+
+    {
+        MenuRow train_row = make_submenu(
+            "Training & Fitness",
+            "Jason & Lucia Strength/Cardio/Focus levels, workouts, points, locks, Max Out, and Max Health/Stamina/Muscle/Weight.",
+            "self_training");
+        const int active_idx = training::character_index_from_perschar(cur_protag);
+        if (active_idx >= 0) {
+            training::CharacterSnapshot tsnap{};
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                tsnap = training_state_.snapshots[static_cast<std::size_t>(active_idx)];
+            }
+            const std::string sum = training::format_levels_summary(tsnap);
+            if (!sum.empty()) {
+                train_row.right_text = sum;
+            }
+        }
+        p.rows.push_back(std::move(train_row));
+    }
+
+    p.rows.push_back(make_toggle("God Mode", "Protects the player and lets them recover from falls normally.", st.god_mode,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.god_mode = v; }
             maybe_auto_save_toggles();
@@ -7312,12 +10953,39 @@ MenuPage Trainer::build_self_page() {
     p.rows.push_back(make_float_slider("Fast Run Speed", "Overrides ped movement rate (1.0x to 3.0x).",
         st.fast_run_mult, 1.0f, 3.0f, 0.25f, "%.2fx",
         [this](float v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); self_.fast_run_mult = std::clamp(v, 1.0f, 3.0f); }
-            maybe_auto_save_profile();
+            const float speed = sanitize_fast_run_multiplier(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                self_.fast_run_mult = speed;
+                if (speed == kNormalRunSpeed) {
+                    fast_run_reset_pending_.store(true, std::memory_order_release);
+                }
+            }
+            if (speed == kNormalRunSpeed) {
+                (void)save_profile();
+            } else {
+                maybe_auto_save_profile();
+            }
         }));
 
     p.rows.push_back(make_toggle("Infinite Stamina", "Keeps sprint and swim stamina permanently full (PCF_InfiniteStamina=540 + stamina multipliers).", st.infinite_stamina,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_stamina = v; }));
+
+    p.rows.push_back(make_toggle("Sprint Indoors",
+        "While on foot inside a valid interior, raises the move-blend cap to sprint (SET_PED_MAX_MOVE_BLEND_RATIO 3).",
+        st.sprint_indoors,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.sprint_indoors = v; }));
+
+    p.rows.push_back(make_toggle("No Restricted Areas",
+        "Clears ambient blocking spheres once a second (PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES).",
+        st.no_restricted_areas,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.no_restricted_areas = v; }));
+
+    p.rows.push_back(make_toggle("Infinite Focus", "Refills Focus while the current character's special ability is unlocked.",
+        st.infinite_focus, [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_focus = v; }
+            maybe_auto_save_toggles();
+        }));
 
     p.rows.push_back(make_toggle("Never Drown", "Disables underwater drowning via PCF_DrownsInWater=211 (false).", st.never_drown,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); self_.never_drown = v; }));
@@ -7327,6 +10995,8 @@ MenuPage Trainer::build_self_page() {
 
     p.rows.push_back(make_toggle("Noclip", "Fly freely with WASD, Space/Ctrl, Shift turbo, Alt slow.", st.noclip,
         [this](bool v) { set_noclip_enabled(v); }));
+
+    add_animal_control_rows(p);
 
     p.rows.push_back(make_float_slider("Noclip Speed", "Base flight speed in meters per second.",
         st.noclip_speed, 5.0f, 150.0f, 5.0f, "%.0f m/s",
@@ -7399,10 +11069,10 @@ MenuPage Trainer::build_self_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 auto read_one = [&](scarlett::CashBucket b, int64_t& out) -> bool {
-                    if (scarlett::read_cash_bucket(b, out)) {
+                    if (scarlett::read_cash_bucket_native(inv_, ped, b, out)) {
                         return true;
                     }
-                    return scarlett::read_cash_bucket_native(inv_, ped, b, out);
+                    return scarlett::read_cash_bucket(b, out);
                 };
                 int64_t wallet = 0, bank = 0, stash = 0;
                 const bool ok_w = read_one(scarlett::CashBucket::Wallet, wallet);
@@ -7430,8 +11100,8 @@ MenuPage Trainer::build_self_page() {
             enqueue([this, b]() {
                 const auto ped = get_player_ped();
                 int64_t bal = 0;
-                if (scarlett::read_cash_bucket(b, bal) ||
-                    scarlett::read_cash_bucket_native(inv_, ped, b, bal)) {
+                if (scarlett::read_cash_bucket_native(inv_, ped, b, bal) ||
+                    scarlett::read_cash_bucket(b, bal)) {
                     notify(std::string(scarlett::cash_bucket_name(b)) + " Cash: " + format_cash(bal));
                 } else {
                     notify(std::string(scarlett::cash_bucket_name(b)) + " cash inventory unavailable");
@@ -7440,49 +11110,245 @@ MenuPage Trainer::build_self_page() {
         },
         bucket_label));
 
-    auto add_cash_row = [&](const char* label, int64_t delta) {
+    auto cash_row = [&](const char* label, int64_t amount, bool set_balance = false) {
         p.rows.push_back(make_action(label,
-            "Adds cash directly to the selected currency bucket (" + bucket_label + ").",
-            [this, delta]() {
-                scarlett::CashBucket b = scarlett::CashBucket::Wallet;
+            "Updates " + bucket_label + " cash. Wallet limit: $1,000,000 to protect BuckMe purchases. "
+            "Use Remove Cash or Set Cash to recover an over-limit wallet.",
+            [this, amount, set_balance]() {
+                scarlett::CashBucket bucket;
                 {
                     std::lock_guard<std::mutex> lk(state_mutex_);
-                    b = clamp_cash_bucket(self_.cash_bucket);
+                    bucket = clamp_cash_bucket(self_.cash_bucket);
                 }
-                enqueue([this, b, delta]() {
-                    int64_t actual = 0;
-                    if (scarlett::add_cash_bucket(b, delta, actual)) {
-                        notify(std::string(scarlett::cash_bucket_name(b)) + " Cash: " + format_cash(actual));
+                enqueue([this, bucket, amount, set_balance]() {
+                    int64_t balance = 0;
+                    const std::string name = scarlett::cash_bucket_name(bucket);
+                    if (!scarlett::read_cash_bucket_native(inv_, get_player_ped(), bucket, balance) &&
+                        !scarlett::read_cash_bucket(bucket, balance)) {
+                        notify("Could not read " + name + " cash");
+                        return;
+                    }
+                    const auto change = scarlett::plan_cash_adjustment(bucket, balance, amount, set_balance);
+                    const bool wallet_limited = bucket == scarlett::CashBucket::Wallet && change.limited;
+                    const std::string limit = wallet_limited && change.target > 0
+                        ? " (wallet cap $1,000,000)"
+                        : (change.limited ? " (clamped to safe range)" : "");
+                    if (balance == change.target) {
+                        notify(name + " Cash: " + format_cash(balance) + limit);
+                        return;
+                    }
+                    // On live 1.0.2.1, Bank (BuckMe) deposits MUST go through the game's inventory
+                    // transaction pipeline so the funds are spendable, withdrawable, and never
+                    // desynchronize BuckMe's ledger.
+                    if (bucket == scarlett::CashBucket::Bank && change.native_delta > 0) {
+                        int64_t fits = 0;
+                        const auto tx_status = scarlett::credit_bank_transaction(change.native_delta, fits);
+                        if (tx_status == scarlett::BankCreditStatus::Submitted) {
+                            const std::string partial = (fits < change.native_delta)
+                                ? " (account limit reached)" : "";
+                            notify("BuckMe deposited +" + format_cash(fits) + partial);
+                            return;
+                        }
+                        if (tx_status != scarlett::BankCreditStatus::Unsupported) {
+                            notify(scarlett::bank_credit_status_text(tx_status));
+                            return;
+                        }
+                    }
+                    vise::NativeCall call{};
+                    call.push_u32(scarlett::cash_bucket_pathset_hash(bucket));
+                    call.push_i64(change.native_delta);
+                    int64_t fallback_actual = 0;
+                    if (inv_.call_raw(natives::hash::VISE_ADD_CASH, call) && call.return_i64() >= 0) {
+                        notify(name + " Cash: " + format_cash(call.return_i64()) + limit);
+                    } else if (scarlett::set_cash_bucket(bucket, change.target, fallback_actual)) {
+                        notify(name + " Cash: " + format_cash(fallback_actual) + limit);
                     } else {
-                        notify(std::string("Failed to update ") + scarlett::cash_bucket_name(b) + " cash");
+                        notify("Could not update " + name + " cash and HUD (requires VISE::_ADD_CASH)");
                     }
                 });
             },
             bucket_label));
     };
-    add_cash_row("Add Cash +$1,000",     1000LL);
-    add_cash_row("Add Cash +$10,000",    10000LL);
-    add_cash_row("Add Cash +$100,000",   100000LL);
-    add_cash_row("Add Cash +$1,000,000", 1000000LL);
+    cash_row("Add Cash +$1,000",       1'000);
+    cash_row("Add Cash +$10,000",     10'000);
+    cash_row("Add Cash +$100,000",   100'000);
+    cash_row("Add Cash +$1,000,000", 1'000'000);
+    cash_row("Remove Cash -$1,000",       -1'000);
+    cash_row("Remove Cash -$10,000",     -10'000);
+    cash_row("Remove Cash -$100,000",   -100'000);
+    cash_row("Remove Cash -$1,000,000", -1'000'000);
+    cash_row("Set Cash to $10,000",   10'000, true);
+    cash_row("Set Cash to $100,000", 100'000, true);
 
-    p.rows.push_back(make_action("Set Cash to $10,000,000",
-        "Sets selected currency bucket (" + bucket_label + ") balance directly to $10,000,000.",
-        [this]() {
-            scarlett::CashBucket b = scarlett::CashBucket::Wallet;
+    auto cash_amount_row = [&](const char* label, const char* verb, int sign, bool set_balance) {
+        p.rows.push_back(make_text_input(label,
+            std::string(verb) + " a typed amount ($1 to $999,999,999; '$' and commas allowed) for " +
+            bucket_label + " cash via VISE::_ADD_CASH. Wallet limit: $1,000,000.",
+            "AMOUNT",
+            [this, sign, set_balance](const std::string& raw) {
+                const auto parsed = cash_logic::parse_cash_amount(raw);
+                if (!parsed) {
+                    notify("Invalid amount: use $1 to $999,999,999");
+                    return;
+                }
+                scarlett::CashBucket bucket;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    bucket = clamp_cash_bucket(self_.cash_bucket);
+                }
+                const int64_t amount = *parsed * sign;
+                enqueue([this, bucket, amount, set_balance]() {
+                    const std::string name = scarlett::cash_bucket_name(bucket);
+                    const int64_t balance = add_cash_native(inv_, bucket, 0);
+                    if (balance < 0) {
+                        notify("Could not read " + name + " cash (requires VISE::_ADD_CASH)");
+                        return;
+                    }
+                    const auto change = scarlett::plan_cash_adjustment(bucket, balance, amount, set_balance);
+                    const std::string limit = change.limited
+                        ? (bucket == scarlett::CashBucket::Wallet && change.target > 0
+                            ? " (wallet cap $1,000,000)" : " (clamped to safe range)")
+                        : "";
+                    if (change.native_delta == 0) {
+                        notify(name + " Cash: " + format_cash(balance) + limit);
+                        return;
+                    }
+                    if (bucket == scarlett::CashBucket::Bank && change.native_delta > 0) {
+                        int64_t fits = 0;
+                        const auto tx_status = scarlett::credit_bank_transaction(change.native_delta, fits);
+                        if (tx_status == scarlett::BankCreditStatus::Submitted) {
+                            const std::string partial = (fits < change.native_delta)
+                                ? " (account limit reached)" : "";
+                            notify("BuckMe deposited +" + format_cash(fits) + partial);
+                            return;
+                        }
+                        if (tx_status != scarlett::BankCreditStatus::Unsupported) {
+                            notify(scarlett::bank_credit_status_text(tx_status));
+                            return;
+                        }
+                    }
+                    const int64_t updated = add_cash_native(inv_, bucket, change.native_delta);
+                    if (updated >= 0) {
+                        notify(name + " Cash: " + format_cash(updated) + limit);
+                    } else {
+                        notify("Could not update " + name + " cash (requires VISE::_ADD_CASH)");
+                    }
+                });
+            }));
+    };
+    cash_amount_row("Add Amount...",    "Adds",                     1, false);
+    cash_amount_row("Remove Amount...", "Removes",                 -1, false);
+    cash_amount_row("Set Amount...",    "Reads the balance and sets", 1, true);
+
+    p.rows.push_back(make_section("TRANSFER MONEY"));
+    const std::vector<std::string> bucket_choices{"Wallet", "Bank", "Stash"};
+    const scarlett::CashBucket transfer_from = clamp_cash_bucket(st.cash_transfer_from);
+    const scarlett::CashBucket transfer_to = clamp_cash_bucket(st.cash_transfer_to);
+    p.rows.push_back(make_choice("From",
+        "Bucket the money is taken from.",
+        bucket_choices,
+        static_cast<int>(transfer_from),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.cash_transfer_from = static_cast<int>(clamp_cash_bucket(idx));
+        }));
+    p.rows.push_back(make_choice("To",
+        "Bucket the money is added to. The wallet stays at or below $1,000,000.",
+        bucket_choices,
+        static_cast<int>(transfer_to),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            self_.cash_transfer_to = static_cast<int>(clamp_cash_bucket(idx));
+        }));
+    p.rows.push_back(make_text_input("Amount",
+        "Amount to transfer ($1 to $999,999,999; '$' and commas allowed).",
+        "AMOUNT",
+        [this](const std::string& raw) {
+            const auto parsed = cash_logic::parse_cash_amount(raw);
+            if (!parsed) {
+                notify("Invalid amount: use $1 to $999,999,999");
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
-                b = clamp_cash_bucket(self_.cash_bucket);
+                self_.cash_transfer_amount = *parsed;
             }
-            enqueue([this, b]() {
-                int64_t actual = 0;
-                if (scarlett::set_cash_bucket(b, 10000000LL, actual)) {
-                    notify(std::string(scarlett::cash_bucket_name(b)) + " Cash: " + format_cash(actual));
-                } else {
-                    notify(std::string("Failed to set ") + scarlett::cash_bucket_name(b) + " cash");
+            notify("Transfer Amount: " + format_cash(*parsed));
+        },
+        st.cash_transfer_amount > 0 ? format_cash(st.cash_transfer_amount) : std::string("TYPE...")));
+    p.rows.push_back(make_action("Transfer",
+        "Takes the amount from the From bucket and adds it to the To bucket via VISE::_ADD_CASH. "
+        "Refused when From has less than the amount or To would pass its limit; "
+        "if adding to To fails, the amount goes back to From.",
+        [this]() {
+            scarlett::CashBucket from;
+            scarlett::CashBucket to;
+            int64_t amount = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                from = clamp_cash_bucket(self_.cash_transfer_from);
+                to = clamp_cash_bucket(self_.cash_transfer_to);
+                amount = self_.cash_transfer_amount;
+            }
+            enqueue([this, from, to, amount]() {
+                const std::string from_name = scarlett::cash_bucket_name(from);
+                const std::string to_name = scarlett::cash_bucket_name(to);
+                const int64_t from_balance = add_cash_native(inv_, from, 0);
+                const int64_t to_balance = add_cash_native(inv_, to, 0);
+                if (from_balance < 0 || to_balance < 0) {
+                    notify("Could not read " + from_name + " / " + to_name + " cash (requires VISE::_ADD_CASH)");
+                    return;
+                }
+                const auto plan = cash_logic::plan_cash_transfer(
+                    static_cast<int>(from), static_cast<int>(to),
+                    from_balance, to_balance, amount, cash_bucket_ceiling(to));
+                if (plan.verdict != cash_logic::CashTransferVerdict::Ok) {
+                    notify(std::string("Transfer refused: ") + cash_logic::cash_transfer_verdict_text(plan.verdict));
+                    return;
+                }
+                if (to == scarlett::CashBucket::Bank) {
+                    int64_t fits = 0;
+                    const auto tx_status = scarlett::credit_bank_transaction(amount, fits);
+                    if (tx_status == scarlett::BankCreditStatus::Submitted && fits > 0) {
+                        const int64_t took = add_cash_native(inv_, from, -fits);
+                        if (took >= 0) {
+                            const std::string partial = (fits < amount) ? " (BuckMe limit reached)" : "";
+                            notify("Transferred " + format_cash(fits) + " from " + from_name + " to BuckMe" + partial);
+                        } else {
+                            notify("BuckMe deposited " + format_cash(fits) + " (could not debit " + from_name + ")");
+                        }
+                        return;
+                    }
+                    if (tx_status != scarlett::BankCreditStatus::Unsupported) {
+                        notify(std::string("Transfer refused: ") + scarlett::bank_credit_status_text(tx_status));
+                        return;
+                    }
+                }
+                auto step = cash_logic::CashTransferStep::Take;
+                while (!cash_logic::cash_transfer_step_is_final(step)) {
+                    const scarlett::CashBucket target = cash_logic::cash_transfer_step_uses_source(step) ? from : to;
+                    const int64_t result =
+                        add_cash_native(inv_, target, cash_logic::cash_transfer_step_delta(step, amount));
+                    step = cash_logic::next_cash_transfer_step(step, result);
+                }
+                switch (step) {
+                    case cash_logic::CashTransferStep::Done:
+                        notify("Transferred " + format_cash(amount) + " from " + from_name + " to " + to_name);
+                        break;
+                    case cash_logic::CashTransferStep::TakeFailed:
+                        notify("Transfer failed: could not take from " + from_name + " (nothing moved)");
+                        break;
+                    case cash_logic::CashTransferStep::RolledBack:
+                        notify("Transfer failed: could not add to " + to_name + "; " + from_name + " restored");
+                        break;
+                    default:
+                        notify("Transfer failed: could not add to " + to_name + " or restore " +
+                               format_cash(amount) + " to " + from_name);
+                        break;
                 }
             });
         },
-        bucket_label));
+        "GO"));
 
     p.rows.push_back(make_action("Unstick / Rescue Self", "Unfreezes ped/vehicle, restores collision and clears tasks.",
         [this]() {
@@ -7493,7 +11359,7 @@ MenuPage Trainer::build_self_page() {
                 vehicle_.no_gravity = false;
             }
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 const auto veh = ped.valid() ? get_player_vehicle(ped) : vise::NativeHandle{};
                 const auto target = veh.valid() ? veh : ped;
@@ -7515,17 +11381,214 @@ MenuPage Trainer::build_self_page() {
     return p;
 }
 
+// ---------------------------------------------------------------------------
+// Jason & Lucia Relationship (Self > Jason & Lucia Relationship)
+// ---------------------------------------------------------------------------
+
+void Trainer::refresh_relationship_snapshot() {
+    relationship::Snapshot snap{};
+    if (inv_.ready()) {
+        snap.value = relationship::value_from_game(
+            inv_.call<float>(natives::hash::GET_RELATIONSHIP_VALUE));
+        snap.tier = inv_.call<uint32_t>(natives::hash::GET_RELATIONSHIP_TIER);
+        snap.locked = inv_.call<bool>(natives::hash::IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED);
+        snap.valid = true;
+    }
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    relationship_snap_ = snap;
+}
+
+MenuPage Trainer::build_self_relationship_page() {
+    relationship::Snapshot snap{};
+    int32_t target = relationship::kDefaultTarget;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        snap = relationship_snap_;
+        target = relationship_target_;
+    }
+
+    MenuPage p{};
+    p.id = "self_relationship";
+    p.subtitle = "JASON & LUCIA RELATIONSHIP";
+
+    p.rows.push_back(make_action(
+        "Warning: Apply and Lock change your story save",
+        "The relationship value is story progress: the next save keeps what you set here. Back up your save first. (unconfirmed on 1.0.2.1)",
+        [this]() { notify("Relationship changes are written to your story save"); },
+        "!"));
+
+    p.rows.push_back(make_section("CURRENT"));
+
+    p.rows.push_back(make_action(
+        "Read Relationship",
+        "Reads the value (0-100) via PLAYER::_GET_RELATIONSHIP_VALUE, the tier via _GET_RELATIONSHIP_TIER, and the lock flag. (unconfirmed on 1.0.2.1)",
+        [this]() {
+            enqueue([this]() {
+                refresh_relationship_snapshot();
+                relationship::Snapshot s{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    s = relationship_snap_;
+                }
+                notify(s.valid ? ("Relationship: " + relationship::format_summary(s))
+                               : std::string("Natives unavailable"));
+            });
+        },
+        relationship::format_summary(snap)));
+
+    p.rows.push_back(make_section("SET VALUE"));
+
+    p.rows.push_back(make_choice(
+        "Target Value",
+        "Value to write on Apply (0-100 in steps of 5). Nothing changes until you press Apply.",
+        relationship::value_choice_labels(),
+        relationship::choice_index_for_value(target),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            relationship_target_ = relationship::value_for_choice_index(idx);
+        }));
+
+    p.rows.push_back(make_action(
+        "Apply Target Value",
+        "Widens the bounds to 0-100, sets the value via PLAYER::_SET_RELATIONSHIP_VALUE, then clears both bounds. (unconfirmed on 1.0.2.1)",
+        [this]() {
+            int32_t value = relationship::kDefaultTarget;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                value = relationship_target_;
+            }
+            enqueue([this, value]() {
+                if (!inv_.ready()) {
+                    notify("Natives unavailable");
+                    return;
+                }
+                for (const auto& step : relationship::build_apply_plan(value)) {
+                    switch (step.op) {
+                    case relationship::ApplyOp::SetLowerBound:
+                        inv_.call<void>(natives::hash::SET_RELATIONSHIP_VALUE_LOWER_BOUND, step.arg);
+                        break;
+                    case relationship::ApplyOp::SetUpperBound:
+                        inv_.call<void>(natives::hash::SET_RELATIONSHIP_VALUE_UPPER_BOUND, step.arg);
+                        break;
+                    case relationship::ApplyOp::SetValue:
+                        inv_.call<void>(natives::hash::SET_RELATIONSHIP_VALUE, step.arg, 0u);
+                        break;
+                    case relationship::ApplyOp::ClearLowerBound:
+                        inv_.call<void>(natives::hash::CLEAR_RELATIONSHIP_VALUE_LOWER_BOUND);
+                        break;
+                    case relationship::ApplyOp::ClearUpperBound:
+                        inv_.call<void>(natives::hash::CLEAR_RELATIONSHIP_VALUE_UPPER_BOUND);
+                        break;
+                    }
+                }
+                refresh_relationship_snapshot();
+                relationship::Snapshot s{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    s = relationship_snap_;
+                }
+                const int32_t sent = relationship::clamp_value(value);
+                const bool matched = s.valid && s.value == sent;
+                notify((matched ? "Relationship set to " : "Relationship apply sent ") +
+                       std::to_string(sent) + " (read back: " +
+                       relationship::format_summary(s) + ")");
+            });
+        },
+        std::to_string(target)));
+
+    p.rows.push_back(make_section("LOCK"));
+
+    p.rows.push_back(make_action(
+        "Lock Relationship Level",
+        "Locks the level via PLAYER::_LOCK_PROTAGONIST_RELATIONSHIP_LEVEL. Press twice within 3 seconds to confirm. Use Unlock Relationship Level below to undo on 1.0.2.1.",
+        [this]() {
+            const auto now = std::chrono::steady_clock::now();
+            bool already_locked = false;
+            bool confirmed = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                already_locked = relationship_snap_.valid && relationship_snap_.locked;
+                if (!already_locked) {
+                    if (now <= relationship_lock_confirm_until_) {
+                        relationship_lock_confirm_until_ = {};
+                        confirmed = true;
+                    } else {
+                        relationship_lock_confirm_until_ = now + std::chrono::seconds(3);
+                    }
+                }
+            }
+            if (already_locked) {
+                notify("Relationship level is already locked");
+                return;
+            }
+            if (!confirmed) {
+                notify("Press again within 3s to lock relationship level");
+                return;
+            }
+            enqueue([this]() {
+                if (!inv_.ready()) {
+                    notify("Natives unavailable");
+                    return;
+                }
+                if (!inv_.call<bool>(natives::hash::IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED)) {
+                    inv_.call<void>(natives::hash::LOCK_PROTAGONIST_RELATIONSHIP_LEVEL);
+                }
+                refresh_relationship_snapshot();
+                bool locked = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    locked = relationship_snap_.locked;
+                }
+                notify(locked ? "Relationship level locked" : "Relationship level did not lock");
+            });
+        },
+        snap.valid ? (snap.locked ? "LOCKED" : "UNLOCKED") : "?"));
+
+    p.rows.push_back(make_action(
+        "Unlock Relationship Level",
+        "Clears the relationship level lock flag directly on GTA VI 1.0.2.1 so relationship level can change again.",
+        [this]() {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                relationship_lock_confirm_until_ = {};
+            }
+            enqueue([this]() {
+                if (!inv_.ready()) {
+                    notify("Natives unavailable");
+                    return;
+                }
+                const bool cleared = scarlett::unlock_protagonist_relationship_level();
+                refresh_relationship_snapshot();
+                bool locked = false;
+                bool valid = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    valid = relationship_snap_.valid;
+                    locked = relationship_snap_.locked;
+                }
+                if (cleared && valid && !locked) {
+                    notify("Relationship level unlocked");
+                } else if (cleared) {
+                    notify("Relationship unlock written (check status)");
+                } else {
+                    notify("Relationship unlock unavailable (requires live 1.0.2.1)");
+                }
+            });
+        },
+        snap.valid ? (snap.locked ? "UNLOCK" : "OK") : "?"));
+
+    return p;
+}
+
 MenuPage Trainer::build_protagonist_page() {
     uint32_t cur_protag = 0u;
     bool has_pre_swap = false;
     vise::Vec3 pre_swap_pos{};
-    float pre_swap_hdg = 0.0f;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         cur_protag = cached_protagonist_hash_;
         has_pre_swap = has_pre_swap_spot_;
         pre_swap_pos = last_pre_swap_pos_;
-        pre_swap_hdg = last_pre_swap_hdg_;
     }
 
     const char* cur_name = scarlett::protagonist_name_from_hash(cur_protag);
@@ -7645,6 +11708,287 @@ MenuPage Trainer::build_protagonist_page() {
     return p;
 }
 
+// ---------------------------------------------------------------------------
+// Self > Criminal Profile (story temperament)
+// Research credit (MIT): ACDevkit/Kerosene research/temperament + src/criminal.cpp
+// (score keyed by joaat("jason") / joaat("lucia"), tier bands, Irredeemable condition 3).
+// ---------------------------------------------------------------------------
+
+uint32_t Trainer::resolve_criminal_profile_key(vise::NativeHandle ped, int character) const noexcept {
+    if (character == 1 || character == 2) {
+        return criminal_profile::key_for_choice(character, 0u);
+    }
+    if (!inv_.ready()) {
+        return 0u;
+    }
+    uint32_t perschar = ped.valid() ? scarlett::resolve_ped_perschar_hash(inv_, ped) : 0u;
+    if (perschar == 0u && ped.valid()) {
+        perschar = story_protagonist_perschar_for_model(inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, ped));
+    }
+    if (perschar == 0u) {
+        perschar = inv_.call<uint32_t>(natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0));
+    }
+    return criminal_profile::key_for_perschar(perschar);
+}
+
+bool Trainer::read_criminal_profile(uint32_t key, float& value, int32_t& level, int32_t& condition) const noexcept {
+    if (key == 0u || !inv_.ready()) {
+        return false;
+    }
+    vise::NativeCall vc{};
+    vc.push_i32(static_cast<int32_t>(key));
+    if (!inv_.call_raw(natives::hash::GET_STORY_CHAR_TEMPERAMENT_VALUE, vc) || vc.ctx.return_count < 1u) {
+        return false;
+    }
+    value = vc.return_f32();
+    if (!std::isfinite(value)) {
+        return false;
+    }
+    vise::NativeCall lc{};
+    lc.push_u32(key);
+    level = (inv_.call_raw(natives::hash::GET_STORY_CHAR_TEMPERAMENT_LEVEL, lc) && lc.ctx.return_count >= 1u)
+                ? lc.return_i32() : 0;
+    vise::NativeCall cc{};
+    cc.push_u32(key);
+    condition = (inv_.call_raw(natives::hash::GET_STORY_CHAR_TEMPERAMENT_CONDITION, cc) && cc.ctx.return_count >= 1u)
+                    ? cc.return_i32() : criminal_profile::kConditionNone;
+    return true;
+}
+
+void Trainer::run_criminal_profile_plan(uint32_t key, float current_value, const criminal_profile::ApplyPlan& plan) {
+    if (key == 0u || !criminal_profile::plan_has_work(plan)) {
+        return;
+    }
+    if (plan.set_condition) {
+        inv_.call<void>(natives::hash::SET_STORY_CHAR_TEMPERAMENT_CONDITION, static_cast<int32_t>(key), plan.condition);
+    }
+    if (plan.delta != 0) {
+        // (i32 key, i32 amount, f32 extra): amount carries the whole-number delta, extra stays 0.
+        inv_.call<void>(natives::hash::ADD_STORY_CHAR_TEMPERAMENT_DELTA, static_cast<int32_t>(key), plan.delta, 0.0f);
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.verify_pending = true;
+        criminal_.verify_key = key;
+        criminal_.verify_before = current_value;
+        criminal_.verify_target = plan.target_value;
+        criminal_.refresh_timer = 0.0;
+    }
+}
+
+void Trainer::apply_criminal_profile_tick(vise::NativeHandle ped, double dt) {
+    CriminalProfileState st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.refresh_timer += dt;
+        criminal_.lock_timer += dt;
+        if (criminal_.refresh_timer < 1.0) {
+            return;
+        }
+        criminal_.refresh_timer = 0.0;
+        st = criminal_;
+    }
+    if (!menu_open_.load(std::memory_order_acquire) && !st.lock && !st.verify_pending) {
+        return;
+    }
+
+    // A delta that left the score where it was gets finished by the direct value setter.
+    if (st.verify_pending) {
+        float v = 0.0f;
+        int32_t l = 0;
+        int32_t c = 0;
+        if (read_criminal_profile(st.verify_key, v, l, c) &&
+            criminal_profile::delta_had_no_effect(st.verify_before, v, st.verify_target)) {
+            inv_.call<void>(natives::hash::SET_STORY_CHAR_TEMPERAMENT_VALUE, st.verify_key, st.verify_target);
+            char buf[128]{};
+            std::snprintf(buf, sizeof(buf), "criminal profile: delta did not move %s (%.1f), set %.1f directly",
+                          criminal_profile::name_for_key(st.verify_key), static_cast<double>(v),
+                          static_cast<double>(st.verify_target));
+            log(VISE_LOG_INFO, buf);
+        }
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.verify_pending = false;
+    } else if (st.lock && st.lock_key != 0u && st.lock_timer >= 3.0) {
+        float v = 0.0f;
+        int32_t l = 0;
+        int32_t c = 0;
+        if (read_criminal_profile(st.lock_key, v, l, c)) {
+            const auto plan = criminal_profile::plan_relock(v, c, st.lock_value, st.lock_condition);
+            run_criminal_profile_plan(st.lock_key, v, plan);
+        }
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        criminal_.lock_timer = 0.0;
+    }
+
+    const uint32_t key = resolve_criminal_profile_key(ped, st.character);
+    float value = 0.0f;
+    int32_t level = 0;
+    int32_t condition = 0;
+    const bool ok = read_criminal_profile(key, value, level, condition);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    criminal_.have_read = ok;
+    criminal_.key = key;
+    criminal_.value = value;
+    criminal_.level = level;
+    criminal_.condition = condition;
+}
+
+MenuPage Trainer::build_criminal_profile_page() {
+    CriminalProfileState st{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        st = criminal_;
+    }
+
+    const char* who = criminal_profile::name_for_key(st.key);
+    std::string status = "Reading...";
+    if (st.have_read) {
+        status = criminal_profile::status_text(
+            criminal_profile::tier_from_game(st.level, st.condition, st.value), st.value);
+    } else if (st.key == 0u && st.character == 0) {
+        status = "No story protagonist";
+    }
+
+    MenuPage p{};
+    p.id = "self_criminal_profile";
+    p.subtitle = "CRIMINAL PROFILE";
+
+    p.rows.push_back(make_section("CHARACTER"));
+    p.rows.push_back(make_choice(
+        "Character",
+        "Whose Criminal Profile to read and change: the protagonist you control now, Jason, or Lucia.",
+        std::vector<std::string>(criminal_profile::kCharacterChoices.begin(), criminal_profile::kCharacterChoices.end()),
+        std::clamp(st.character, 0, static_cast<int>(criminal_profile::kCharacterChoices.size()) - 1),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            criminal_.character = std::clamp(idx, 0, static_cast<int>(criminal_profile::kCharacterChoices.size()) - 1);
+            criminal_.have_read = false;
+            if (!criminal_.verify_pending) criminal_.refresh_timer = 1.0;
+        }));
+    p.rows.push_back(make_action(
+        who[0] != '\0' ? std::string("Current Profile (") + who + ")" : std::string("Current Profile"),
+        "The tier and score the game has now (score -100 Psycho .. +10 Professional; Irredeemable is a separate condition). Refreshes every second while the menu is open.",
+        [this]() {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (!criminal_.verify_pending) criminal_.refresh_timer = 1.0;
+        },
+        status));
+
+    p.rows.push_back(make_section("CHANGE PROFILE"));
+    p.rows.push_back(make_choice(
+        "Target Profile",
+        "Professional (score 0), Hardened (-26), Violent (-56), Psycho (-85), or Irredeemable (condition 3, score kept). Press Apply to set it.",
+        std::vector<std::string>(criminal_profile::kTierNames.begin(), criminal_profile::kTierNames.end()),
+        std::clamp(st.target_tier, 0, criminal_profile::kTierCount - 1),
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            criminal_.target_tier = std::clamp(idx, 0, criminal_profile::kTierCount - 1);
+        }));
+    p.rows.push_back(make_action(
+        "Apply Target Profile",
+        "Moves the score to the target tier through PLAYER::_ADD_STORY_CHARACTER_TEMPERAMENT_DELTA (delta = target - current) and sets or clears the Irredeemable condition (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                CriminalProfileState cur{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    cur = criminal_;
+                }
+                const uint32_t key = resolve_criminal_profile_key(get_player_ped(), cur.character);
+                if (key == 0u) {
+                    notify("Criminal Profile: no story protagonist (Jason or Lucia) to change");
+                    return;
+                }
+                float value = 0.0f;
+                int32_t level = 0;
+                int32_t condition = 0;
+                if (!read_criminal_profile(key, value, level, condition)) {
+                    notify("Criminal Profile: the game did not answer (natives unavailable)");
+                    return;
+                }
+                const std::string name = criminal_profile::name_for_key(key);
+                const std::string tier = criminal_profile::tier_name(cur.target_tier);
+                const auto plan = criminal_profile::plan_apply(value, condition, cur.target_tier);
+                if (!criminal_profile::plan_has_work(plan)) {
+                    notify(name + " is already " + tier);
+                    return;
+                }
+                run_criminal_profile_plan(key, value, plan);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (criminal_.lock && criminal_.lock_key == key) {
+                        criminal_.lock_value = plan.target_value;
+                        criminal_.lock_condition = plan.condition;
+                    }
+                    // A pending delta check keeps the 1 s wait run_criminal_profile_plan set, so a delta
+                    // that lands late is not finished a second time by the value setter.
+                    if (!criminal_.verify_pending) {
+                        criminal_.refresh_timer = 1.0;
+                    }
+                }
+                char buf[160]{};
+                std::snprintf(buf, sizeof(buf), "criminal profile: %s %.1f (condition %d) -> %s, delta %d",
+                              name.c_str(), static_cast<double>(value), condition, tier.c_str(), plan.delta);
+                log(VISE_LOG_INFO, buf);
+                notify(name + "'s Criminal Profile set to " + tier + " (story save)");
+            });
+        },
+        "APPLY"));
+    p.rows.push_back(make_action(
+        "Warning: Changes Your Story Save",
+        "The Criminal Profile is story progress: the next save (or autosave) keeps what you apply here. The pause menu and the check-in screen follow it.",
+        []() {},
+        "!"));
+    p.rows.push_back(make_toggle(
+        "Lock Profile",
+        "Keeps this character's score and condition where they are now (or where Apply sets them): checked every 3 seconds and put back through the delta native when the game moves them. Saved with the menu profile and put back after a restart.",
+        st.lock,
+        [this](bool on) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                criminal_.lock = on;
+                if (!on) {
+                    criminal_.lock_key = 0u;
+                }
+            }
+            if (!on) {
+                maybe_auto_save_profile();
+                return;
+            }
+            enqueue([this]() {
+                int character = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (!criminal_.lock) return;
+                    character = criminal_.character;
+                }
+                const uint32_t key = resolve_criminal_profile_key(get_player_ped(), character);
+                float value = 0.0f;
+                int32_t level = 0;
+                int32_t condition = 0;
+                const bool ok = read_criminal_profile(key, value, level, condition);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (!ok) {
+                        criminal_.lock = false;
+                    } else {
+                        criminal_.lock_key = key;
+                        criminal_.lock_value = value;
+                        criminal_.lock_condition = condition;
+                        criminal_.lock_timer = 0.0;
+                    }
+                }
+                if (!ok) {
+                    notify("Criminal Profile: nothing to lock (no story protagonist or natives unavailable)");
+                    maybe_auto_save_profile();
+                    return;
+                }
+                maybe_auto_save_profile();
+                notify(std::string(criminal_profile::name_for_key(key)) + "'s Criminal Profile locked on " +
+                       criminal_profile::status_text(criminal_profile::tier_from_game(level, condition, value), value));
+            });
+        }));
+    return p;
+}
+
 MenuPage Trainer::build_bodyguards_page() {
     BodyguardState bst{};
     {
@@ -7691,8 +12035,8 @@ MenuPage Trainer::build_bodyguards_page() {
         "PARTNER"));
 
     p.rows.push_back(make_action(
-        "Spawn Bodyguard (Async)",
-        "Enqueues PED::_CREATE_PED_OUTFIT (13-cell ABI, +0x30 pad=0, radians heading, resId=0) nearby.",
+        "Spawn Random Bodyguard",
+        "Spawns a loaded ped nearby via the crash-free 1.0.2.1 TLS ped task spawner and recruits them into your squad.",
         [this]() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
@@ -7705,38 +12049,19 @@ MenuPage Trainer::build_bodyguards_page() {
                     notify("No loaded ped model available");
                     return;
                 }
-                const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
-                const float hdg_rad = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
-                const float safe_hdg = std::isfinite(hdg_rad) ? hdg_rad : 0.0f;
-                const vise::Vec3 spawn_pos{
-                    pos.x - std::sin(safe_hdg) * 3.0f,
-                    pos.y + std::cos(safe_hdg) * 3.0f,
-                    pos.z,
-                };
-                inv_.call<void>(natives::hash::REQUEST_MODEL, model64);
-                const uint64_t task_handle = inv_.call<uint64_t>(
-                    natives::hash::CREATE_PED_OUTFIT,
-                    model64,
-                    spawn_pos,
-                    safe_hdg,
-                    false,                  // +0x20 bRegisterAsNetworkObject
-                    false,                  // +0x28 bScriptHostPed
-                    uint64_t{0},            // +0x30 MANDATORY unread padding slot
-                    uint64_t{0},            // +0x38 outfitSpec lo
-                    uint64_t{0},            // +0x40 outfitSpec hi
-                    true,                   // +0x48 bApplyGroundHeightOffset
-                    uint64_t{0},            // +0x50 optionalMetaTags (nullptr)
-                    uint64_t{0},            // +0x58 callbackHandle
-                    static_cast<int32_t>(0) // +0x60 scriptResourceId = 0 (NEVER -1!)
-                );
-                if (task_handle != 0u) {
-                    notify("Async bodyguard spawn queued");
-                } else {
-                    notify("Bodyguard spawn requested");
-                }
+                begin_bodyguard_spawn_on_tick(ped, model64, "Bodyguard (" + format_hash64(model64) + ")");
             });
         },
-        "ASYNC"));
+        "SPAWN"));
+
+    {
+        MenuRow any_npc_row = make_submenu(
+            "Spawn Any NPC as Bodyguard",
+            "Pick any of 2,530 named NPCs, SWAT, police, gang members, animals, or custom 0xHash to spawn as your bodyguard.",
+            "bg_spawn_hub");
+        any_npc_row.right_text = std::to_string(ped_catalog::kPedCatalog.size());
+        p.rows.push_back(std::move(any_npc_row));
+    }
 
     p.rows.push_back(make_section("SQUAD MANAGEMENT"));
 
@@ -7960,7 +12285,150 @@ MenuPage Trainer::build_wanted_page() {
             });
         }));
 
+    p.rows.push_back(make_submenu("Criminal Record & Heat",
+        "Clear crime record, absolve witnesses/recognition, timed law exemption, live pursuer count.",
+        "wanted_record"));
+
     return p;
+}
+
+MenuPage Trainer::build_wanted_record_page() {
+    WantedState wst{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        wst = wanted_;
+    }
+    const uint32_t pursuers = law_pursuers_cached_.load(std::memory_order_acquire);
+    const int exemption_idx = clamp_law_exemption_index(wst.law_exemption_index);
+
+    MenuPage p{};
+    p.id = "wanted_record";
+    p.subtitle = "CRIMINAL RECORD & HEAT";
+
+    p.rows.push_back(make_section("STATUS"));
+    p.rows.push_back(make_action(law_pursuers_label(pursuers),
+        "Live LAW::_GET_NUM_LAW_PURSUERS (CPed +0x5DD9) for your ped, refreshed twice a second.",
+        {}));
+
+    p.rows.push_back(make_section("RECORD & IDENTITY"));
+    p.rows.push_back(make_action("Clear Crime Record",
+        "LAW::_CLEAR_CRIME_RECORD_FOR_PED on your ped (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::ClearCrimeRecord, ped);
+                notify("Crime record cleared");
+            });
+        }));
+    p.rows.push_back(make_action("Absolve Crimes",
+        "LAW::_ABSOLVE_PED_CRIMES: drops crimes the law holds against you (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::AbsolveCrimes, ped);
+                notify("Crimes absolved");
+            });
+        }));
+    p.rows.push_back(make_action("Absolve Witnesses",
+        "LAW::_ABSOLVE_PED_FROM_WITNESSES: witnesses forget what they saw (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::AbsolveWitnesses, ped);
+                notify("Witnesses absolved");
+            });
+        }));
+    p.rows.push_back(make_action("Absolve Recognition",
+        "LAW::_ABSOLVE_PED_RECOGNITION: police forget your face and outfit (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                run_heat_wipe_step(HeatWipeStep::AbsolveRecognition, ped);
+                notify("Recognition absolved");
+            });
+        }));
+    p.rows.push_back(make_action("Wipe All Heat & ID",
+        "Runs Clear Crime Record, Absolve Crimes, Absolve Witnesses and Absolve Recognition in order (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                for (const HeatWipeStep step : kHeatWipePlan) {
+                    run_heat_wipe_step(step, ped);
+                }
+                notify("Heat and identity wiped");
+            });
+        },
+        "ALL"));
+
+    p.rows.push_back(make_section("LAW EXEMPTION & WITNESSES"));
+    std::vector<std::string> exemption_choices;
+    exemption_choices.reserve(kLawExemptionSecondsChoices.size());
+    for (const int sec : kLawExemptionSecondsChoices) {
+        exemption_choices.push_back(law_exemption_choice_label(sec));
+    }
+    p.rows.push_back(make_choice("Exemption Duration", "Length used by Timed Law Exemption.",
+        std::move(exemption_choices), exemption_idx,
+        [this](int idx) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            wanted_.law_exemption_index = clamp_law_exemption_index(idx);
+        }));
+    p.rows.push_back(make_action("Timed Law Exemption",
+        "LAW::_SET_PED_TIMED_LAW_EXEMPTION for the chosen duration (unconfirmed on 1.0.2.1).",
+        [this]() {
+            int idx = kDefaultLawExemptionIndex;
+            { std::lock_guard<std::mutex> lk(state_mutex_); idx = wanted_.law_exemption_index; }
+            const int seconds = law_exemption_seconds_for_index(idx);
+            enqueue([this, seconds]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                inv_.call<void>(natives::hash::SET_PED_TIMED_LAW_EXEMPTION, ped, uint32_t{0u},
+                                static_cast<float>(seconds));
+                notify("Law exemption for " + law_exemption_choice_label(seconds));
+            });
+        }));
+    p.rows.push_back(make_action("Revoke Law Exemption",
+        "LAW::_REVOKE_PED_TIMED_LAW_EXEMPTION ends an active exemption (unconfirmed on 1.0.2.1).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) { notify("Local player not ready"); return; }
+                inv_.call<void>(natives::hash::REVOKE_PED_TIMED_LAW_EXEMPTION, ped, uint32_t{0u});
+                notify("Law exemption revoked");
+            });
+        }));
+    p.rows.push_back(make_toggle("Auto-suppress Witness Reports",
+        "LAW::_SUPPRESS_WITNESS_REPORTS_FOR_PED every tick: witnesses stop phoning in your crimes.",
+        wst.auto_suppress_witness_reports,
+        [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); wanted_.auto_suppress_witness_reports = v; }
+            notify(v ? "Witness report suppression ON" : "Witness report suppression OFF");
+        }));
+
+    return p;
+}
+
+void Trainer::run_heat_wipe_step(HeatWipeStep step, vise::NativeHandle ped) {
+    // Layouts from the 1.0.2.1 rage.tools sweep (docs/re-shards); argument meaning
+    // beyond the Ped is not documented, so pass the neutral "any / all" values.
+    switch (step) {
+    case HeatWipeStep::ClearCrimeRecord:
+        inv_.call<void>(natives::hash::CLEAR_CRIME_RECORD_FOR_PED, ped, true);
+        break;
+    case HeatWipeStep::AbsolveCrimes:
+        inv_.call<void>(natives::hash::ABSOLVE_PED_CRIMES, ped, int32_t{0}, vise::NativeHandle{});
+        break;
+    case HeatWipeStep::AbsolveWitnesses:
+        inv_.call<void>(natives::hash::ABSOLVE_PED_FROM_WITNESSES, ped, int32_t{0}, true);
+        break;
+    case HeatWipeStep::AbsolveRecognition:
+        inv_.call<void>(natives::hash::ABSOLVE_PED_RECOGNITION, ped, uint32_t{0u}, vise::NativeHandle{});
+        break;
+    }
 }
 
 MenuPage Trainer::build_vehicle_page() {
@@ -7995,13 +12463,11 @@ MenuPage Trainer::build_vehicle_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
+                runtime_ext_->handling_tracker.clear_vehicle(veh);
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(6));
                 inv_.call<void>(natives::hash::SET_VEHICLE_TYRE_FIXED, veh, static_cast<int32_t>(7));
                 inv_.call<void>(natives::hash::RESET_VEHICLE_WHEELS, veh, true);
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_MUD_LEVEL_FOR_VEHICLE, veh, 0.0f);
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+                clean_vehicle(inv_, veh);
                 refill_vehicle_nitrous_and_fuel(inv_, veh);
                 notify("Full Pit Stop complete (Repaired, Washed, Refueled, Wheels Fixed)");
             });
@@ -8170,8 +12636,9 @@ MenuPage Trainer::build_vehicle_page() {
         },
         "PIN"));
 
+    p.rows.push_back(make_submenu("My Garage", "Save and restore your customized vehicles.", "veh_garage"));
     p.rows.push_back(make_submenu("Vehicle Spawner",
-        "Spawn all " + std::to_string(kVehicleCatalog.size()) + " verified GTA VI 1.0.2.1 vehicles across " +
+        "Spawn " + std::to_string(kVehicleCatalog.size() + kVehicleVariants.size()) + " vehicle configurations across " +
         std::to_string(kVehicleCategories.size()) + " classes.",
         "veh_spawner"));
     p.rows.push_back(make_submenu(
@@ -8185,6 +12652,9 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_submenu("Sirens, Lights & Appearance",
         "Verified 1.0.2.1 sirens, fullbeam/all lights, dirt & interior sliders, engine health, nitrous, plate.",
         "veh_extras"));
+    p.rows.push_back(make_submenu("Handling & Stance",
+        "Drift mode, engine power/torque, top speed boost, brake strength/bias, slammed suspension, camber, and track width (1.0.2.1).",
+        "veh_handling"));
 
     p.rows.push_back(make_action("Warp Into Nearest Vehicle", "Finds the closest empty vehicle within 75m and warps you into driver seat.",
         [this]() {
@@ -8193,10 +12663,11 @@ MenuPage Trainer::build_vehicle_page() {
                 if (!ped.valid()) { notify("Local player not ready"); return; }
                 const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
                 vise::NativeHandle veh{};
-                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh, addon_.handle, addon_.model)) {
+                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh, addon_handle_, addon_hash_)) {
                     notify("No empty vehicle within 75m");
                     return;
                 }
+                // This may be a street vehicle. Only spawn completion schedules tracker cleanup.
                 scarlett::unlock_and_clear_hotwire(inv_, veh);
                 inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, ped, veh, static_cast<int32_t>(-1));
                 inv_.call<void>(natives::hash::SET_VEHICLE_ENGINE_ON, veh, true, true, false);
@@ -8244,7 +12715,15 @@ MenuPage Trainer::build_vehicle_page() {
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.prevent_auto_shuffle = v; }));
 
     p.rows.push_back(make_toggle("Auto-Clean", "Continuously keeps your current vehicle spotless.", vst.auto_clean,
-        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.auto_clean = v; }));
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.auto_clean = v;
+            if (v) {
+                vehicle_.dirt_level = 0.0f;
+                vehicle_.interior_dirt_level = 0.0f;
+                vehicle_.mud_level = 0.0f;
+            }
+        }));
 
     p.rows.push_back(make_toggle("Auto-Flip Upright", "Automatically rights your vehicle when overturned.", vst.auto_flip,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.auto_flip = v; }));
@@ -8254,21 +12733,21 @@ MenuPage Trainer::build_vehicle_page() {
 
     p.rows.push_back(make_section("BOOST & NITROUS"));
 
-    p.rows.push_back(make_action("Repair & Wash Now", "Repairs chassis, all 6 tyres, engine/body/petrol tank (1.0), and deep-washes dirt.",
+    p.rows.push_back(make_action("Repair & Wash Now", "Repairs chassis, all 8 tyres, engine/body/petrol tank (1.0), and deep-washes dirt.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.dirt_level = 0.0f;
                 vehicle_.interior_dirt_level = 0.0f;
+                vehicle_.mud_level = 0.0f;
                 vehicle_.engine_health = 1.0f;
             }
             enqueue([this]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 repair_vehicle_full(inv_, veh);
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
+                runtime_ext_->handling_tracker.clear_vehicle(veh);
+                clean_vehicle(inv_, veh);
                 notify("Vehicle repaired & washed");
             });
         }));
@@ -8322,6 +12801,11 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_toggle("Horn Boost (Hold E)", "Hold Horn (E) while driving with menu closed for smooth forward boost.", vst.horn_boost,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.horn_boost = v; }));
 
+    p.rows.push_back(make_toggle("Auto Drive to Waypoint",
+        "Drives the current vehicle to the map waypoint (TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2). Set a pin first.",
+        vst.auto_drive,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.auto_drive = v; }));
+
     p.rows.push_back(make_toggle("Rainbow Paint Cycle", "Cycles through verified 1.0.2.1 curated paint presets every ~0.45s while driving.", vst.rainbow_paint,
         [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.rainbow_paint = v; }));
 
@@ -8352,8 +12836,31 @@ MenuPage Trainer::build_vehicle_page() {
         [this](float v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.top_speed_mult = v; }
             enqueue([this, v]() {
+                auto& ext = *runtime_ext_;
                 const auto veh = get_player_vehicle(get_player_ped());
-                if (veh.valid()) apply_vehicle_top_speed_mult(inv_, veh, v);
+                if (!veh.valid()) {
+                    return;
+                }
+                VehicleHandlingTuning cur{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    cur = vehicle_.handling;
+                }
+                const EffectiveVehicleHandling eff = compute_effective_vehicle_handling(cur, v);
+                if (eff.active) {
+                    inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                    inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
+                    ext.handling_tracker.record_base_applied(veh, eff);
+                    ext.handling_veh = veh;
+                    ext.top_speed_veh = veh;
+                } else {
+                    apply_vehicle_top_speed_mult(inv_, veh, 1.0f);
+                    inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                    ext.handling_veh = {};
+                    ext.top_speed_veh = {};
+                    ext.handling_tracker.reset();
+                }
             });
         }));
 
@@ -8419,31 +12926,21 @@ MenuPage Trainer::build_vehicle_page() {
         {"Off", "On"}, vst.lights_mode == 2 ? 1 : 0,
         [this](int idx) {
             const int32_t mode = (idx >= 1) ? 2 : 1;
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.lights_mode = mode; }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.lights_mode = mode;
+                if (mode == 1) vehicle_.fullbeam = false;
+            }
             enqueue([this, mode]() {
                 const auto veh = get_player_vehicle(get_player_ped());
-                if (veh.valid()) inv_.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, mode);
+                if (veh.valid()) apply_vehicle_headlights_mode(inv_, veh, mode);
             });
         }));
 
     p.rows.push_back(make_toggle("Hazard Lights",
-        "Flashes both native indicator groups together.",
+        "Turns on both indicators: _SET_VEHICLE_ALL_LIGHTS_ON, SET_VEHICLE_INDICATOR_LIGHTS per side, and the left (0xE91D4563) and right (0xF9C8D7FC) groups held on via _SET_LIGHTS_STATE while on. Release All Light Overrides also switches it off. (blinking unconfirmed on 1.0.2.1)",
         vst.hazards,
-        [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = v; }
-            enqueue([this, v]() {
-                auto& ext = runtime_ext(this);
-                const auto veh = get_player_vehicle(get_player_ped());
-                if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                if (ext.hazards_veh.valid() && !handles_equal(ext.hazards_veh, veh) &&
-                    inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
-                    apply_hazards(inv_, ext.hazards_veh, false,
-                        handles_equal(ext.light_override_veh, ext.hazards_veh) ? ext.light_override_mask : 0u);
-                }
-                apply_hazards(inv_, veh, v, handles_equal(ext.light_override_veh, veh) ? ext.light_override_mask : 0u);
-                ext.hazards_veh = v ? veh : vise::NativeHandle{};
-            });
-        }));
+        [this](bool v) { set_hazard_lights(v); }));
 
     p.rows.push_back(make_toggle("Interior Light", "Toggles cabin interior dome light.", vst.interior_light,
         [this](bool v) {
@@ -8481,7 +12978,7 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_action("Delete Current Vehicle", "Removes your current vehicle from the world.",
         [this]() {
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 const auto veh = get_player_vehicle(ped);
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
@@ -8533,41 +13030,29 @@ MenuPage Trainer::build_vehicle_mods_page() {
                       preset.primary_r, preset.primary_g, preset.primary_b);
         p.rows.push_back(make_action(
             "Paint: " + pname,
-            preset.description,
+            std::string(preset.description) + " Uses the closest paint items available on this build.",
             [this, preset, pname]() {
-                {
-                    std::lock_guard<std::mutex> lk(state_mutex_);
-                    vehicle_.last_paint_preset_name = pname;
-                }
                 enqueue([this, preset, pname]() {
                     const auto veh = get_player_vehicle(get_player_ped());
                     if (!veh.valid()) {
                         notify("Not in a vehicle");
                         return;
                     }
-                    const auto paints = scarlett::enumerate_paint_mod_items(inv_);
-                    uint32_t primary_hash = 0u;
-                    uint32_t secondary_hash = 0u;
-                    const bool ok1 = scarlett::find_closest_paint_mod_item(
-                        paints, preset.primary_r, preset.primary_g, preset.primary_b,
-                        scarlett::kSlotPaint1, primary_hash);
-                    const bool ok2 = scarlett::find_closest_paint_mod_item(
-                        paints, preset.secondary_r, preset.secondary_g, preset.secondary_b,
-                        scarlett::kSlotPaint2, secondary_hash);
-                    if (!ok1 && !ok2) {
-                        notify("Paint catalog unavailable (requires live 1.0.2.1 g_ModItemCatalog)");
+                    if (!apply_paint_preset(veh, preset)) {
+                        notify("No compatible paint items are available for this vehicle");
                         return;
                     }
-                    if (ok1) {
-                        inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, primary_hash, false);
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        vehicle_.last_paint_preset_name = pname;
                     }
-                    if (ok2 && secondary_hash != primary_hash) {
-                        inv_.call<void>(natives::hash::SET_VEHICLE_MOD_ADD, veh, secondary_hash, false);
-                    }
-                    notify("Applied paint preset: " + pname);
+                    notify("Requested paint preset: " + pname);
                 });
             },
             rgb_badge));
+        p.rows.back().picture = {0, art::Style::Paint, "PAINT",
+            art::rgba(preset.primary_r, preset.primary_g, preset.primary_b),
+            art::rgba(preset.secondary_r, preset.secondary_g, preset.secondary_b)};
     }
 
     p.rows.push_back(make_section("WINDOW TINT, ROOF, WHEELS & MUD"));
@@ -8634,7 +13119,11 @@ MenuPage Trainer::build_vehicle_mods_page() {
         vst.mud_level, 0.0f, 1.0f, 0.05f, "%.2f",
         [this](float v) {
             const float clamped = sanitize_unit_float(v, 0.0f);
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.mud_level = clamped; }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.mud_level = clamped;
+                if (clamped > 0.0f) vehicle_.auto_clean = false;
+            }
             enqueue([this, clamped]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
@@ -8778,13 +13267,13 @@ MenuPage Trainer::build_vehicle_mods_page() {
                     notify("Not in a vehicle");
                     return;
                 }
-                const uint32_t active = inv_.call<uint32_t>(
-                    natives::hash::GET_CURRENT_MOD_ITEM_IN_SLOT, veh, scarlett::kTrackerSlotHash);
-                if (active == 0u || active == 0xFFFFFFFFu) {
+                uint32_t active = 0u;
+                const int detected = scarlett::remove_vehicle_trackers(inv_, veh, &active);
+                scarlett::clear_vehicle_theft_and_alarm_state(inv_, veh);
+                if (detected <= 0 || active == 0u) {
                     notify("No tracker installed in TRACKER slot");
                     return;
                 }
-                inv_.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, veh, active);
                 const char* known = scarlett::mod_part_name_from_hash(active);
                 char buf[96]{};
                 std::snprintf(buf, sizeof(buf), "Removed tracker: %s (0x%08X)",
@@ -8881,11 +13370,15 @@ MenuPage Trainer::build_vehicle_extras_page() {
         {"Off", "On"}, vst.lights_mode == 2 ? 1 : 0,
         [this](int idx) {
             const int32_t mode = (idx >= 1) ? 2 : 1;
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.lights_mode = mode; }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.lights_mode = mode;
+                if (mode == 1) vehicle_.fullbeam = false;
+            }
             enqueue([this, mode]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
-                    inv_.call<void>(natives::hash::SET_VEHICLE_LIGHTS, veh, mode);
+                    apply_vehicle_headlights_mode(inv_, veh, mode);
                 }
             });
         }));
@@ -8903,23 +13396,9 @@ MenuPage Trainer::build_vehicle_extras_page() {
         }));
 
     p.rows.push_back(make_toggle("Hazard Lights",
-        "Flashes both native indicator groups together.",
+        "Turns on both indicators: _SET_VEHICLE_ALL_LIGHTS_ON, SET_VEHICLE_INDICATOR_LIGHTS per side, and the left (0xE91D4563) and right (0xF9C8D7FC) groups held on via _SET_LIGHTS_STATE while on. Release All Light Overrides also switches it off. (blinking unconfirmed on 1.0.2.1)",
         vst.hazards,
-        [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.hazards = v; }
-            enqueue([this, v]() {
-                auto& ext = runtime_ext(this);
-                const auto veh = get_player_vehicle(get_player_ped());
-                if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                if (ext.hazards_veh.valid() && !handles_equal(ext.hazards_veh, veh) &&
-                    inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ext.hazards_veh)) {
-                    apply_hazards(inv_, ext.hazards_veh, false,
-                        handles_equal(ext.light_override_veh, ext.hazards_veh) ? ext.light_override_mask : 0u);
-                }
-                apply_hazards(inv_, veh, v, handles_equal(ext.light_override_veh, veh) ? ext.light_override_mask : 0u);
-                ext.hazards_veh = v ? veh : vise::NativeHandle{};
-            });
-        }));
+        [this](bool v) { set_hazard_lights(v); }));
 
     p.rows.push_back(make_toggle("Left Turn Signal",
         "Toggles left turn indicator via SET_VEHICLE_INDICATOR_LIGHTS.",
@@ -8930,6 +13409,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, true, v);
+                    runtime_ext_->note_turn_signal(veh, true, v);
                 }
             });
         }));
@@ -8943,6 +13423,7 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (veh.valid()) {
                     inv_.call<void>(natives::hash::SET_VEHICLE_INDICATOR_LIGHTS, veh, false, v);
+                    runtime_ext_->note_turn_signal(veh, false, v);
                 }
             });
         }));
@@ -8989,13 +13470,12 @@ MenuPage Trainer::build_vehicle_extras_page() {
                     vehicle_.light_group_overrides[i] = v;
                 }
                 enqueue([this, i, ghash, v]() {
-                    auto& ext = runtime_ext(this);
+                    auto& ext = *runtime_ext_;
                     const auto veh = get_player_vehicle(get_player_ped());
                     if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                    const bool held = handles_equal(ext.hazards_veh, veh) && is_indicator_group(ghash);
-                    if (!held) inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, v,
+                    inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, ghash, v,
                                     static_cast<int32_t>(0), static_cast<int32_t>(0));
-                    if (!v && !held) {
+                    if (!v) {
                         inv_.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, ghash, false,
                                         static_cast<int32_t>(0), static_cast<int32_t>(0));
                     }
@@ -9009,23 +13489,37 @@ MenuPage Trainer::build_vehicle_extras_page() {
                             ext.light_override_veh = {};
                         }
                     }
+                    if (!v && handles_equal(ext.hazards_veh, veh) &&
+                        (ghash == scarlett::kLightGroupIndicatorLeft || ghash == scarlett::kLightGroupIndicatorRight)) {
+                        notify("Hazard Lights still holds this indicator; switch Hazard Lights off to release it");
+                    }
                 });
             }));
     }
 
     p.rows.push_back(make_action("Release All Light Overrides",
-        "Restores all overridden CVehicleECS_C1C light groups back to vehicle control input.",
+        "Restores all overridden CVehicleECS_C1C light groups back to vehicle control input, and switches Hazard Lights off.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.light_group_overrides.fill(false);
+                // The hazards hold both indicator groups, so releasing all overrides switches them off too.
+                vehicle_.hazards = false;
             }
             enqueue([this]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
+                const bool hazards_were_on = ext.hazards_veh.valid();
+                if (hazards_were_on) {
+                    // Groups are released just below; only the signals are handed back here.
+                    HazardKeep keep = hazard_keep_for(ext, ext.hazards_veh);
+                    keep.override_mask = 0u;
+                    release_hazard_lights(inv_, ext.hazards_veh, keep);
+                    ext.hazards_veh = {};
+                    ext.hazard_reassert.reset();
+                }
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
                 for (const auto& grp : scarlett::kVerifiedLightGroups) {
-                    if (handles_equal(ext.hazards_veh, veh) && is_indicator_group(grp.hash)) continue;
                     inv_.call<void>(natives::hash::SET_LIGHTS_STATE, veh, grp.hash, false,
                                     static_cast<int32_t>(0), static_cast<int32_t>(0));
                     inv_.call<void>(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, veh, grp.hash, false,
@@ -9033,7 +13527,8 @@ MenuPage Trainer::build_vehicle_extras_page() {
                 }
                 ext.light_override_veh = {};
                 ext.light_override_mask = 0u;
-                notify("Released all light-group overrides");
+                notify(hazards_were_on ? "Released all light-group overrides; Hazard Lights off"
+                                       : "Released all light-group overrides");
             });
         }));
 
@@ -9123,19 +13618,18 @@ MenuPage Trainer::build_vehicle_extras_page() {
         }));
 
     p.rows.push_back(make_action("Deep Wash (Exterior + Interior)",
-        "Clears both exterior and interior dirt (0.0) via _RESET_ALL_VEHICLE_DIRT.",
+        "Clears exterior and interior dirt, mud and vehicle decals.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 vehicle_.dirt_level = 0.0f;
                 vehicle_.interior_dirt_level = 0.0f;
+                vehicle_.mud_level = 0.0f;
             }
             enqueue([this]() {
                 const auto veh = get_player_vehicle(get_player_ped());
                 if (!veh.valid()) { notify("Not in a vehicle"); return; }
-                inv_.call<void>(natives::hash::RESET_ALL_VEHICLE_DIRT, veh);
-                inv_.call<void>(natives::hash::SET_VEHICLE_DIRT_LEVEL, veh, 0.0f);
-                inv_.call<void>(natives::hash::SET_INTERIOR_DIRT_LEVEL, veh, 0.0f);
+                clean_vehicle(inv_, veh);
                 notify("Deep washed exterior & interior");
             });
         }));
@@ -9232,17 +13726,22 @@ MenuPage Trainer::build_vehicle_extras_page() {
     return p;
 }
 
-MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::string& display, bool is_fav) {
+MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::string& display,
+                                        bool is_fav, uint32_t factory_preset) {
     MenuRow r = make_action(
         display,
-        "Spawn '" + model + "' via Scarlett async spawner. Left/Right, F7, or Gamepad X stars/unstars.",
-        [this, model, display]() {
-            enqueue([this, model, display]() {
-                begin_vehicle_spawn(model, display);
+        factory_preset == 0u
+            ? "Spawn '" + model + "' via Scarlett async spawner. Left/Right, F7, or Gamepad X stars/unstars."
+            : "Spawn '" + model + "' with its factory preset. Left/Right, F7, or Gamepad X stars/unstars the base model.",
+        [this, model, display, factory_preset]() {
+            enqueue([this, model, display, factory_preset]() {
+                begin_vehicle_spawn(model, display, std::nullopt, factory_preset);
             });
         },
         model);
     r.starred = is_fav;
+    r.hover_preview = {HoverPreviewKind::Vehicle, natives::model_hash64(model), factory_preset};
+    r.picture = art::vehicle(natives::model_hash64(model), factory_preset != 0u);
     r.on_secondary = [this, model, display]() {
         bool now_fav = false;
         {
@@ -9255,13 +13754,71 @@ MenuRow Trainer::make_vehicle_spawn_row(const std::string& model, const std::str
     return r;
 }
 
-MenuPage Trainer::build_vehicle_spawner_page() {
-    // A session snapshot. Never query game state from the menu renderer.
-    const auto& index = session_addons();
-    return build_vehicle_spawner_page(index);
+MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
+    MenuPage page{};
+    page.id = id;
+    page.searchable = true;
+    page.subtitle = "FACTORY VERSIONS";
+    if (id == "veh_versions") {
+        page.rows.reserve(std::size(factory::models) + 1);
+        page.rows.push_back(make_search_trigger("Find Vehicle (/ or Ctrl+F)", "Search model names and codes."));
+        for (const auto& model : factory::models) {
+            auto row = make_submenu(model.display, std::string(model.model) + " | Choose a factory preset.",
+                                    "veh_versions_" + std::string(model.model));
+            row.right_text = std::to_string(model.count);
+            row.picture = art::vehicle(natives::model_hash64(model.model));
+            page.rows.push_back(std::move(row));
+        }
+        return page;
+    }
+    const auto* model = factory::find_model(std::string_view(id).substr(std::string_view("veh_versions_").size()));
+    if (!model) return page;
+    page.subtitle = std::string(model->display) + " (" + std::to_string(model->count) + ")";
+    bool favorite = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        favorite = favorites_.is_favorite(model->model);
+    }
+    page.rows.reserve(model->count + 2);
+    page.rows.push_back(make_search_trigger("Filter Versions (/ or Ctrl+F)", "Search by name or preset ID."));
+    page.rows.push_back(make_vehicle_spawn_row(model->model, model->display, favorite));
+    for (size_t i = model->first; i < model->first + model->count; ++i) {
+        const auto& version = factory::versions[i];
+        auto row = make_vehicle_spawn_row(model->model, version.display, favorite, version.preset);
+        const auto code = format_hash32(version.preset);
+        row.id = make_row_id(id, code);
+        row.description = code + " | Spawn this factory preset. The picture shows the base model.";
+        page.rows.push_back(std::move(row));
+    }
+    return page;
 }
 
-MenuPage Trainer::build_vehicle_spawner_page(const forge_index::Snapshot& index) {
+void Trainer::ensure_installed_addons_loaded() {
+    if (!installed_addons_loaded_) {
+        reload_installed_addons();
+    }
+}
+
+void Trainer::reload_installed_addons() {
+    installed_addons_.clear();
+    installed_addons_loaded_ = true;
+    wchar_t* local_app_data = nullptr;
+    std::size_t len = 0;
+    if (_wdupenv_s(&local_app_data, &len, L"LOCALAPPDATA") != 0 || local_app_data == nullptr) {
+        return;
+    }
+    if (local_app_data[0] == L'\0') {
+        std::free(local_app_data);
+        return;
+    }
+    const std::filesystem::path root{local_app_data};
+    std::free(local_app_data);
+    installed_addons_ = forge_index::load_index(root, [](std::string_view s) {
+        return natives::model_hash64(std::string(s).c_str());
+    });
+}
+
+MenuPage Trainer::build_vehicle_spawner_page() {
     std::vector<std::string> favs;
     size_t preset_count = 0u;
     size_t recent_count = 0u;
@@ -9274,92 +13831,127 @@ MenuPage Trainer::build_vehicle_spawner_page(const forge_index::Snapshot& index)
 
     MenuPage p{};
     p.id = "veh_spawner";
-    p.rows.push_back(make_section("INSTALLED ADD-ONS"));
-    const auto explain = [&](const char* label, const char* recovery) {
-        p.rows.push_back(make_action(label, recovery, {}, "INFO"));
-    };
-    using forge_index::Status;
-    switch (index.status) {
-    case Status::missing:
-        explain("Add-on list missing",
-                "Check the runner profile in Vehicle Forge. Close the runner, rebuild startup and restart.");
-        break;
-    case Status::unreadable:
-        explain("Cannot read add-on list",
-                index.source == forge_index::Source::legacy
-                    ? "Check read access to VehicleSDKStudio/addons.tsv in the legacy profile, then restart."
-                    : "Check read access to VehicleForge/addons.tsv in this runner profile, then restart.");
-        break;
-    case Status::empty:
-        explain("Add-on list empty",
-                "Install a vehicle in Vehicle Forge, then rebuild startup with the runner closed and restart.");
-        break;
-    case Status::invalid:
-        explain("Invalid add-on list",
-                "No valid entries. Check installed packages in Vehicle Forge, then rebuild startup and restart.");
-        break;
-    case Status::partial:
-        explain("Some add-ons skipped",
-                "Some entries are invalid. Check the packages in Vehicle Forge, rebuild startup and restart.");
-        break;
-    case Status::mismatch:
-        explain("Add-on list out of date",
-                "The list differs from the startup session. Close the runner, rebuild startup in Vehicle Forge and restart.");
-        break;
-    case Status::ready:
-        break;
-    }
-    if (!index.packages.empty()) {
-        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION",nullptr,0)) {
-            p.rows.push_back(make_action("Test airfield","Private session only",[this]{
-                enqueue([this]{begin_ground_sweep_teleport(get_player_ped(),-4257.f,5549.9f,"SDK airfield");});
+    p.show_preview_status = true;
+    // Cached Vehicle Forge add-ons (credited to zexrox/vise-forge).
+    // Never query game state from the menu renderer. The page filter matches
+    // label, right text, and description, so each row keeps the display name
+    // and the model id in those fields.
+    ensure_installed_addons_loaded();
+    const std::vector<forge_index::AddonPackage> packages = installed_addons_;
+    p.rows.push_back(make_section("INSTALLED ADD-ONS (" + std::to_string(packages.size()) + ")"));
+    if (!packages.empty()) {
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
+            p.rows.push_back(make_action("Test airfield", "Private session only", [this] {
+                enqueue([this] { begin_ground_sweep_teleport(get_player_ped(), -4257.f, 5549.9f, "SDK airfield"); });
             }));
         }
-        for (const auto& a : index.packages) {
-            for (const bool enter:{false,true}) {
-                p.rows.push_back(make_action(a.name+(enter?" / Spawn and enter":" / Spawn"),a.id,
-                    [this,a,enter]{ enqueue([this,a,enter]{
-                        begin_vehicle_spawn_by_hash(a.hash,a.id,a.name,std::nullopt,false,enter);
-                    }); }));
+        for (const auto& a : packages) {
+            const std::string subtitle = a.name + " (" + a.id + ")";
+            for (const bool enter : {false, true}) {
+                p.rows.push_back(make_action(
+                    a.name + (enter ? " / Spawn and enter" : " / Spawn"),
+                    subtitle,
+                    [this, a, enter] {
+                        enqueue([this, a, enter] {
+                            begin_vehicle_spawn_by_hash(a.hash, a.id, a.name, std::nullopt, false, 0u, enter);
+                        });
+                    },
+                    a.id));
             }
-            p.rows.push_back(make_action("Check registration / "+a.name,a.id,[this,a]{
-                enqueue([this,a]{
-                    if (!inv_.ready()) { notify("Natives unavailable"); return; }
-                    const bool ok=inv_.call<bool>(natives::hash::IS_MODEL_VALID,a.hash) &&
-                                  inv_.call<bool>(natives::hash::IS_MODEL_A_VEHICLE,a.hash);
-                    notify(a.id+(ok?" registered":" missing from native registry"));
-                });
-            }));
+            p.rows.push_back(make_action(
+                "Check registration / " + a.name,
+                subtitle,
+                [this, a] {
+                    enqueue([this, a] {
+                        if (!inv_.ready()) {
+                            notify("Natives unavailable");
+                            return;
+                        }
+                        const bool ok = inv_.call<bool>(natives::hash::IS_MODEL_VALID, a.hash) &&
+                                        inv_.call<bool>(natives::hash::IS_MODEL_A_VEHICLE, a.hash);
+                        notify(a.id + (ok ? " registered" : " missing from native registry"));
+                    });
+                },
+                a.id));
         }
-        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION",nullptr,0)) {
-            p.rows.push_back(make_action("Inspect seating","Read occupied vehicle frame and occupant coordinates",[this]{
-                enqueue([this]{
-                    const auto ped=get_player_ped();
-                    if (!inv_.ready() || !ped.valid()) return;
-                    const auto h=get_player_vehicle(ped);
-                    if (!h.valid() || !handles_equal(h,addon_.handle)) return;
-                    auto report=[&](std::string label,vise::Vec3 world){
-                        const auto v=inv_.call<vise::Vec3>(0xD3651963B68394E5ULL,h,world);
-                        notify(label+" "+std::to_string(v.x)+" "+std::to_string(v.y)+" "+std::to_string(v.z));
-                    };
-                    report("Ped origin",inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS,ped,true));
-                    for(auto key:{"SKEL_Head","SKEL_Pelvis","SKEL_L_Hand"}){
-                        const auto idx=inv_.call<int32_t>(0x3893EDB145357016ULL,ped,natives::joaat32(key));
-                        if(idx>=0) report(std::string(key)+" #"+std::to_string(idx),inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL,ped,idx));
-                    }
-                    for(auto key:{"seat_dside_f","seat_pside_f","seat_base_lf_mover","seat_base_lf","seat_back_lf","steeringwheel"}){
-                        const auto idx=inv_.call<int32_t>(0x3893EDB145357016ULL,h,natives::joaat32(key));
-                        if(idx<0) {notify(std::string(key)+" unavailable"); continue;}
-                        report(std::string(key)+" #"+std::to_string(idx),inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL,h,idx));
-                    }
-                });
-            }));
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
+            p.rows.push_back(make_action(
+                "Inspect seating",
+                "Read occupied vehicle frame and occupant coordinates",
+                [this] {
+                    enqueue([this] {
+                        const auto ped = get_player_ped();
+                        if (!inv_.ready() || !ped.valid()) return;
+                        const auto h = get_player_vehicle(ped);
+                        if (!h.valid() || !handles_equal(h, addon_handle_)) return;
+                        auto report = [&](const std::string& label, vise::Vec3 world) {
+                            const auto v = inv_.call<vise::Vec3>(0xD3651963B68394E5ULL, h, world);
+                            notify(label + " " + std::to_string(v.x) + " " + std::to_string(v.y) + " " + std::to_string(v.z));
+                        };
+                        report("Ped origin", inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true));
+                        for (auto key : {"SKEL_Head", "SKEL_Pelvis", "SKEL_L_Hand"}) {
+                            const auto idx = inv_.call<int32_t>(0x3893EDB145357016ULL, ped, natives::joaat32(key));
+                            if (idx >= 0) {
+                                report(std::string(key) + " #" + std::to_string(idx),
+                                       inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL, ped, idx));
+                            }
+                        }
+                        for (auto key : {"seat_dside_f", "seat_pside_f", "seat_base_lf_mover", "seat_base_lf", "seat_back_lf", "steeringwheel"}) {
+                            const auto idx = inv_.call<int32_t>(0x3893EDB145357016ULL, h, natives::joaat32(key));
+                            if (idx < 0) {
+                                notify(std::string(key) + " unavailable");
+                                continue;
+                            }
+                            report(std::string(key) + " #" + std::to_string(idx),
+                                   inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL, h, idx));
+                        }
+                    });
+                }));
         }
-        p.rows.push_back(make_action("Delete last add-on","Exit the vehicle first.",[this]{
-            enqueue([this] { update_addon_removal(/*request=*/true); });
+        p.rows.push_back(make_action("Delete last add-on", "Exit the vehicle first.", [this] {
+            enqueue([this] {
+                const auto h = addon_handle_;
+                if (!inv_.ready() || !h.valid() ||
+                    !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h) ||
+                    inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, h) != addon_hash_) {
+                    notify("No matching add-on entity");
+                    return;
+                }
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    const auto ped = inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, h, seat);
+                    if (ped.valid()) {
+                        notify("Vehicle occupied");
+                        return;
+                    }
+                }
+                if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+                    notify("Vehicle operation pending");
+                    return;
+                }
+                // Same owner check used by native vehicle destruction. Never take
+                // another script's entity just to satisfy a removal request.
+                constexpr uint64_t belongs_to_script = 0x341ECCCD9DD4E67FULL;
+                if (!inv_.call<bool>(belongs_to_script, h)) {
+                    notify("Removal refused: current script does not own this add-on");
+                    return;
+                }
+                // The native clears its input even on rejection. Retain the
+                // original handle for the existing deferred existence check.
+                natives::delete_entity_safe(inv_, h);
+                addon_delete_until_ = uptime_seconds_ + 5.0;
+                notify("Removal requested");
+            });
         }));
     }
-    p.subtitle = "VEHICLE SPAWNER (" + std::to_string(kVehicleCatalog.size()) + ")";
+    p.rows.push_back(make_action(
+        "Refresh Installed Add-ons",
+        "Re-read addons.tsv so packages installed this session show up.",
+        [this] {
+            reload_installed_addons();
+            notify("Reloaded " + std::to_string(installed_addons_.size()) + " add-on(s)");
+        }));
+    const auto spawn_count = kVehicleCatalog.size() + kVehicleVariants.size();
+    p.subtitle = "VEHICLE SPAWNER (" + std::to_string(spawn_count) + ")";
 
     // Favorites quick-spawn right at the top of the Vehicle Spawner.
     if (!favs.empty()) {
@@ -9390,19 +13982,37 @@ MenuPage Trainer::build_vehicle_spawner_page(const forge_index::Snapshot& index)
 
     p.rows.push_back(make_submenu(
         "Quick Search & Filter",
-        "Filter all " + std::to_string(kVehicleCatalog.size()) + " vehicles by first letter, brand/make, type, or favorites.",
+        "Filter all " + std::to_string(spawn_count) + " vehicle configurations by first letter, brand/make, type, or favorites.",
         "veh_search"));
+    p.rows.push_back(make_submenu("Factory Versions (" + std::to_string(std::size(factory::versions)) + ")",
+        "Browse factory presets by model. The pictures show the base vehicles.", "veh_versions"));
+
+    p.rows.push_back(make_text_input(
+        "Spawn by Name / 0xHash",
+        "Enter any vehicle model name (MM3-64) or 64-bit 0xHash, then press Enter to spawn it with the current Spawn Options.",
+        "VEHICLE",
+        [this](const std::string& raw) {
+            VehicleSpawnInput in{};
+            if (!resolve_vehicle_spawn_input(raw, in)) {
+                notify("Enter a vehicle model name or 0x... hash64");
+                return;
+            }
+            enqueue([this, in]() {
+                begin_vehicle_spawn_by_hash(in.hash, in.model, in.display, std::nullopt, false);
+            });
+        }));
 
     p.rows.push_back(make_submenu(
         "Custom Vehicle Presets (" + std::to_string(preset_count) + ")",
         "Save and spawn custom vehicle setups (god mode, tyres, nitrous, top speed, lights).",
         "veh_presets"));
 
-    p.rows.push_back(make_section("VEHICLE CLASSES (" + std::to_string(kVehicleCatalog.size()) + ")"));
+    p.rows.push_back(make_section("VEHICLE CLASSES (" + std::to_string(spawn_count) + ")"));
     for (const auto& cat : kVehicleCategories) {
+        const auto count = vehicle_category_spawn_count(cat);
         p.rows.push_back(make_submenu(
-            std::string(cat.label) + " (" + std::to_string(cat.count) + ")",
-            std::to_string(cat.count) + " " + cat.description,
+            std::string(cat.label) + " (" + std::to_string(count) + ")",
+            cat.description,
             cat.id));
     }
     return p;
@@ -9417,6 +14027,7 @@ MenuPage Trainer::build_vehicle_favorites_page() {
 
     MenuPage p{};
     p.id = "veh_favorites";
+    p.show_preview_status = true;
     p.subtitle = "FAVORITE VEHICLES";
 
     p.rows.push_back(make_action(
@@ -9489,6 +14100,7 @@ MenuPage Trainer::build_vehicle_recent_page() {
 
     MenuPage p{};
     p.id = "veh_recent";
+    p.show_preview_status = true;
     p.subtitle = "RECENTLY SPAWNED (" + std::to_string(recent.size()) + "/10)";
 
     if (recent.empty()) {
@@ -9502,6 +14114,16 @@ MenuPage Trainer::build_vehicle_recent_page() {
 
     p.rows.push_back(make_section("LAST " + std::to_string(recent.size()) + " SPAWNED VEHICLES"));
     for (const auto& item : recent) {
+        if (const auto* variant = find_vehicle_variant(item.model, item.factory_preset)) {
+            p.rows.push_back(make_vehicle_spawn_row(variant->model, variant->display,
+                fav_snapshot.is_favorite(variant->model), variant->preset_hash));
+            continue;
+        }
+        if (const auto* version = factory::find_version(item.model, item.factory_preset)) {
+            p.rows.push_back(make_vehicle_spawn_row(item.model, version->display,
+                fav_snapshot.is_favorite(item.model), version->preset));
+            continue;
+        }
         const auto* entry = find_catalog_vehicle_by_model(item.model);
         const std::string model = entry ? std::string(entry->model) : item.model;
         const std::string display = entry ? std::string(entry->display) : item.display_name;
@@ -9536,6 +14158,7 @@ MenuPage Trainer::build_vehicle_search_page() {
 
     MenuPage p{};
     p.id = "veh_search";
+    p.show_preview_status = true;
     p.subtitle = "VEHICLE SEARCH & FILTER";
 
     std::vector<std::string> letter_opts(kVehicleLetterChoices.begin(), kVehicleLetterChoices.end());
@@ -9578,20 +14201,53 @@ MenuPage Trainer::build_vehicle_search_page() {
             }));
     }
 
-    std::vector<const VehicleEntry*> matches;
-    matches.reserve(kVehicleCatalog.size());
+    const auto section = p.rows.size();
+    p.rows.push_back(make_section("MATCHES"));
+    const auto add_match = [&](const char* model, const char* display, const char* category, uint32_t preset) {
+        const bool is_fav = fav_snapshot.is_favorite(model);
+        if (vehicle_matches_filter(model, display, category, is_fav, filter)) {
+            p.rows.push_back(make_vehicle_spawn_row(model, display, is_fav, preset));
+        }
+    };
     for (const auto& entry : kVehicleCatalog) {
-        const bool is_fav = fav_snapshot.is_favorite(entry.model);
-        if (vehicle_matches_filter(entry.model, entry.display, entry.category, is_fav, filter)) {
-            matches.push_back(&entry);
+        add_match(entry.model, entry.display, entry.category, 0u);
+    }
+    for (const auto& variant : kVehicleVariants) {
+        add_match(variant.model, variant.display, variant.category, variant.preset_hash);
+    }
+    // Add-ons have no stock class. They join the list only for All Types.
+    // Brand text goes through filter_addons; the letter row stays a first-character check.
+    if (filter.domain_index == 0) {
+        ensure_installed_addons_loaded();
+        std::string brand_query;
+        if (filter.brand_index > 0 &&
+            filter.brand_index < static_cast<int>(kVehicleBrandChoices.size())) {
+            brand_query = kVehicleBrandChoices[static_cast<std::size_t>(filter.brand_index)];
+        }
+        const auto addon_letter_ok = [&](const forge_index::AddonPackage& addon) {
+            if (filter.letter_index <= 0 ||
+                filter.letter_index >= static_cast<int>(kVehicleLetterChoices.size())) {
+                return true;
+            }
+            const char from_name = detail::first_alnum_upper(addon.name);
+            const char from_id = detail::first_alnum_upper(addon.id);
+            if (filter.letter_index == 27) {
+                const bool name_digit = from_name >= '0' && from_name <= '9';
+                const bool id_digit = from_id >= '0' && from_id <= '9';
+                return name_digit || id_digit;
+            }
+            const char target = static_cast<char>('A' + (filter.letter_index - 1));
+            return from_name == target || from_id == target;
+        };
+        for (const auto& addon : forge_index::filter_addons(installed_addons_, brand_query)) {
+            if (!addon_letter_ok(addon)) {
+                continue;
+            }
+            p.rows.push_back(make_vehicle_spawn_row(
+                addon.id, addon.name, fav_snapshot.is_favorite(addon.id)));
         }
     }
-
-    p.rows.push_back(make_section("MATCHES (" + std::to_string(matches.size()) + ")"));
-    for (const auto* entry : matches) {
-        const bool is_fav = fav_snapshot.is_favorite(entry->model);
-        p.rows.push_back(make_vehicle_spawn_row(entry->model, entry->display, is_fav));
-    }
+    p.rows[section].label = "MATCHES (" + std::to_string(p.rows.size() - section - 1u) + ")";
 
     return p;
 }
@@ -9665,6 +14321,7 @@ MenuPage Trainer::build_vehicle_presets_page() {
                     });
                 },
                 pr.model));
+            p.rows.back().picture = art::vehicle(natives::model_hash64(pr.model), true);
         }
         p.rows.push_back(make_action(
             "Delete Last Custom Preset",
@@ -9693,6 +14350,7 @@ MenuPage Trainer::build_vehicle_presets_page() {
                 });
             },
             pr.model));
+        p.rows.back().picture = art::vehicle(natives::model_hash64(pr.model), true);
     }
 
     return p;
@@ -9709,12 +14367,19 @@ MenuPage Trainer::build_vehicle_category_page(const std::string& category_id) {
     p.id = category_id;
     const auto* cat = find_vehicle_category(category_id);
     p.subtitle = cat ? cat->subtitle : "VEHICLES";
+    p.show_preview_status = true;
     p.searchable = true;
 
     for (const auto& entry : kVehicleCatalog) {
         if (category_id == entry.category) {
             const bool is_fav = fav_snapshot.is_favorite(entry.model);
             p.rows.push_back(make_vehicle_spawn_row(entry.model, entry.display, is_fav));
+        }
+    }
+    for (const auto& variant : kVehicleVariants) {
+        if (category_id == variant.category) {
+            p.rows.push_back(make_vehicle_spawn_row(variant.model, variant.display,
+                fav_snapshot.is_favorite(variant.model), variant.preset_hash));
         }
     }
     return p;
@@ -9743,6 +14408,12 @@ MenuPage Trainer::build_vehicle_spawn_opts_page() {
     p.rows.push_back(make_toggle("Unlock & Clear Hotwire", "Automatically unlocks doors and disables hotwire lock on spawn.",
         vst.unlock_on_spawn, [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.unlock_on_spawn = v; }));
 
+    p.rows.push_back(make_toggle(
+        "Remove Trackers on Spawn",
+        "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.",
+        vst.remove_trackers_on_spawn,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.remove_trackers_on_spawn = v; }));
+
     p.rows.push_back(make_toggle("Spawn Godmode", "Makes newly spawned vehicles invincible with bulletproof tyres.",
         vst.spawn_godmode, [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.spawn_godmode = v; }));
 
@@ -9764,6 +14435,7 @@ MenuPage Trainer::build_weapon_page() {
     MenuPage p{};
     p.id = "weapon";
     p.subtitle = "WEAPON MENU";
+    p.show_preview_status = true;
 
     p.rows.push_back(make_section("WEAPONS & INVENTORY"));
 
@@ -9804,7 +14476,7 @@ MenuPage Trainer::build_weapon_page() {
 
     p.rows.push_back(make_action(
         "Refill All Ammo",
-        "Refills ammunition across all carried verified weapons and restores your active weapon.",
+        "Fills reserves and magazines without changing your equipped weapon.",
         [this]() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
@@ -9827,7 +14499,7 @@ MenuPage Trainer::build_weapon_page() {
             }
             maybe_auto_save_profile();
             enqueue([this, next]() {
-                auto& ext = runtime_ext(this);
+                auto& ext = *runtime_ext_;
                 const auto ped = get_player_ped();
                 int32_t inv_id = -1;
                 if (apply_longarm_carry_limit_for_ped(inv_, ped, next, inv_id)) {
@@ -9939,6 +14611,28 @@ MenuPage Trainer::build_weapon_page() {
             set_vehicle_cannon_model_index(idx);
         }));
 
+    p.rows.push_back(make_float_slider("Vehicle Cannon Speed",
+        "Launch velocity of fired vehicles (20-160 m/s).",
+        sandbox::sanitize_vehicle_cannon_speed(wst.vehicle_cannon_speed_mps),
+        sandbox::kVehicleCannonMinLaunchSpeedMps,
+        sandbox::kVehicleCannonMaxLaunchSpeedMps,
+        5.0f,
+        "%.0f m/s",
+        [this](float v) {
+            set_vehicle_cannon_launch_speed(v);
+        }));
+
+    p.rows.push_back(make_float_slider("Vehicle Cannon Pitch Lift",
+        "Extra upward arc added to the aim trajectory (0-40 m/s).",
+        sandbox::sanitize_vehicle_cannon_pitch_lift(wst.vehicle_cannon_pitch_lift_mps),
+        sandbox::kVehicleCannonMinPitchLiftMps,
+        sandbox::kVehicleCannonMaxPitchLiftMps,
+        1.0f,
+        "%.0f m/s",
+        [this](float v) {
+            set_vehicle_cannon_pitch_lift(v);
+        }));
+
     p.rows.push_back(make_toggle("Launch / Gravity Gun", "Launches any aimed vehicle, ped, or prop skyward when shot.", wst.launch_gun,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); weapon_.launch_gun = v; }
@@ -9959,6 +14653,21 @@ MenuPage Trainer::build_weapon_page() {
             carry_sub.right_text = cst.is_vehicle ? "HOLDING VEH" : "HOLDING NPC";
         }
         p.rows.push_back(std::move(carry_sub));
+    }
+    {
+        int active_sandbox = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            active_sandbox = sandbox::count_active_toggles(sandbox_cfg_);
+        }
+        MenuRow sbx_row = make_submenu(
+            "Sandbox Toys",
+            "Shockwave, Force Field, Gravity Inverter, Tornado, Black Hole, Super Punch, Ground Slam, Ejector Seat, Earthquake & more.",
+            "world_sandbox");
+        if (active_sandbox > 0) {
+            sbx_row.right_text = std::to_string(active_sandbox) + " ON";
+        }
+        p.rows.push_back(std::move(sbx_row));
     }
 
     p.rows.push_back(make_toggle("Explosion Gun", "Detonates an explosion at your weapon impact point.", wst.explosion_gun,
@@ -10007,8 +14716,7 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 if (ped.valid()) {
-                    inv_.call<bool>(natives::hash::REFILL_CURRENT_WEAPON_AMMO, ped);
-                    notify("Current weapon ammo refilled");
+                    runtime_ext_->ammo.request(ped, current_weapon_key(inv_, ped), true);
                 }
             });
         }));
@@ -10112,20 +14820,20 @@ MenuPage Trainer::build_weapon_loadouts_page() {
 MenuPage Trainer::build_weapon_give_page() {
     MenuPage p{};
     p.id = "weap_give";
-    p.subtitle = "ACQUIRE / EQUIP (106)";
+    p.show_preview_status = true;
+    p.subtitle = "ACQUIRE / EQUIP (" + std::to_string(kWeaponCatalog.size()) + ")";
 
     p.rows.push_back(make_section("SELECT ONE WEAPON AT A TIME"));
-    p.rows.push_back(make_submenu("Pistols (8)",                   "8 verified pistols.",                      "weap_cat_pistols"));
-    p.rows.push_back(make_submenu("Revolvers (5)",                 "5 verified revolvers.",                    "weap_cat_revolvers"));
-    p.rows.push_back(make_submenu("SMGs (8)",                      "8 verified submachine guns.",              "weap_cat_smgs"));
-    p.rows.push_back(make_submenu("Shotguns (11)",                 "11 verified shotguns.",                    "weap_cat_shotguns"));
-    p.rows.push_back(make_submenu("Assault & Tactical Rifles (11)","6 assault rifles + 5 tactical rifles.",    "weap_cat_rifles"));
-    p.rows.push_back(make_submenu("Snipers (5)",                   "5 verified sniper rifles.",                "weap_cat_snipers"));
-    p.rows.push_back(make_submenu("Heavy, LMGs & Launchers (8)",   "LMGs, launchers, flare & stun guns.",      "weap_cat_heavy"));
-    p.rows.push_back(make_submenu("Explosives (4)",                "Grenades, molotovs, sticky bombs.",        "weap_cat_explosives"));
-    p.rows.push_back(make_submenu("Melee (28)",                    "Knives, bats, hammers, machetes, tools.",  "weap_cat_melee"));
-    p.rows.push_back(make_submenu("Tools & Sports (18)",           "Camera, binoculars, fishing rod, sports.", "weap_cat_tools_sports"));
+    for (const auto& category : kWeaponCategories) {
+        p.rows.push_back(make_submenu(std::string(category.label) + " (" +
+            std::to_string(weapon_count_in_category(category.id)) + ")", {}, std::string(category.id)));
+    }
 
+    p.rows.push_back(make_section("CATALOG ONLY"));
+    p.rows.push_back(make_submenu("Unique Variants (" + std::to_string(std::size(extra_catalog::variants)) + ")",
+        "Browse the game's variant names with base icons. Preview only.", "weap_cat_variants"));
+    p.rows.push_back(make_submenu("Hidden & Unused (" + std::to_string(std::size(extra_catalog::unused)) + ")",
+        "Catalog names only. These entries have no matching picture.", "weap_cat_unused"));
     return p;
 }
 
@@ -10133,16 +14841,28 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
     MenuPage p{};
     p.id = category_id;
     p.searchable = true;
-    if      (category_id == "weap_cat_pistols")     p.subtitle = "PISTOLS";
-    else if (category_id == "weap_cat_revolvers")   p.subtitle = "REVOLVERS";
-    else if (category_id == "weap_cat_smgs")        p.subtitle = "SMGS";
-    else if (category_id == "weap_cat_shotguns")    p.subtitle = "SHOTGUNS";
-    else if (category_id == "weap_cat_rifles")      p.subtitle = "ASSAULT & TACTICAL";
-    else if (category_id == "weap_cat_snipers")     p.subtitle = "SNIPERS";
-    else if (category_id == "weap_cat_heavy")       p.subtitle = "HEAVY & LAUNCHERS";
-    else if (category_id == "weap_cat_explosives")  p.subtitle = "EXPLOSIVES";
-    else if (category_id == "weap_cat_melee")       p.subtitle = "MELEE";
-    else                                            p.subtitle = "TOOLS & SPORTS";
+    if (category_id == "weap_cat_variants" || category_id == "weap_cat_unused") {
+        const bool variants = category_id == "weap_cat_variants";
+        p.bindable = false;
+        p.subtitle = variants ? "UNIQUE VARIANTS" : "HIDDEN & UNUSED";
+        p.rows.push_back(make_search_trigger("Filter Catalog (/ or Ctrl+F)", "Search names in this list."));
+        if (variants) {
+            for (const auto& entry : extra_catalog::variants) {
+                auto row = make_action(entry.name, "Preview only. The game provides an icon for the base item.", {});
+                row.picture = art::inventory_icon(entry.base);
+                row.picture.badge = "BASE ICON";
+                p.rows.push_back(std::move(row));
+            }
+        } else {
+            for (const char* name : extra_catalog::unused) {
+                p.rows.push_back(make_action(name, "Catalog only. Unavailable in this menu.", {}));
+            }
+        }
+        return p;
+    }
+    const auto category = std::ranges::find(kWeaponCategories, category_id, &WeaponCategory::id);
+    p.subtitle = category != std::end(kWeaponCategories) ? category->subtitle : "WEAPONS";
+    p.show_preview_status = true;
 
     for (const auto& entry : kWeaponCatalog) {
         if (category_id != entry.category) {
@@ -10155,7 +14875,9 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
         std::snprintf(hexbuf, sizeof(hexbuf), "0x%08X", key);
         p.rows.push_back(make_action(
             display,
-            "Acquires (or equips if owned) '" + display + "' via Scarlett inventory transaction.",
+            key == kCoilShocker
+                ? "Requests the Coil Shocker (taser). The game may reject giving or equipping it for this character."
+                : "Acquires (or equips if owned) '" + display + "' via Scarlett inventory transaction.",
             [this, key, display, ammo]() {
                 enqueue([this, key, display, ammo]() {
                     const auto ped = get_player_ped();
@@ -10164,6 +14886,8 @@ MenuPage Trainer::build_weapon_category_page(const std::string& category_id) {
                 });
             },
             hexbuf));
+        p.rows.back().hover_preview = {HoverPreviewKind::Weapon, key};
+        p.rows.back().picture = art::inventory_icon(key);
     }
 
     return p;
@@ -10219,6 +14943,15 @@ MenuPage Trainer::build_teleport_page() {
 
     p.rows.push_back(make_submenu("Quick Teleport Presets",
         "Verified 1.0.2.1 Leonida coordinates, sky overlooks, and cardinal hops.", "tp_presets"));
+
+    {
+        MenuRow poi_row = make_submenu(
+            "World POIs & Shops",
+            "2,757 verified Leonida shops, safehouses, gun stores, Pay 'n' Sprays, gyms, venues, and landmarks (press '/' to search).",
+            "tp_pois");
+        poi_row.right_text = std::to_string(kWorldPoiCatalog.size());
+        p.rows.push_back(std::move(poi_row));
+    }
 
     p.rows.push_back(make_action("Undo Last Teleport", "Returns to your position before the most recent teleport.",
         [this]() {
@@ -10387,6 +15120,256 @@ MenuPage Trainer::build_teleport_presets_page() {
     add_cardinal_hop("Explore East (+1000m X)",  "E +1km",  1000.0f,     0.0f);
     add_cardinal_hop("Explore West (-1000m X)",  "W +1km", -1000.0f,     0.0f);
 
+    return p;
+}
+
+MenuPage Trainer::build_teleport_pois_page() {
+    MenuPage p{};
+    p.id = "tp_pois";
+    p.subtitle = "WORLD POIS & SHOPS (" + std::to_string(kWorldPoiCatalog.size()) + ")";
+    p.searchable = true;
+
+    p.rows.push_back(make_section("SEARCH ALL LOCATIONS"));
+    {
+        MenuRow all_row = make_submenu(
+            "Search All World POIs (Press /)",
+            "Browse or live-search all 2,757 verified Leonida shops, safehouses, gyms, bars, and landmarks.",
+            "tp_poi_all");
+        all_row.right_text = std::to_string(kWorldPoiCatalog.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    p.rows.push_back(make_section("CATEGORIES"));
+    for (const auto& cat : kWorldPoiCategories) {
+        MenuRow r = make_submenu(cat.label, cat.description, cat.id);
+        r.right_text = std::to_string(cat.count);
+        p.rows.push_back(std::move(r));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_teleport_pois_all_page() {
+    MenuPage p{};
+    p.id = "tp_poi_all";
+    p.subtitle = "ALL WORLD POIS (" + std::to_string(kWorldPoiCatalog.size()) + ")  [/ SEARCH]";
+    p.searchable = true;
+
+    p.rows.reserve(kWorldPoiCatalog.size() + 1u);
+    for (const auto& entry : kWorldPoiCatalog) {
+        char desc_buf[192]{};
+        std::snprintf(desc_buf, sizeof(desc_buf),
+                      "%s — (%.1f, %.1f, %.1f) [0x%08X] via safe ground-sweep teleport.",
+                      classify_leonida_region(entry.x, entry.y),
+                      entry.x, entry.y, entry.z,
+                      static_cast<unsigned int>(entry.label_hash));
+        p.rows.push_back(make_action(
+            entry.name,
+            desc_buf,
+            [this, entry]() {
+                enqueue([this, entry]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    begin_ground_sweep_teleport(
+                        ped, entry.x, entry.y, entry.name,
+                        entry.z + 0.5f, true);
+                });
+            },
+            classify_leonida_region(entry.x, entry.y)));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_teleport_poi_category_page(const std::string& category_id) {
+    const WorldPoiCategoryInfo* cat_info = nullptr;
+    for (const auto& c : kWorldPoiCategories) {
+        if (category_id == c.id) {
+            cat_info = &c;
+            break;
+        }
+    }
+
+    MenuPage p{};
+    p.id = category_id;
+    p.subtitle = cat_info
+        ? (std::string(cat_info->subtitle) + " (" + std::to_string(cat_info->count) + ")  [/ SEARCH]")
+        : "WORLD POIS";
+    p.searchable = true;
+
+    for (const auto& entry : kWorldPoiCatalog) {
+        if (category_id != entry.category) {
+            continue;
+        }
+        char desc_buf[192]{};
+        std::snprintf(desc_buf, sizeof(desc_buf),
+                      "%s — (%.1f, %.1f, %.1f) [0x%08X] via safe ground-sweep teleport.",
+                      classify_leonida_region(entry.x, entry.y),
+                      entry.x, entry.y, entry.z,
+                      static_cast<unsigned int>(entry.label_hash));
+        p.rows.push_back(make_action(
+            entry.name,
+            desc_buf,
+            [this, entry]() {
+                enqueue([this, entry]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    begin_ground_sweep_teleport(
+                        ped, entry.x, entry.y, entry.name,
+                        entry.z + 0.5f, true);
+                });
+            },
+            classify_leonida_region(entry.x, entry.y)));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_scenarios_page() {
+    MenuPage p{};
+    p.id = "self_scenarios";
+    p.subtitle = "SCENARIOS & EMOTES (" + std::to_string(kScenarioCatalog.size()) + ")";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Current Scenario / Clear Tasks",
+        "Immediately cancels the active scenario or animation on your player ped (CLEAR_PED_TASKS_IMMEDIATELY).",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+                notify("Cleared active scenario & tasks");
+            });
+        },
+        "STOP"));
+
+    {
+        MenuRow all_row = make_submenu(
+            "Search All Scenarios (Press /)",
+            "Browse or live-search all 742 verified 1.0.2.1 NPC scenarios.",
+            "self_scen_all");
+        all_row.right_text = std::to_string(kScenarioCatalog.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    p.rows.push_back(make_section("CATEGORIES"));
+    for (const auto& cat : kScenarioCategories) {
+        MenuRow r = make_submenu(cat.label, cat.description, cat.id);
+        r.right_text = std::to_string(cat.count);
+        p.rows.push_back(std::move(r));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_scenarios_all_page() {
+    MenuPage p{};
+    p.id = "self_scen_all";
+    p.subtitle = "ALL SCENARIOS (" + std::to_string(kScenarioCatalog.size()) + ")  [/ SEARCH]";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Current Scenario / Clear Tasks",
+        "Immediately cancels the active scenario or animation on your player ped.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+                notify("Cleared active scenario & tasks");
+            });
+        },
+        "STOP"));
+
+    p.rows.reserve(kScenarioCatalog.size() + 2u);
+    for (const auto& entry : kScenarioCatalog) {
+        char desc_buf[192]{};
+        std::snprintf(desc_buf, sizeof(desc_buf),
+                      "Plays '%s' (0x%08X) in place via TASK_START_SCENARIO_IN_PLACE_HASH.",
+                      entry.raw_name, static_cast<unsigned int>(entry.hash));
+        p.rows.push_back(make_action(
+            entry.display,
+            desc_buf,
+            [this, entry]() {
+                enqueue([this, entry]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+                    const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
+                    inv_.call<void>(
+                        natives::hash::TASK_START_SCENARIO_IN_PLACE_HASH,
+                        ped,
+                        entry.hash,
+                        static_cast<int32_t>(-1),
+                        true,
+                        static_cast<uint32_t>(0u),
+                        std::isfinite(hdg) ? hdg : 0.0f,
+                        false);
+                    notify(std::string("Scenario: ") + entry.display);
+                });
+            },
+            "PLAY"));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_scenario_category_page(const std::string& category_id) {
+    const ScenarioCategoryInfo* cat_info = nullptr;
+    for (const auto& c : kScenarioCategories) {
+        if (category_id == c.id) {
+            cat_info = &c;
+            break;
+        }
+    }
+
+    MenuPage p{};
+    p.id = category_id;
+    p.subtitle = cat_info
+        ? (std::string(cat_info->subtitle) + " (" + std::to_string(cat_info->count) + ")  [/ SEARCH]")
+        : "SCENARIOS";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Current Scenario / Clear Tasks",
+        "Immediately cancels the active scenario or animation on your player ped.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+                notify("Cleared active scenario & tasks");
+            });
+        },
+        "STOP"));
+
+    for (const auto& entry : kScenarioCatalog) {
+        if (category_id != entry.category) {
+            continue;
+        }
+        char desc_buf[192]{};
+        std::snprintf(desc_buf, sizeof(desc_buf),
+                      "Plays '%s' (0x%08X) in place via TASK_START_SCENARIO_IN_PLACE_HASH.",
+                      entry.raw_name, static_cast<unsigned int>(entry.hash));
+        p.rows.push_back(make_action(
+            entry.display,
+            desc_buf,
+            [this, entry]() {
+                enqueue([this, entry]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+                    const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
+                    inv_.call<void>(
+                        natives::hash::TASK_START_SCENARIO_IN_PLACE_HASH,
+                        ped,
+                        entry.hash,
+                        static_cast<int32_t>(-1),
+                        true,
+                        static_cast<uint32_t>(0u),
+                        std::isfinite(hdg) ? hdg : 0.0f,
+                        false);
+                    notify(std::string("Scenario: ") + entry.display);
+                });
+            },
+            "PLAY"));
+    }
     return p;
 }
 
@@ -10719,7 +15702,8 @@ MenuPage Trainer::build_camera_page() {
 
     p.rows.push_back(make_float_slider(
         "First-Person FOV",
-        "Field of view in degrees for Scripted Eye Cam mode (50-110 deg).",
+        "Sets the FOV of the reusable Scripted Eye Cam (50-110 degrees). The eye camera sits ahead of the head "
+        "with a 12 cm near clip to reduce body clipping. Native first-person uses the game's own FOV.",
         sanitize_first_person_fov(cst.first_person_fov), kMinFirstPersonFovDeg, kMaxFirstPersonFovDeg, 2.0f, "%.0f deg",
         [this](float v) {
             const float clamped = sanitize_first_person_fov(v);
@@ -10727,12 +15711,6 @@ MenuPage Trainer::build_camera_page() {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 camera_.first_person_fov = clamped;
             }
-            enqueue([this, clamped]() {
-                if (fp_cam_handle_ >= 0 && inv_.call<bool>(natives::hash::DOES_CAM_EXIST, fp_cam_handle_)) {
-                    inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, clamped);
-                    last_fp_fov_ = clamped;
-                }
-            });
         }));
 
     p.rows.push_back(make_float_slider(
@@ -10941,14 +15919,35 @@ MenuPage Trainer::build_camera_freecam_page() {
     p.subtitle = "FREECAM / PHOTO MODE";
 
     p.rows.push_back(make_toggle(
-        "Freecam / Photo Mode",
-        "Starts smoothly at gameplay camera pos/rot. WASD fly, Q/E or Space/Ctrl up/down, Arrows/IJKL look, Shift sprint.",
+        "Free-Cam / Photo Mode",
+        "Smooth WASD + RMB mouse / gamepad stick flight. Space/E/RT up, Ctrl/Q/LT down, Z/X or LB/RB roll, Shift boost.",
         cst.freecam,
         [this](bool v) { set_freecam_enabled(v, true); }));
 
+    {
+        std::vector<std::string> preset_labels;
+        preset_labels.reserve(kFreecamSpeedPresets.size());
+        for (const auto& sp : kFreecamSpeedPresets) {
+            preset_labels.emplace_back(sp.name);
+        }
+        p.rows.push_back(make_choice(
+            "Speed Preset",
+            "Quick flight speed presets: Slow (0.35x), Normal (1.0x), Fast (2.25x), Turbo (4.5x).",
+            std::move(preset_labels),
+            freecam_speed_mult_to_preset_index(cst.speed_mult),
+            [this](int idx) {
+                const float mult = freecam_speed_preset_mult(idx);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    camera_.speed_mult = mult;
+                }
+                notify(std::string("Free-Cam Speed: ") + freecam_speed_preset_label(idx));
+            }));
+    }
+
     p.rows.push_back(make_float_slider(
         "Freecam Speed",
-        "Photo Mode flight speed multiplier (0.25x to 5.00x).",
+        "Fine-tune Photo Mode flight speed multiplier (0.25x to 5.00x).",
         sanitize_freecam_speed_mult(cst.speed_mult), kMinFreecamSpeedMult, kMaxFreecamSpeedMult, 0.25f, "%.2fx",
         [this](float v) {
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -10957,7 +15956,7 @@ MenuPage Trainer::build_camera_freecam_page() {
 
     p.rows.push_back(make_float_slider(
         "Freecam FOV",
-        "Field of view in degrees (20-110 deg).",
+        "Field of view in degrees (20-120 deg).",
         sanitize_freecam_fov(cst.fov), kMinFreecamFovDeg, kMaxFreecamFovDeg, 2.0f, "%.0f deg",
         [this](float v) {
             const float clamped = sanitize_freecam_fov(v);
@@ -10970,16 +15969,54 @@ MenuPage Trainer::build_camera_freecam_page() {
             });
         }));
 
+    p.rows.push_back(make_float_slider(
+        "Camera Roll",
+        "Dutch-angle roll tilt in degrees (-80 to +80 deg). Also Z/X or LB/RB in flight, R/R3 to level.",
+        sanitize_freecam_roll_deg(cst.roll_deg), -kFreecamRollLimitDeg, kFreecamRollLimitDeg, 2.0f, "%.0f deg",
+        [this](float v) {
+            const float clamped = sanitize_freecam_roll_deg(v);
+            { std::lock_guard<std::mutex> lk(state_mutex_); camera_.roll_deg = clamped; }
+            enqueue([this, clamped]() {
+                freecam_rot_.y = clamped * kDegToRad;
+                last_freecam_roll_deg_ = clamped;
+                if (freecam_handle_ >= 0 && inv_.call<bool>(natives::hash::DOES_CAM_EXIST, freecam_handle_)) {
+                    inv_.call<void>(natives::hash::SET_CAM_ROT, freecam_handle_, freecam_rot_, static_cast<int32_t>(2), false);
+                }
+            });
+        }));
+
+    p.rows.push_back(make_action(
+        "Reset Roll",
+        "Levels camera roll back to 0 degrees.",
+        [this]() {
+            { std::lock_guard<std::mutex> lk(state_mutex_); camera_.roll_deg = 0.0f; }
+            enqueue([this]() {
+                freecam_rot_.y = 0.0f;
+                last_freecam_roll_deg_ = 0.0f;
+                if (freecam_handle_ >= 0 && inv_.call<bool>(natives::hash::DOES_CAM_EXIST, freecam_handle_)) {
+                    inv_.call<void>(natives::hash::SET_CAM_ROT, freecam_handle_, freecam_rot_, static_cast<int32_t>(2), false);
+                }
+                notify("Camera roll reset to 0 deg");
+            });
+        },
+        "0 deg"));
+
     p.rows.push_back(make_section("PHOTO MODE ENVIRONMENT"));
 
     p.rows.push_back(make_toggle(
-        "Freeze World Time",
-        "Pauses the in-game clock while framing shots (restored on unload).",
+        "Freeze World / Pause Clock",
+        "Pauses the in-game clock while framing shots (cleanly restored on Photo Mode exit or unload).",
         freeze_world_time,
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); world_.freeze_time = v; }
-            enqueue([this, v]() {
+            bool in_fc = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                world_.freeze_time = v;
+                in_fc = camera_.freecam;
+            }
+            enqueue([this, v, in_fc]() {
                 if (scarlett::set_clock_paused_safe(inv_, v)) {
+                    freecam_photo_froze_clock_ = v && in_fc;
                     notify(v ? "World time frozen" : "World time resumed");
                 } else {
                     log(VISE_LOG_WARN, "set_clock_paused_safe failed for world time freeze toggle");
@@ -10989,13 +16026,19 @@ MenuPage Trainer::build_camera_freecam_page() {
         }));
 
     p.rows.push_back(make_toggle(
-        "Hide Game HUD",
-        "Hides the in-game HUD cleanly for screenshots (restored on unload).",
+        "Hide HUD",
+        "Hides the in-game HUD cleanly for screenshots (cleanly restored on Photo Mode exit or unload).",
         hide_game_hud,
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); misc_.hide_hud = v; }
-            enqueue([this, v]() {
+            bool in_fc = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                misc_.hide_hud = v;
+                in_fc = camera_.freecam;
+            }
+            enqueue([this, v, in_fc]() {
                 inv_.call<void>(natives::hash::SET_HUD_ENABLED, !v);
+                freecam_photo_hid_hud_ = v && in_fc;
                 notify(v ? "Game HUD hidden" : "Game HUD shown");
             });
         }));
@@ -11024,8 +16067,8 @@ MenuPage Trainer::build_camera_freecam_page() {
     p.rows.push_back(make_section("ACTIONS"));
 
     p.rows.push_back(make_action(
-        "Teleport Player to Freecam",
-        "Streams ground collision and safely warps your ped or vehicle to the freecam position.",
+        "Teleport Player to Camera",
+        "Streams ground collision and safely warps your ped or vehicle to the active camera position.",
         [this]() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
@@ -11051,13 +16094,14 @@ MenuPage Trainer::build_camera_freecam_page() {
 
     p.rows.push_back(make_action(
         "Reset Gameplay Camera",
-        "Disables freecam, destroys scripted camera, and restores normal view.",
+        "Disables freecam, resets FOV/roll, restores HUD/clock, and returns to normal view.",
         [this]() {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 camera_.freecam = false;
                 camera_.speed_mult = 1.0f;
-                camera_.fov = 60.0f;
+                camera_.fov = kFreecamFovDefaultDeg;
+                camera_.roll_deg = 0.0f;
                 camera_.motion_blur = 0.0f;
             }
             enqueue([this]() {
@@ -11072,11 +16116,13 @@ MenuPage Trainer::build_camera_freecam_page() {
 MenuPage Trainer::build_world_page() {
     WorldState wst{};
     bool hide_minimap = false;
+    bool freecam_active = false;
     int exp_tag = kExplosionTagDefault;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         wst = world_;
         hide_minimap = misc_.hide_minimap;
+        freecam_active = camera_.freecam;
         exp_tag = std::clamp(weapon_.explosion_type, 0, kExplosionTagMax);
     }
 
@@ -11084,6 +16130,36 @@ MenuPage Trainer::build_world_page() {
     p.id = "world";
     p.subtitle = "WORLD & TIME";
 
+    {
+        MenuRow fc_row = make_submenu(
+            "Free-Cam / Photo Mode",
+            "Smooth WASD + mouse/stick flight, speed presets, roll tilt, 20-120 deg FOV, Hide HUD, Pause Clock & Camera Warp.",
+            "camera_freecam");
+        if (freecam_active) {
+            fc_row.right_text = "ACTIVE";
+        }
+        p.rows.push_back(std::move(fc_row));
+    }
+
+    {
+        bool mflag = false;
+        std::size_t mthreads = 0u;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mflag = mission_flag_live_;
+            mthreads = active_mission_threads_cache_.size();
+        }
+        MenuRow miss_row = make_submenu(
+            "Mission Replay / Stage Launcher",
+            "Verified 1.0.2.1 story mission catalog, Stage 1/0 picker, active-mission save guard, thread controls & trigger warps.",
+            "world_missions");
+        if (mflag || mthreads > 0u) {
+            miss_row.right_text = "ACTIVE";
+        } else {
+            miss_row.right_text = std::to_string(missions::kMissionCatalog.size());
+        }
+        p.rows.push_back(std::move(miss_row));
+    }
     p.rows.push_back(make_submenu("Zones & Pathfind",       "Live Leonida area/street hash, road warps, minimap zone & density.", "world_zones"));
     p.rows.push_back(make_submenu("Weather",                "Apply live loaded weather types via SET_CURR_WEATHER_STATE.",   "world_weather"));
     p.rows.push_back(make_submenu("Time",                   "Jump to time presets, step hours, pause, or scale clock speed.",  "world_time"));
@@ -11091,6 +16167,22 @@ MenuPage Trainer::build_world_page() {
     p.rows.push_back(make_submenu("Audio & Radio",          "Skip radio forward (+5 min), turn vehicle radio off, inspect hash.", "world_audio"));
     p.rows.push_back(make_submenu("Visual FX / PostFX",     "Verified 1.0.2.1 AnimPostFX stacks, vision modes, and timecycles.", "world_fx"));
     p.rows.push_back(make_submenu("Traffic & Population",   "Ghost Town 0x, Rush Hour 3x cap bypass, ped crowds, Clear Area.", "world_pop"));
+    {
+        chaos_logic::Config chaos_cfg{};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            chaos_cfg = chaos_;
+        }
+        MenuRow chaos_row = make_submenu(
+            "World Chaos",
+            "Rage drivers, armed pedestrians, traffic pace, gang ambush, long-arm bypass, wanted floor, and dispatch.",
+            "world_chaos");
+        if (chaos_logic::active_feature_count(chaos_cfg) > 0) {
+            chaos_row.right_text = "ON";
+        }
+        p.rows.push_back(std::move(chaos_row));
+    }
+    p.rows.push_back(make_submenu("Object Spawner", "Place props and manage saved layouts.", "obj_spawner"));
     {
         CarryState cst{};
         {
@@ -11105,6 +16197,21 @@ MenuPage Trainer::build_world_page() {
             carry_sub.right_text = cst.is_vehicle ? "HOLDING VEH" : "HOLDING NPC";
         }
         p.rows.push_back(std::move(carry_sub));
+    }
+    {
+        int active_sandbox = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            active_sandbox = sandbox::count_active_toggles(sandbox_cfg_);
+        }
+        MenuRow sbx_row = make_submenu(
+            "Sandbox Toys",
+            "Shockwave, Force Field, Gravity Inverter, Tornado, Black Hole, Super Punch, Ground Slam, Ejector Seat, Earthquake & more.",
+            "world_sandbox");
+        if (active_sandbox > 0) {
+            sbx_row.right_text = std::to_string(active_sandbox) + " ON";
+        }
+        p.rows.push_back(std::move(sbx_row));
     }
 
     p.rows.push_back(make_section("ATMOSPHERE PRESETS"));
@@ -11174,6 +16281,17 @@ MenuPage Trainer::build_world_page() {
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); misc_.hide_minimap = v; }
             enqueue([this, v]() { inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, !v); });
+        }));
+
+    p.rows.push_back(make_toggle("Reveal Full Map (Hide Fog of War)",
+        "Reveals the entire pause map and minimap by hiding fog of war via MAP::SET_MINIMAP_HIDE_FOW (restored on unload).",
+        wst.reveal_map,
+        [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); world_.reveal_map = v; }
+            enqueue([this, v]() {
+                inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, v);
+                notify(v ? "Full map revealed (Fog of War hidden)" : "Map Fog of War restored");
+            });
         }));
 
     p.rows.push_back(make_toggle("Show Bookmark Blips on Minimap",
@@ -11493,6 +16611,179 @@ MenuPage Trainer::build_world_zones_page() {
             std::lock_guard<std::mutex> lk(state_mutex_);
             pop_.ped_density = clamped;
             if (clamped > 0.0f) pop_.ghost_town = false;
+        }));
+
+    return p;
+}
+
+MenuPage Trainer::build_world_chaos_page() {
+    chaos_logic::Config cfg{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cfg = chaos_;
+    }
+    cfg = chaos_logic::sanitize(cfg);
+
+    MenuPage p{};
+    p.id = "world_chaos";
+    p.subtitle = "WORLD CHAOS";
+
+    p.rows.push_back(make_section("CHAOS CONTROLS"));
+
+    p.rows.push_back(make_toggle(
+        "Rage Drivers",
+        "Nearby ambient drivers ignore traffic and drive hot. Damaged cars surge forward.",
+        cfg.rage_drivers,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.rage_drivers = v;
+            }
+            notify(v ? "Rage Drivers ON" : "Rage Drivers OFF");
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Random Ped Weapons",
+        "Give nearby ambient peds a random verified weapon and make them fight.",
+        cfg.random_weapons,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.random_weapons = v;
+            }
+            notify(v ? "Random Ped Weapons ON" : "Random Ped Weapons OFF");
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Traffic Speed Multiplier",
+        "Scale ambient cruise speed and driver aggressiveness. 1.0x stays off.",
+        cfg.traffic_speed_mult, chaos_logic::kSpeedMin, chaos_logic::kSpeedMax, 0.25f, "%.2fx",
+        [this](float v) {
+            const float clamped = chaos_logic::sanitize_speed(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.traffic_speed_mult = clamped;
+            }
+            notify(chaos_logic::speed_toast(clamped));
+        }));
+
+    p.rows.push_back(make_int_slider(
+        "Minimum Wanted Stars",
+        "Hold wanted level at least this many stars. 0 releases the floor.",
+        cfg.wanted_floor, 0, chaos_logic::kWantedFloorMax, 1,
+        [this](int v) {
+            const int clamped = std::clamp(v, 0, chaos_logic::kWantedFloorMax);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.wanted_floor = clamped;
+            }
+            notify(chaos_logic::wanted_toast(clamped));
+        }));
+
+    p.rows.push_back(make_choice(
+        "Cop Response Scale",
+        "Scale police dispatch and pursuit pressure.",
+        {"Off", "Steady", "Heavy", "Maximum"},
+        cfg.cop_scale,
+        [this](int v) {
+            const int clamped = std::clamp(v, 0, chaos_logic::kCopScaleMax);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.cop_scale = clamped;
+            }
+            notify(chaos_logic::cop_toast(clamped));
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Rage Drivers When Damaged",
+        "Damaged AI drivers stop fleeing and chase or ram. Undamaged traffic is left alone.",
+        cfg.rage_when_damaged,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.rage_when_damaged = v;
+            }
+            notify(v ? "Rage Drivers When Damaged ON" : "Rage Drivers When Damaged OFF");
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Arm All Nearby Peds",
+        "Rate-limited pass that gives nearby unarmed AI peds one random verified weapon.",
+        cfg.arm_nearby,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.arm_nearby = v;
+            }
+            notify(v ? "Arm All Nearby Peds ON" : "Arm All Nearby Peds OFF");
+        }));
+
+    p.rows.push_back(make_choice(
+        "Traffic Speed Preset",
+        "Preset ambient cruise scale. Normal (1.0x) stays off. The slider above still fine-tunes.",
+        {"Normal (1.0x)", "Fast (1.5x)", "Reckless (2.0x)", "Highway Chaos (2.5x)"},
+        chaos_logic::speed_preset_index(cfg.traffic_speed_mult),
+        [this](int v) {
+            const float mult = chaos_logic::speed_preset_value(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.traffic_speed_mult = mult;
+            }
+            notify(chaos_logic::speed_toast(mult));
+        }));
+
+    p.rows.push_back(make_choice(
+        "Gang Ambush Frequency",
+        "Periodically push nearby armed or hostile peds into a short fight. Off does no work.",
+        {"Off", "Low", "Medium", "High"},
+        cfg.gang_ambush,
+        [this](int v) {
+            const int clamped = chaos_logic::clamp_ambush(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.gang_ambush = clamped;
+            }
+            notify(chaos_logic::ambush_toast(clamped));
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Long-Arm Interaction Bypass",
+        "Keep door and entry interactions usable while a long arm is in hand. Restores the previous flags when off.",
+        cfg.longarm_bypass,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.longarm_bypass = v;
+            }
+            notify(v ? "Long-Arm Interaction Bypass ON" : "Long-Arm Interaction Bypass OFF");
+        }));
+
+    p.rows.push_back(make_choice(
+        "Minimum Starting Wanted Level",
+        "After a crime raises wanted above 0, lift it to at least this many stars. Clean (0) stays clean.",
+        {"Off", "1 Star", "2 Stars", "3 Stars", "4 Stars", "5 Stars", "6 Stars"},
+        cfg.starting_wanted,
+        [this](int v) {
+            const int clamped = std::clamp(v, 0, chaos_logic::kWantedFloorMax);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.starting_wanted = clamped;
+            }
+            notify(chaos_logic::start_wanted_toast(clamped));
+        }));
+
+    p.rows.push_back(make_choice(
+        "Cop Response / Dispatch Rate",
+        "Tune police dispatch speed. Normal leaves the game alone and restores any earlier override.",
+        {"Normal", "Fast", "Instant", "Slow", "Disabled"},
+        cfg.dispatch_rate,
+        [this](int v) {
+            const int clamped = chaos_logic::clamp_dispatch(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                chaos_.dispatch_rate = clamped;
+            }
+            notify(chaos_logic::dispatch_toast(clamped));
         }));
 
     return p;
@@ -12415,7 +17706,7 @@ MenuPage Trainer::build_luau_scripts_page() {
     MenuPage p{};
     p.id = "luau_scripts";
     p.subtitle = "LUAU SCRIPTS (" + std::to_string(snap.active_count) + "/" +
-                 std::to_string(kLuauActiveScriptLimit) + ")";
+                 std::to_string(snap.active_script_limit) + ")";
 
     p.rows.push_back(make_action(
         "Refresh List",
@@ -12696,6 +17987,22 @@ MenuPage Trainer::build_misc_page() {
             enqueue([this, v]() { inv_.call<void>(natives::hash::SET_SHOW_MINIMAP_OVERRIDE, !v); });
         }));
 
+    bool reveal_map = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        reveal_map = world_.reveal_map;
+    }
+    p.rows.push_back(make_toggle("Reveal Full Map (Hide Fog of War)",
+        "Reveals the entire pause map and minimap by hiding fog of war via MAP::SET_MINIMAP_HIDE_FOW (restored on unload).",
+        reveal_map,
+        [this](bool v) {
+            { std::lock_guard<std::mutex> lk(state_mutex_); world_.reveal_map = v; }
+            enqueue([this, v]() {
+                inv_.call<void>(natives::hash::SET_MINIMAP_HIDE_FOW, v);
+                notify(v ? "Full map revealed (Fog of War hidden)" : "Map Fog of War restored");
+            });
+        }));
+
     p.rows.push_back(make_action("Clear Timecycle Modifier", "Removes any active screen/post-FX timecycle modifier.",
         [this]() {
             enqueue([this]() {
@@ -12704,10 +18011,13 @@ MenuPage Trainer::build_misc_page() {
             });
         }));
 
-    p.rows.push_back(make_toggle("Pause Game", "Pauses or resumes the game world simulation.", mst.game_paused,
+    p.rows.push_back(make_toggle("Pause Game", "Pauses or resumes the game world simulation.", game_paused(),
         [this](bool v) {
-            { std::lock_guard<std::mutex> lk(state_mutex_); misc_.game_paused = v; }
-            enqueue([this, v]() { inv_.call<void>(natives::hash::SET_GAME_PAUSED, v); });
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                if (shutting_down_.load(std::memory_order_acquire) || game_pause_.set(v)) return;
+            }
+            notify(v ? "Game pause unavailable" : "Could not resume game yet. Retrying.");
         }));
 
     return p;
@@ -12719,6 +18029,9 @@ MenuPage Trainer::build_live_diagnostics_page() {
     const std::size_t active_luau = luau_snap.scripts_dir_exists
         ? luau_snap.active_count
         : d.active_luau_scripts;
+    const std::size_t luau_limit = luau_snap.scripts_dir_exists
+        ? luau_snap.active_script_limit
+        : d.active_luau_limit;
 
     const char* region = classify_leonida_region(d.player_x, d.player_y);
     const float deg = normalize_heading_deg(d.heading_rad);
@@ -12786,7 +18099,7 @@ MenuPage Trainer::build_live_diagnostics_page() {
     const int wanted = std::clamp(d.wanted_level, 0, kMaxWantedStars);
     const std::string wanted_right = std::to_string(wanted) + " / 6 Stars";
     const std::string radio_right = format_radio_hash(d.radio_station_hash);
-    const std::string luau_right = std::to_string(active_luau) + " / " + std::to_string(kLuauActiveScriptLimit);
+    const std::string luau_right = std::to_string(active_luau) + " / " + std::to_string(luau_limit);
 
     MenuPage p{};
     p.id = "misc_diagnostics";
@@ -12875,6 +18188,14 @@ MenuPage Trainer::build_live_diagnostics_page() {
         "Current 1.0.2.1 eWantedLevel star rating (0..6).",
         {},
         wanted_right));
+    {
+        auto cash_or_na = [](int64_t v) { return v >= 0 ? format_cash(v) : std::string("N/A"); };
+        p.rows.push_back(make_action(
+            "Cash (Wallet / Bank / Stash)",
+            "Balances read every 15 ticks via VISE::_ADD_CASH with delta 0 (read only). N/A when the native or inventory is unavailable.",
+            {},
+            cash_or_na(d.wallet_cash) + " / " + cash_or_na(d.bank_cash) + " / " + cash_or_na(d.stash_cash)));
+    }
     p.rows.push_back(make_action(
         "Active Radio Station",
         "Live AUDIO::_GET_PLAYER_RADIO_STATION_HASH readout.",
@@ -12882,11 +18203,24 @@ MenuPage Trainer::build_live_diagnostics_page() {
         radio_right));
     p.rows.push_back(make_action(
         "Active Luau Scripts",
-        "Active scripts in scripts/ out of vise-luau's 8-script limit.",
+        "Live scripts running in scripts/ out of vise-luau's configured active script limit.",
         {},
         luau_right));
+    {
+        const std::string ctrl_right = format_active_controller_diag(
+            d.active_gamepad_kind, d.active_gamepad_backend);
+        std::string ctrl_desc = "Active gamepad controller & input backend (PlayStation via SDL3 or HID, Xbox via XInput).";
+        if (!d.active_gamepad_name.empty()) {
+            ctrl_desc += " Device: " + d.active_gamepad_name + ".";
+        }
+        p.rows.push_back(make_action(
+            "Active Controller",
+            std::move(ctrl_desc),
+            {},
+            ctrl_right));
+    }
     p.rows.push_back(make_action(
-        "Vise Forge Build",
+        "VISE Menu Build",
         "Loaded plugin version and target GTA VI build.",
         {},
         kViseMenuBuildInfo));
@@ -13137,6 +18471,59 @@ PluginMenuRegistry& Trainer::extension_registry() const noexcept {
     return custom ? *custom : global_plugin_menu_registry();
 }
 
+MenuRow Trainer::make_extension_row(const ExtItemSnapshot& item, std::string description) {
+    const vise_menu_ext_handle_t h = item.handle;
+    const std::string label = item.label;
+    // Callbacks run on the script tick when natives are ready, like toggles.
+    const auto run = [this](auto call) {
+        if (inv_.ready()) {
+            enqueue(std::move(call));
+        } else {
+            call();
+        }
+    };
+
+    switch (item.kind) {
+    case ExtItemKind::Toggle:
+        return make_toggle(label, std::move(description), item.toggle_state,
+            [this, h, label](bool enabled) { invoke_extension_item(h, label, enabled); });
+    case ExtItemKind::Int:
+        // The value is stored at once, so a page refresh shows it; only the callback waits.
+        return make_int_slider(label, std::move(description), item.int_value, item.int_min, item.int_max,
+            item.int_step, [this, h, run](int value) {
+                auto* reg = &extension_registry();
+                (void)reg->set_int(h, value);
+                run([reg, h, value]() { (void)reg->notify_int(h, value); });
+            });
+    case ExtItemKind::Float: {
+        // As many decimals as the step needs, up to 6.
+        const char* fmt = float_step_format(float_step_decimals(item.float_step));
+        return make_float_slider(label, std::move(description), item.float_value, item.float_min,
+            item.float_max, item.float_step, fmt, [this, h, run](float value) {
+                auto* reg = &extension_registry();
+                (void)reg->set_float(h, value);
+                run([reg, h, value]() { (void)reg->notify_float(h, value); });
+            });
+    }
+    case ExtItemKind::List:
+        return make_choice(label, std::move(description), item.options, item.int_value,
+            [this, h, run](int index) {
+                auto* reg = &extension_registry();
+                (void)reg->set_list_index(h, index);
+                run([reg, h, index]() { (void)reg->notify_int(h, index); });
+            });
+    case ExtItemKind::Header:
+        return make_section(label);
+    case ExtItemKind::Info:
+        // Read-only: the text sits on the right and selecting the row does nothing.
+        return make_action(label, std::move(description), []() {}, item.info_text);
+    case ExtItemKind::Action:
+        break;
+    }
+    return make_action(label, std::move(description),
+        [this, h, label]() { invoke_extension_item(h, label); });
+}
+
 MenuPage Trainer::build_extensions_page() {
     auto& reg = extension_registry();
     const auto submenus = reg.snapshot_submenus();
@@ -13147,44 +18534,33 @@ MenuPage Trainer::build_extensions_page() {
     p.subtitle = "EXTENSIONS & CUSTOM MENUS";
     p.searchable = (submenus.size() + root_items.size()) >= 8u;
 
+    if (const HMODULE core = GetModuleHandleA("vise_core.dll")) {
+        using CountPlugins = uint32_t (VISE_CALL*)();
+        using ReloadPlugin = int (VISE_CALL*)(const char*);
+        const auto count = std::bit_cast<CountPlugins>(
+            GetProcAddress(core, "vise_core_get_reloadable_plugin_count"));
+        const auto reload = std::bit_cast<ReloadPlugin>(
+            GetProcAddress(core, "vise_core_reload_plugin"));
+        if (count && reload && count() > 0u) {
+            p.rows.push_back(make_action(
+                "Reload Eligible Plugins",
+                "Restart eligible native plugins from disk, including quarantined plugins. See vise.log for results.",
+                [this, reload]() {
+                    notify(reload(nullptr) ? "Plugin reload requested" : "Plugin reload unavailable");
+                }));
+        }
+    }
+
     if (!root_items.empty()) {
         p.rows.push_back(make_section("QUICK ITEMS"));
         for (const auto& item : root_items) {
-            const vise_menu_ext_handle_t h = item.handle;
-            const std::string item_label = item.label;
-            const std::string item_desc = item.description.empty()
-                ? "Registered custom item."
-                : item.description;
-            if (item.kind == ExtItemKind::Toggle) {
-                MenuRow r = make_toggle(item_label, item_desc, item.toggle_state,
-                    [this, h, item_label](bool enabled) {
-                        auto* reg_ptr = &extension_registry();
-                        if (inv_.ready()) {
-                            enqueue([reg_ptr, h, enabled]() {
-                                (void)reg_ptr->invoke_toggle(h, enabled);
-                            });
-                        } else {
-                            (void)reg_ptr->invoke_toggle(h, enabled);
-                        }
-                        notify(item_label + (enabled ? " ON" : " OFF"));
-                    });
+            MenuRow r = make_extension_row(item,
+                item.description.empty() ? "Registered custom item." : item.description);
+            // Sliders and lists show right_text in place of their value, so they get no tag.
+            if (item.kind == ExtItemKind::Action || item.kind == ExtItemKind::Toggle) {
                 r.right_text = (item.source == ExtSource::LuauJson) ? "Luau" : "Plugin";
-                p.rows.push_back(std::move(r));
-            } else {
-                MenuRow r = make_action(item_label, item_desc,
-                    [this, h]() {
-                        auto* reg_ptr = &extension_registry();
-                        if (inv_.ready()) {
-                            enqueue([reg_ptr, h]() {
-                                (void)reg_ptr->invoke_action(h);
-                            });
-                        } else {
-                            (void)reg_ptr->invoke_action(h);
-                        }
-                    });
-                r.right_text = (item.source == ExtSource::LuauJson) ? "Luau" : "Plugin";
-                p.rows.push_back(std::move(r));
             }
+            p.rows.push_back(std::move(r));
         }
     }
 
@@ -13248,45 +18624,14 @@ MenuPage Trainer::build_extension_submenu_page(const std::string& page_id) {
     if (items.empty()) {
         p.rows.push_back(make_action(
             "No items in this submenu",
-            "This extension submenu has no registered actions or toggles yet.",
+            "This extension submenu has no visible items.",
             []() {}));
         return p;
     }
 
     for (const auto& item : items) {
-        const vise_menu_ext_handle_t h = item.handle;
-        const std::string item_label = item.label;
-        const std::string item_desc = item.description.empty()
-            ? sub_opt->description
-            : item.description;
-        if (item.kind == ExtItemKind::Toggle) {
-            MenuRow r = make_toggle(item_label, item_desc, item.toggle_state,
-                [this, h, item_label](bool enabled) {
-                    auto* reg_ptr = &extension_registry();
-                    if (inv_.ready()) {
-                        enqueue([reg_ptr, h, enabled]() {
-                            (void)reg_ptr->invoke_toggle(h, enabled);
-                        });
-                    } else {
-                        (void)reg_ptr->invoke_toggle(h, enabled);
-                    }
-                    notify(item_label + (enabled ? " ON" : " OFF"));
-                });
-            p.rows.push_back(std::move(r));
-        } else {
-            MenuRow r = make_action(item_label, item_desc,
-                [this, h]() {
-                    auto* reg_ptr = &extension_registry();
-                    if (inv_.ready()) {
-                        enqueue([reg_ptr, h]() {
-                            (void)reg_ptr->invoke_action(h);
-                        });
-                    } else {
-                        (void)reg_ptr->invoke_action(h);
-                    }
-                });
-            p.rows.push_back(std::move(r));
-        }
+        p.rows.push_back(make_extension_row(item,
+            item.description.empty() ? sub_opt->description : item.description));
     }
 
     return p;
@@ -13305,6 +18650,60 @@ MenuPage Trainer::build_settings_page() {
     p.subtitle = "SETTINGS";
 
     p.rows.push_back(make_section("APPEARANCE"));
+    p.rows.push_back(make_toggle(
+        "Live Hover Previews",
+        "Preview vehicles, weapons, hairstyles and clothing when their rows are highlighted.",
+        cfg.live_hover_previews,
+        [this](bool enabled) {
+            auto settings = menu_settings();
+            settings.live_hover_previews = enabled;
+            set_menu_settings(settings);
+            maybe_auto_save_profile();
+        }));
+
+    {
+        auto& i18n = global_menu_i18n();
+        const auto locales = i18n.available_locales();
+        std::vector<std::string> lang_labels;
+        std::vector<std::string> lang_codes;
+        lang_labels.reserve(locales.size());
+        lang_codes.reserve(locales.size());
+        int cur_lang_idx = 0;
+        const std::string cur_lang = sanitize_language_code(cfg.language);
+        for (std::size_t i = 0u; i < locales.size(); ++i) {
+            lang_labels.push_back(locales[i].display_name);
+            lang_codes.push_back(locales[i].code);
+            if (locales[i].code == cur_lang) {
+                cur_lang_idx = static_cast<int>(i);
+            }
+        }
+        p.rows.push_back(make_choice(
+            "Language",
+            "Switches menu UI language immediately. Drop custom .json files into plugins/locales/ to add more languages.",
+            std::move(lang_labels),
+            cur_lang_idx,
+            [this, lang_codes = std::move(lang_codes)](int idx) {
+                if (lang_codes.empty()) return;
+                const std::size_t ci = static_cast<std::size_t>(
+                    std::clamp(idx, 0, static_cast<int>(lang_codes.size()) - 1));
+                auto s = menu_settings();
+                s.language = lang_codes[ci];
+                set_menu_settings(s);
+                maybe_auto_save_profile();
+                notify(std::string("Language: ") + global_menu_i18n().language_display_name(s.language));
+            }));
+
+        p.rows.push_back(make_action(
+            "Reload Locale Files",
+            "Rescans plugins/locales/*.json for community translation packs and overrides.",
+            [this]() {
+                global_menu_i18n().refresh_locales();
+                for (const auto& warning : global_menu_i18n().take_load_warnings()) {
+                    log(VISE_LOG_WARN, warning);
+                }
+                notify("Locale files reloaded");
+            }));
+    }
 
     p.rows.push_back(make_choice("Theme", "Switches header banner and accent color palette.",
         {"Classic Blue", "Vice Dusk", "Crimson", "Emerald", "Midnight"}, cfg.theme,
@@ -13327,6 +18726,18 @@ MenuPage Trainer::build_settings_page() {
             maybe_auto_save_profile();
         }));
 
+    p.rows.push_back(make_choice("Font Size",
+        "Scales menu text on top of UI Scale, without changing the menu's size.",
+        {"0.85x", "1.0x", "1.15x", "1.3x"}, font_scale_to_preset_index(cfg.font_scale),
+        [this](int idx) {
+            auto s = menu_settings();
+            const std::size_t ci = static_cast<std::size_t>(
+                std::clamp(idx, 0, static_cast<int>(kFontScalePresets.size()) - 1));
+            s.font_scale = kFontScalePresets[ci];
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+        }));
+
     p.rows.push_back(make_choice("Menu Opacity",
         "Adjusts menu and HUD panel background opacity (80% to 100%) without dimming text readability.",
         {"80%", "90%", "95%", "100%"}, menu_opacity_to_preset_index(cfg.menu_opacity),
@@ -13335,6 +18746,15 @@ MenuPage Trainer::build_settings_page() {
             const std::size_t ci = static_cast<std::size_t>(
                 std::clamp(idx, 0, static_cast<int>(kMenuOpacityPresets.size()) - 1));
             s.menu_opacity = kMenuOpacityPresets[ci];
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+        }));
+
+    p.rows.push_back(make_toggle("Picture Previews",
+        "Show a picture beside supported menu entries using the game's own artwork.",
+        cfg.picture_previews, [this](bool enabled) {
+            auto s = menu_settings();
+            s.picture_previews = enabled;
             set_menu_settings(s);
             maybe_auto_save_profile();
         }));
@@ -13367,7 +18787,7 @@ MenuPage Trainer::build_settings_page() {
         }));
 
     p.rows.push_back(make_choice("Toggle Key", "Primary hotkey to open or hide the menu.",
-        {"F4", "Insert", "F5", "Home"}, toggle_vk_to_index(cfg.toggle_vk),
+        {"Insert", "F4", "F5", "F8", "F9", "Home"}, toggle_vk_to_index(cfg.toggle_vk),
         [this](int idx) {
             auto s = menu_settings();
             const size_t clamped = static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(kToggleKeyVks.size()) - 1));
@@ -13442,7 +18862,24 @@ MenuPage Trainer::build_settings_page() {
             }));
     }
 
+    p.rows.push_back(make_submenu("Key Bindings",
+        "Bind a key or Ctrl/Alt/Shift + key to any action or toggle row (default Off). "
+        "Highlight a row and press Ctrl+K to bind it.",
+        "settings_key_bindings"));
+
     p.rows.push_back(make_section("HUD, GAMEPAD & FEEDBACK"));
+
+    p.rows.push_back(make_choice(
+        "Save Warning",
+        "Story-save banner after an NPC model swap. Temporary shows it for 8 seconds then hides it, Always keeps it up, Off never draws it. Save protection stays on. Freecam photo HUD-hide always hides the banner.",
+        {"Temporary", "Always", "Off"},
+        save_warning_mode_index(cfg.save_warning_mode),
+        [this](int idx) {
+            auto s = menu_settings();
+            s.save_warning_mode = sanitize_save_warning_mode(idx);
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+        }));
 
     p.rows.push_back(make_toggle("Live Telemetry HUD",
         "Shows a compact corner HUD bar with XYZ coords, clock, wanted stars, noclip status, and FPS.",
@@ -13464,25 +18901,33 @@ MenuPage Trainer::build_settings_page() {
         }));
 
     p.rows.push_back(make_toggle("Xbox Gamepad Navigation",
-        "Enables dynamic XInput controller navigation (D-Pad, A=Select, B=Back, X=Favorite).",
+        "Enables dynamic Xbox (XInput) and PlayStation DualSense/DualShock (SDL3 or HID) controller navigation.",
         cfg.gamepad_enabled,
         [this](bool v) {
             auto s = menu_settings();
             s.gamepad_enabled = v;
             set_menu_settings(s);
             maybe_auto_save_profile();
-            notify(v ? "Xbox Gamepad Nav ON" : "Xbox Gamepad Nav OFF");
+            notify(v ? "Gamepad Nav ON" : "Gamepad Nav OFF");
         }));
 
-    p.rows.push_back(make_choice("Gamepad Open Combo",
-        "Controller button chord to open or hide the menu.",
-        {"RB + D-Pad Left", "RB + A", "LB + D-Pad Left"}, cfg.gamepad_combo,
-        [this](int idx) {
-            auto s = menu_settings();
-            s.gamepad_combo = std::clamp(idx, 0, static_cast<int>(GamepadCombo::Count) - 1);
-            set_menu_settings(s);
-            maybe_auto_save_profile();
-        }));
+    {
+        const GamepadKind active_kind = active_gamepad_kind();
+        std::vector<std::string> combo_labels;
+        combo_labels.reserve(static_cast<std::size_t>(GamepadCombo::Count));
+        for (int i = 0; i < static_cast<int>(GamepadCombo::Count); ++i) {
+            combo_labels.emplace_back(gamepad_combo_label(i, active_kind));
+        }
+        p.rows.push_back(make_choice("Gamepad Open Combo",
+            "Controller button chord to open or hide the menu (L1 + D-Pad Right also works anytime).",
+            std::move(combo_labels), cfg.gamepad_combo,
+            [this](int idx) {
+                auto s = menu_settings();
+                s.gamepad_combo = std::clamp(idx, 0, static_cast<int>(GamepadCombo::Count) - 1);
+                set_menu_settings(s);
+                maybe_auto_save_profile();
+            }));
+    }
 
     p.rows.push_back(make_toggle("Menu Sound & Haptics",
         "Subtle UI audio cues and short Xbox controller haptic feedback on menu actions.",
@@ -13492,6 +18937,35 @@ MenuPage Trainer::build_settings_page() {
             s.sound_haptics = v;
             set_menu_settings(s);
             maybe_auto_save_profile();
+        }));
+
+    p.rows.push_back(make_section("PAUSE MENU"));
+
+    p.rows.push_back(make_toggle("Pause Menu: Quit Game",
+        "Adds a Quit Game row to the game's pause menu. Select it twice to exit cleanly. Leave it off if another mod already adds one.",
+        cfg.pause_quit_row,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.pause_quit_row = v;
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+            notify(v ? "Pause menu Quit Game row ON" : "Pause menu Quit Game row OFF");
+        }));
+
+    p.rows.push_back(make_section("DIAGNOSTICS"));
+
+    p.rows.push_back(make_submenu(
+        "Diagnostics",
+        "Built-in Plugin Performance profiler (tick timings, frame budget, Luau bridge) and live telemetry diagnostics.",
+        "settings_diagnostics"));
+
+    p.rows.push_back(make_section("UPDATES"));
+    p.rows.push_back(make_toggle(
+        "Outdated VISE Watermark",
+        "Shows a faint bottom-right note when GitHub has a newer VISE release. Off skips the network check.",
+        update_reminder_enabled(),
+        [this](bool enabled) {
+            set_update_reminder_enabled(enabled);
         }));
 
     p.rows.push_back(make_section("PERSISTENCE"));
@@ -13528,6 +19002,144 @@ MenuPage Trainer::build_settings_page() {
     return p;
 }
 
+MenuPage Trainer::build_settings_diagnostics_page() {
+    const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
+    const LiveDiagnosticsSnapshot diag = diagnostics_snapshot();
+    char avg_buf[32]{};
+    std::snprintf(avg_buf, sizeof(avg_buf), "%.2f ms", ps.total().avg_ms);
+
+    const std::string ctrl_right = format_active_controller_diag(
+        diag.active_gamepad_kind, diag.active_gamepad_backend);
+    std::string ctrl_desc =
+        "Active controller & input backend (DualSense / DualShock via SDL3 or HID, Xbox via XInput, or None).";
+    if (!diag.active_gamepad_name.empty()) {
+        ctrl_desc += " Device: " + diag.active_gamepad_name + ".";
+    }
+
+    MenuPage p{};
+    p.id = "settings_diagnostics";
+    p.subtitle = "DIAGNOSTICS";
+
+    MenuRow perf_row = make_submenu(
+        "Plugin Performance",
+        "Live script tick Hz, frame budget bar, per-subsystem last/avg/max ms, Luau bridge summary & compact Perf HUD.",
+        "settings_perf");
+    perf_row.right_text = avg_buf;
+    p.rows.push_back(std::move(perf_row));
+
+    p.rows.push_back(make_submenu(
+        "Live Diagnostics",
+        "Live protagonist, coordinates, vehicle telemetry, road hash, wanted stars, and active Luau script count.",
+        "misc_diagnostics"));
+
+    p.rows.push_back(make_action(
+        "Active Controller",
+        std::move(ctrl_desc),
+        {},
+        ctrl_right));
+
+    return p;
+}
+
+MenuPage Trainer::build_settings_perf_page() {
+    const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
+    const MenuSettings cfg = menu_settings();
+    const LuauScriptSnapshot luau_snap = luau_snapshot(false);
+    const std::size_t ext_menu_count = extension_registry().submenu_count();
+    const std::size_t ext_item_count = extension_registry().item_count();
+
+    char hz_buf[32]{};
+    std::snprintf(hz_buf, sizeof(hz_buf), "%.1f Hz", ps.tick_hz);
+
+    char total_ms_buf[64]{};
+    std::snprintf(total_ms_buf, sizeof(total_ms_buf), "%.2f / %.2f / %.2f ms",
+                  ps.total().last_ms, ps.total().avg_ms, ps.total().max_ms);
+
+    const std::string budget_str = format_budget_bar(ps.total().avg_ms);
+    const std::string ticks_str = std::to_string(ps.total_ticks);
+
+    MenuPage p{};
+    p.id = "settings_perf";
+    p.subtitle = "PLUGIN PERFORMANCE";
+
+    p.rows.push_back(make_section("RUNTIME SUMMARY"));
+    p.rows.push_back(make_action(
+        "Script Tick Rate",
+        "Measured game script thread dispatch frequency (rolling 64-tick window).",
+        {},
+        hz_buf));
+    p.rows.push_back(make_action(
+        "Frame Budget (16.67ms)",
+        "Share of a 60 FPS frame budget used by trainer ticks (OK <2ms, WARN 2-5ms, HOT >5ms).",
+        {},
+        budget_str));
+    p.rows.push_back(make_action(
+        "Trainer Tick (Last/Avg/Max)",
+        "Total on_script_tick execution time in milliseconds (last / 64-tick avg / peak).",
+        {},
+        total_ms_buf));
+    p.rows.push_back(make_action(
+        "Total Script Ticks",
+        "Cumulative trainer script ticks processed since plugin attach.",
+        {},
+        ticks_str));
+
+    p.rows.push_back(make_section("PER-SUBSYSTEM TIMING"));
+    for (std::size_t i = 1u; i < static_cast<std::size_t>(PerfSection::Count); ++i) {
+        const auto& sec = ps.sections[i];
+        char sec_buf[64]{};
+        std::snprintf(sec_buf, sizeof(sec_buf), "%.2f / %.2f / %.2f ms",
+                      sec.last_ms, sec.avg_ms, sec.max_ms);
+        p.rows.push_back(make_action(
+            sec.name,
+            "Per-subsystem tick timing in ms (last / rolling avg / peak).",
+            {},
+            sec_buf));
+    }
+
+    p.rows.push_back(make_section("LUAU & EXTENSIONS BRIDGE"));
+    const std::string luau_right =
+        std::to_string(luau_snap.active_count) + " / " + std::to_string(luau_snap.active_script_limit);
+    p.rows.push_back(make_action(
+        "Active Luau Scripts",
+        "Live scripts running in scripts/ out of vise-luau's configured active script limit.",
+        {},
+        luau_right));
+
+    char ext_buf[64]{};
+    std::snprintf(ext_buf, sizeof(ext_buf), "%zu menus / %zu items",
+                  ext_menu_count, ext_item_count);
+    p.rows.push_back(make_action(
+        "Extension Bridge Registry",
+        "Custom menus and items registered over the C ABI / Luau JSON bridge.",
+        {},
+        ext_buf));
+
+    p.rows.push_back(make_section("HUD & ACTIONS"));
+    p.rows.push_back(make_toggle(
+        "Compact Perf HUD (FPS + Tick ms)",
+        "Shows a lightweight corner pill with live FPS, average tick ms, and peak tick ms (auto-saved).",
+        cfg.show_perf_hud,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.show_perf_hud = v;
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+            notify(v ? "Perf HUD ON" : "Perf HUD OFF");
+        }));
+
+    p.rows.push_back(make_action(
+        "Reset Peak Stats",
+        "Clears recorded peak (max_ms) spikes across all trainer subsystems.",
+        [this]() {
+            perf_profiler_.reset_peaks();
+            notify("Peak performance stats reset");
+        },
+        "RESET"));
+
+    return p;
+}
+
 // ---------------------------------------------------------------------------
 // Core Toggle Persistence & Vehicle Cannon Helpers
 // ---------------------------------------------------------------------------
@@ -13555,155 +19167,266 @@ int Trainer::vehicle_cannon_model_index() const {
     return std::clamp(weapon_.vehicle_cannon_model_idx, 0, 5);
 }
 
+void Trainer::set_vehicle_cannon_launch_speed(float speed_mps) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    weapon_.vehicle_cannon_speed_mps = sandbox::sanitize_vehicle_cannon_speed(speed_mps);
+}
+
+float Trainer::vehicle_cannon_launch_speed() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return sandbox::sanitize_vehicle_cannon_speed(weapon_.vehicle_cannon_speed_mps);
+}
+
+void Trainer::set_vehicle_cannon_pitch_lift(float lift_mps) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    weapon_.vehicle_cannon_pitch_lift_mps = sandbox::sanitize_vehicle_cannon_pitch_lift(lift_mps);
+}
+
+float Trainer::vehicle_cannon_pitch_lift() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return sandbox::sanitize_vehicle_cannon_pitch_lift(weapon_.vehicle_cannon_pitch_lift_mps);
+}
+
+void Trainer::sync_cannon_preloaded_model(bool cannon_enabled, int model_idx) {
+    if (!inv_.ready()) {
+        return;
+    }
+    const auto model_in_use = [&](uint64_t hash) noexcept {
+        if (hash == 0u) {
+            return false;
+        }
+        const bool used_by_pending =
+            pending_cannon_veh_.phase != CannonVehiclePhase::Idle &&
+            pending_cannon_veh_.model_hash == hash;
+        const bool used_by_queued =
+            queued_cannon_shot_.valid &&
+            queued_cannon_shot_.model_hash == hash;
+        return used_by_pending || used_by_queued;
+    };
+
+    if (!cannon_enabled) {
+        if (queued_cannon_shot_.valid) {
+            const uint64_t qhash = queued_cannon_shot_.model_hash;
+            queued_cannon_shot_ = {};
+            if (qhash != 0u && qhash != cannon_preloaded_model_ &&
+                (pending_cannon_veh_.phase == CannonVehiclePhase::Idle ||
+                 pending_cannon_veh_.model_hash != qhash)) {
+                inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, qhash);
+            }
+        }
+        if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle &&
+            !scarlett::async_entity_task_pinned(cannon_spawn_task_) &&
+            cannon_preloaded_model_ != 0u) {
+            inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
+            cannon_preloaded_model_ = 0u;
+        }
+        return;
+    }
+
+    const uint64_t desired = sandbox::vehicle_cannon_model_hash(model_idx);
+    if (cannon_preloaded_model_ == desired) {
+        return;
+    }
+    const uint64_t old_model = cannon_preloaded_model_;
+    if (old_model != 0u && !model_in_use(old_model)) {
+        inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, old_model);
+    }
+    cannon_preloaded_model_ = 0u;
+    if (inv_.call<bool>(natives::hash::IS_MODEL_VALID, desired)) {
+        inv_.call<void>(natives::hash::REQUEST_MODEL, desired);
+        cannon_preloaded_model_ = desired;
+    }
+}
+
 void Trainer::advance_cannon_vehicle(vise::NativeHandle ped, double dt) {
     (void)ped;
-    // Keep preloaded cannon model warm while Vehicle Cannon is enabled; release when turned off.
     bool cannon_enabled = false;
+    int cannon_model_idx = 0;
+    float cannon_speed_mps = sandbox::kVehicleCannonLaunchSpeedMps;
+    float cannon_pitch_lift_mps = sandbox::kVehicleCannonUpArcMps;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         cannon_enabled = weapon_.vehicle_cannon;
+        cannon_model_idx = weapon_.vehicle_cannon_model_idx;
+        cannon_speed_mps = weapon_.vehicle_cannon_speed_mps;
+        cannon_pitch_lift_mps = weapon_.vehicle_cannon_pitch_lift_mps;
     }
-    if (!cannon_enabled && pending_cannon_veh_.phase == CannonVehiclePhase::Idle &&
-        cannon_preloaded_model_ != 0u) {
-        inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, cannon_preloaded_model_);
-        cannon_preloaded_model_ = 0u;
+
+    const double step = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+
+    auto release_pending_model = [&]() {
+        if (pending_cannon_veh_.model_hash != 0u &&
+            pending_cannon_veh_.model_hash != cannon_preloaded_model_ &&
+            (!queued_cannon_shot_.valid ||
+             queued_cannon_shot_.model_hash != pending_cannon_veh_.model_hash)) {
+            inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_cannon_veh_.model_hash);
+        }
+    };
+    auto drop_impulses = [&](vise::NativeHandle h) {
+        cannon_impulses_.erase(
+            std::remove_if(cannon_impulses_.begin(), cannon_impulses_.end(),
+                           [&](const CannonImpulse& imp) { return handles_equal(imp.veh, h); }),
+            cannon_impulses_.end());
+    };
+    auto shell_live = [&](vise::NativeHandle h) {
+        return entity_guid_callable(h) && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h);
+    };
+    auto delete_shell = [&](vise::NativeHandle h) {
+        drop_impulses(h);
+        if (!shell_live(h)) {
+            return;
+        }
+        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, h, true, true);
+        inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, h);
+    };
+    // Drop the oldest live shells so `shell` still fits in the cap. One commit per shot.
+    auto commit_shell = [&](vise::NativeHandle shell) {
+        for (auto it = cannon_vehicles_.begin(); it != cannon_vehicles_.end();) {
+            if (!shell_live(*it) || handles_equal(*it, shell)) {
+                if (!handles_equal(*it, shell)) {
+                    drop_impulses(*it);
+                }
+                it = cannon_vehicles_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const int drop = sandbox::cannon_slots_to_free(cannon_vehicles_.size());
+        for (int n = 0; n < drop && !cannon_vehicles_.empty(); ++n) {
+            const vise::NativeHandle oldest = cannon_vehicles_.front();
+            cannon_vehicles_.pop_front();
+            delete_shell(oldest);
+        }
+        if (entity_guid_callable(shell)) {
+            cannon_vehicles_.push_back(shell);
+        }
+        pending_cannon_veh_.made_room = true;
+    };
+    auto abandon_spawn = [&]() -> bool {
+        if (!scarlett::retire_async_entity_task(cannon_spawn_task_)) {
+            return false;
+        }
+        release_pending_model();
+        pending_cannon_veh_ = {};
+        return true;
+    };
+    auto adopt_queued_shot = [&]() -> bool {
+        if (!cannon_enabled || !queued_cannon_shot_.valid ||
+            scarlett::async_entity_task_pinned(cannon_spawn_task_)) {
+            return false;
+        }
+        const QueuedCannonShot shot = queued_cannon_shot_;
         queued_cannon_shot_ = {};
-    }
+        pending_cannon_veh_ = {};
+        pending_cannon_veh_.phase = CannonVehiclePhase::WaitingModel;
+        pending_cannon_veh_.model_hash = shot.model_hash;
+        pending_cannon_veh_.spawn_pos = shot.pose.spawn_pos;
+        pending_cannon_veh_.launch_dir = shot.pose.launch_dir;
+        pending_cannon_veh_.spawn_heading = shot.pose.heading_rad;
+        return true;
+    };
 
-    // Re-apply physics wake + forward launch across the first few ticks after spawn so newly
-    // created mid-air vehicles never settle frozen/asleep in mid-air.
-    for (auto it = cannon_impulses_.begin(); it != cannon_impulses_.end();) {
-        if (it->ticks_left <= 0 || !entity_guid_callable(it->veh) ||
-            !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, it->veh)) {
-            it = cannon_impulses_.erase(it);
-            continue;
-        }
-        inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, it->veh, false);
-        inv_.call<void>(natives::hash::SET_ENTITY_DYNAMIC, it->veh, true);
-        inv_.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, it->veh, true);
-        inv_.call<void>(natives::hash::SET_VEHICLE_GRAVITY, it->veh, true);
-        inv_.call<void>(natives::hash::ACTIVATE_PHYSICS, it->veh);
-        inv_.call<void>(natives::hash::SET_ENTITY_HEADING, it->veh, it->heading_rad);
-        inv_.call<void>(natives::hash::SET_VEHICLE_FORWARD_SPEED, it->veh, 60.0f, false);
-        inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, it->veh, it->velocity);
-        --it->ticks_left;
-        if (it->ticks_left <= 0) {
-            it = cannon_impulses_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    // Preload selected model as soon as cannon is enabled (or ammo changes),
+    // and release it cleanly once idle after being toggled off.
+    sync_cannon_preloaded_model(cannon_enabled, cannon_model_idx);
 
-    if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle) {
-        if (queued_cannon_shot_.valid && cannon_enabled) {
-            pending_cannon_veh_ = {};
-            pending_cannon_veh_.phase = CannonVehiclePhase::WaitingModel;
-            pending_cannon_veh_.model_hash = queued_cannon_shot_.model_hash;
-            pending_cannon_veh_.spawn_pos = queued_cannon_shot_.pose.spawn_pos;
-            pending_cannon_veh_.launch_dir = queued_cannon_shot_.pose.launch_dir;
-            pending_cannon_veh_.spawn_heading = queued_cannon_shot_.pose.heading_rad;
-            queued_cannon_shot_ = {};
+    // WaitingSettle is the tick AFTER the async create returned a handle.
+    // Wake once here. Heading was applied at create; rewriting it after velocity zeroes the body.
+    if (pending_cannon_veh_.phase == CannonVehiclePhase::WaitingSettle) {
+        pending_cannon_veh_.elapsed_sec += step;
+        const vise::NativeHandle veh = pending_cannon_veh_.vehicle;
+        if (shell_live(veh)) {
+            if (!pending_cannon_veh_.made_room) {
+                commit_shell(veh);
+                const vise::Vec3 velocity = sandbox::compute_vehicle_cannon_velocity(
+                    pending_cannon_veh_.launch_dir,
+                    cannon_speed_mps,
+                    cannon_pitch_lift_mps);
+                sandbox::wake_cannon_vehicle(inv_, veh, velocity, true);
+            }
+            if (!abandon_spawn()) {
+                return;
+            }
+        } else if (pending_cannon_veh_.elapsed_sec > 4.0) {
+            cannon_vehicles_.erase(
+                std::remove_if(cannon_vehicles_.begin(), cannon_vehicles_.end(),
+                               [&](vise::NativeHandle h) { return handles_equal(h, veh); }),
+                cannon_vehicles_.end());
+            drop_impulses(veh);
+            if (!abandon_spawn()) {
+                return;
+            }
         } else {
             return;
         }
     }
-    pending_cannon_veh_.elapsed_sec += dt;
-    pending_cannon_veh_.poll_timer_sec += dt;
 
-    auto finish_cannon = [&]() {
-        if (pending_cannon_veh_.model_hash != 0u &&
-            pending_cannon_veh_.model_hash != cannon_preloaded_model_) {
-            inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_cannon_veh_.model_hash);
+    if (pending_cannon_veh_.phase == CannonVehiclePhase::Idle) {
+        if (!cannon_enabled) {
+            sync_cannon_preloaded_model(false, cannon_model_idx);
+            return;
         }
-        pending_cannon_veh_ = {};
-    };
+        if (!adopt_queued_shot()) {
+            return;
+        }
+    }
 
+    pending_cannon_veh_.elapsed_sec += step;
     if (pending_cannon_veh_.elapsed_sec > 4.0) {
-        finish_cannon();
+        (void)abandon_spawn();
         return;
     }
-    if (pending_cannon_veh_.poll_timer_sec < 0.03) {
-        return;
-    }
-    pending_cannon_veh_.poll_timer_sec = 0.0;
 
     if (pending_cannon_veh_.phase == CannonVehiclePhase::WaitingModel) {
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_cannon_veh_.model_hash)) {
             return;
         }
-        if (!scarlett::snapshot_vehicle_pool(pending_cannon_veh_.pool_before)) {
-            finish_cannon();
+        if (pending_cannon_veh_.retry_sec > 0.0) {
+            pending_cannon_veh_.retry_sec = std::max(0.0, pending_cannon_veh_.retry_sec - step);
+            if (pending_cannon_veh_.retry_sec > 0.0) {
+                return;
+            }
+        }
+        std::string reason;
+        if (!scarlett::submit_vehicle_create_task(
+                inv_,
+                pending_cannon_veh_.model_hash,
+                pending_cannon_veh_.spawn_pos,
+                pending_cannon_veh_.spawn_heading,
+                cannon_spawn_task_,
+                &reason)) {
+            if (reason == "holder_still_pinned" || scarlett::is_transient_task_token_reason(reason)) {
+                pending_cannon_veh_.retry_sec = 0.05;
+                return;
+            }
+            (void)abandon_spawn();
             return;
         }
-        uint32_t req_id = 0xFFFFFFFFu;
-        int status = -1;
-        const bool accepted = scarlett::submit_vehicle_create(
-            pending_cannon_veh_.model_hash,
-            pending_cannon_veh_.spawn_pos,
-            pending_cannon_veh_.spawn_heading,
-            req_id,
-            status);
-        if (status == 1 && req_id == 0xFFFFFFFFu) {
-            return;
-        }
-        if (!accepted) {
-            finish_cannon();
-            return;
-        }
-        pending_cannon_veh_.phase = CannonVehiclePhase::WaitingSettle;
-        pending_cannon_veh_.settle_sec = pending_cannon_veh_.elapsed_sec;
+        pending_cannon_veh_.phase = CannonVehiclePhase::WaitingTask;
         return;
     }
 
-    if (pending_cannon_veh_.phase == CannonVehiclePhase::WaitingSettle) {
-        if ((pending_cannon_veh_.elapsed_sec - pending_cannon_veh_.settle_sec) < 0.15) {
-            return;
-        }
-        pending_cannon_veh_.phase = CannonVehiclePhase::WaitingPoolResult;
-    }
-
-    if (pending_cannon_veh_.phase == CannonVehiclePhase::WaitingPoolResult) {
+    if (pending_cannon_veh_.phase == CannonVehiclePhase::WaitingTask) {
         vise::NativeHandle found{};
-        const int match = scarlett::find_spawned_vehicle(
-            inv_, pending_cannon_veh_.pool_before,
-            pending_cannon_veh_.model_hash, pending_cannon_veh_.spawn_pos, found);
-        if (match < 0) {
-            finish_cannon();
+        bool refused = false;
+        const int result = scarlett::poll_async_entity_task(cannon_spawn_task_, found, refused);
+        (void)refused;
+        if (result < 0) {
+            (void)abandon_spawn();
             return;
         }
-        if (match == 0) {
+        if (result == 0) {
             return;
         }
-        if (!entity_guid_callable(found) ||
-            !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, found)) {
+        if (!entity_guid_callable(found)) {
+            (void)abandon_spawn();
             return;
         }
-        const vise::Vec3 launch_vel{
-            pending_cannon_veh_.launch_dir.x * 65.0f,
-            pending_cannon_veh_.launch_dir.y * 65.0f,
-            pending_cannon_veh_.launch_dir.z * 65.0f + 4.0f,
-        };
-        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, found, true, true);
-        inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, found, false);
-        inv_.call<void>(natives::hash::SET_ENTITY_DYNAMIC, found, true);
-        inv_.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, found, true);
-        inv_.call<void>(natives::hash::SET_VEHICLE_GRAVITY, found, true);
-        inv_.call<void>(natives::hash::ACTIVATE_PHYSICS, found);
-        inv_.call<void>(natives::hash::SET_ENTITY_HEADING, found, pending_cannon_veh_.spawn_heading);
-        inv_.call<void>(natives::hash::SET_VEHICLE_FORWARD_SPEED, found, 60.0f, false);
-        inv_.call<void>(natives::hash::SET_ENTITY_VELOCITY, found, launch_vel);
-        cannon_impulses_.push_back(CannonImpulse{found, launch_vel, pending_cannon_veh_.spawn_heading, 4});
-        cannon_vehicles_.push_back(found);
-        while (cannon_vehicles_.size() > 6u) {
-            const auto oldest = cannon_vehicles_.front();
-            cannon_vehicles_.pop_front();
-            if (entity_guid_callable(oldest) &&
-                inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, oldest)) {
-                inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, oldest, true, true);
-                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, oldest);
-            }
-        }
-        finish_cannon();
+        // Hold the wake until the next script tick. Velocity applied in this same tick
+        // is cleared by the create, and a heading write after that velocity stops the shell.
+        pending_cannon_veh_.vehicle = found;
+        pending_cannon_veh_.phase = CannonVehiclePhase::WaitingSettle;
+        return;
     }
 }
 
@@ -13761,17 +19484,13 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
             notify("Natives unavailable");
             return;
         }
-        if (pending_obj_spawn_.phase != ObjectSpawnPhase::Idle) {
+        if (pending_obj_spawn_.phase != ObjectSpawnPhase::Idle || prop_set_playback_.active()) {
             notify("Object spawn already in progress");
             return;
         }
         const auto ped = get_player_ped();
         if (!ped.valid()) {
             notify("Local player not ready");
-            return;
-        }
-        if (!inv_.call<bool>(natives::hash::IS_MODEL_VALID, hash64)) {
-            notify("Object model not valid in build: " + resolved_label);
             return;
         }
         const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
@@ -13792,11 +19511,12 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
         pending_obj_spawn_.model_hash = hash64;
         pending_obj_spawn_.label = resolved_label;
         pending_obj_spawn_.spawn_pos = spawn_pos;
+        pending_obj_spawn_.spawn_heading = safe_hdg;
         pending_obj_spawn_.place_on_ground = place_on_ground;
         pending_obj_spawn_.spawn_frozen = spawn_frozen;
         pending_obj_spawn_.dynamic = dynamic;
 
-        inv_.call<void>(natives::hash::REQUEST_MODEL, hash64);
+        inv_.call<void>(natives::hash::REQUEST_MODEL, hash64, false);
         inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, spawn_pos);
         notify("Loading prop " + resolved_label + "...");
     });
@@ -13814,19 +19534,32 @@ void Trainer::spawn_object_by_name(const std::string& name_or_hex) {
 }
 
 void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
-    (void)ped;
+    if (!std::isfinite(dt)) dt = 0.0;
+    if (prop_set_playback_.active() && !handles_equal(prop_set_playback_.owner, ped)) clear_prop_set_playback();
     if (pending_obj_spawn_.phase == ObjectSpawnPhase::Idle) {
+        advance_prop_set_playback(ped, dt);
         return;
     }
     pending_obj_spawn_.elapsed_sec += dt;
     pending_obj_spawn_.poll_timer_sec += dt;
 
-    auto abort_obj = [&](const std::string& msg) {
+    auto abort_obj = [&](const std::string& msg, bool spawned = false) {
+        if (!scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task)) {
+            if (!pending_obj_spawn_.abort_notified && !msg.empty()) {
+                pending_obj_spawn_.abort_notified = true;
+                notify(msg);
+            }
+            return;
+        }
+        const bool from_set = pending_obj_spawn_.rotation.has_value();
         if (pending_obj_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_obj_spawn_.model_hash);
         }
         pending_obj_spawn_ = {};
-        if (!msg.empty()) {
+        if (from_set) {
+            if (!spawned && !msg.empty()) log(VISE_LOG_WARN, msg);
+            finish_prop_set_spawn(spawned);
+        } else if (!msg.empty()) {
             notify(msg);
         }
     };
@@ -13837,31 +19570,38 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
     }
 
     // Poll every tick when waiting on a live TLS async object task or retrying transient token lookup;
-    // throttle legacy polling to 80ms.
+    // keep model request refresh at 50ms.
     const bool fast_poll =
         (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingEntity && pending_obj_spawn_.use_task_spawner) ||
         (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingModel && pending_obj_spawn_.spawn_task.submit_retries > 0);
-    if (!fast_poll && pending_obj_spawn_.poll_timer_sec < 0.08) {
+    if (!fast_poll && pending_obj_spawn_.poll_timer_sec < 0.05) {
         return;
     }
+    const bool refresh_model = (pending_obj_spawn_.poll_timer_sec >= 0.05);
     pending_obj_spawn_.poll_timer_sec = 0.0;
 
     if (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingModel) {
-        if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_obj_spawn_.model_hash)) {
+        if (refresh_model) {
+            inv_.call<void>(natives::hash::REQUEST_MODEL, pending_obj_spawn_.model_hash, false);
+        }
+        const bool loaded =
+            (inv_.call<uint64_t>(natives::hash::HAS_MODEL_LOADED, pending_obj_spawn_.model_hash) & 0xFFu) != 0u;
+        if (!loaded) {
+            if (pending_obj_spawn_.elapsed_sec > 6.0) {
+                abort_obj("Prop didn't load: " + pending_obj_spawn_.label);
+            }
             return;
         }
         // On live GTA VI 1.0.2.1 (game_image_base() != 0), ALWAYS use the TLS object task token spawner
-        // and NEVER fall back to create_object_no_offset_async(..., resId=0), which faults in 0x0192D41A.
-        // Only use the offline fallback when game_image_base() == 0 (offline/mocked tests).
+        // (with imported/shared program lending) and NEVER pass token=0 (faults in 0x0192D41A).
+        // Cell 6 (dynamic) stays false on create; physics/freeze is applied after entity creation.
         if (scarlett::game_image_base() != 0u) {
-            constexpr int32_t kMaxTaskSubmitRetries = 90;
-            const int32_t retries = pending_obj_spawn_.spawn_task.submit_retries;
             std::string reason;
             if (scarlett::submit_object_create_task(
                     inv_,
                     pending_obj_spawn_.model_hash,
                     pending_obj_spawn_.spawn_pos,
-                    pending_obj_spawn_.dynamic,
+                    false,
                     false,
                     0u,
                     pending_obj_spawn_.spawn_task,
@@ -13871,8 +19611,8 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
                 pending_obj_spawn_.elapsed_sec = 0.0;
                 return;
             }
-            if (scarlett::is_transient_task_token_reason(reason) && retries < kMaxTaskSubmitRetries) {
-                pending_obj_spawn_.spawn_task.submit_retries = retries + 1;
+            if (scarlett::is_transient_task_token_reason(reason)) {
+                pending_obj_spawn_.spawn_task.submit_retries += 1;
                 return;
             }
             const std::string detail = reason.empty() ? "unknown" : reason;
@@ -13881,6 +19621,7 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
             return;
         }
 
+        // Offline/mocked unit-test fallback only (game_image_base() == 0).
         pending_obj_spawn_.use_task_spawner = false;
         const uint64_t task = natives::create_object_no_offset_async(
             inv_,
@@ -13927,13 +19668,20 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
         }
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, obj, true, true);
-        if (pending_obj_spawn_.place_on_ground) {
-            (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, true, false);
+        if (pending_obj_spawn_.rotation) {
+            inv_.call<void>(natives::hash::SET_ENTITY_ROTATION, obj, *pending_obj_spawn_.rotation, int32_t{2}, true);
+        } else {
+            inv_.call<void>(natives::hash::SET_ENTITY_HEADING, obj, pending_obj_spawn_.spawn_heading);
         }
-        if (pending_obj_spawn_.spawn_frozen) {
+        if (pending_obj_spawn_.place_on_ground) {
+            (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, false, false);
+        }
+        if (pending_obj_spawn_.dynamic) {
+            inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, false);
+        } else if (pending_obj_spawn_.spawn_frozen) {
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, true);
         }
-        inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, obj, true, true, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, obj, pending_obj_spawn_.collision, true, false);
 
         prune_invalid_spawned_objects();
         while (spawned_objects_.size() >= kMaxSpawnedObjects) {
@@ -13955,14 +19703,15 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
         entry.model_hash64 = pending_obj_spawn_.model_hash;
         entry.label = pending_obj_spawn_.label;
         entry.frozen = pending_obj_spawn_.spawn_frozen;
-        entry.collision_enabled = true;
+        entry.collision_enabled = pending_obj_spawn_.collision;
+        entry.from_prop_set = pending_obj_spawn_.rotation.has_value();
         entry.visible = true;
         entry.attached_to_player = false;
         entry.dynamic = pending_obj_spawn_.dynamic;
         spawned_objects_.push_back(entry);
         sync_spawned_objects_cache();
 
-        abort_obj("Spawned prop: " + entry.label);
+        abort_obj("Spawned prop: " + entry.label, true);
     }
 }
 
@@ -14156,6 +19905,19 @@ void Trainer::object_detach(std::size_t idx) {
     });
 }
 
+void Trainer::delete_spawned_object(const SpawnedObjectEntry& entry) {
+    if (entry.handle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
+        if (entry.attached_to_player) {
+            inv_.call<void>(natives::hash::DETACH_ENTITY, entry.handle, true, true);
+        }
+        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, entry.handle, true, true);
+        natives::delete_object_safe(inv_, entry.handle);
+        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entry.handle);
+        }
+    }
+}
+
 void Trainer::object_delete(std::size_t idx) {
     enqueue([this, idx]() {
         prune_invalid_spawned_objects();
@@ -14165,16 +19927,7 @@ void Trainer::object_delete(std::size_t idx) {
         }
         const auto entry = spawned_objects_[idx];
         spawned_objects_.erase(spawned_objects_.begin() + static_cast<std::ptrdiff_t>(idx));
-        if (entry.handle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-            if (entry.attached_to_player) {
-                inv_.call<void>(natives::hash::DETACH_ENTITY, entry.handle, true, true);
-            }
-            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, entry.handle, true, true);
-            natives::delete_object_safe(inv_, entry.handle);
-            if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-                inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entry.handle);
-            }
-        }
+        delete_spawned_object(entry);
         sync_spawned_objects_cache();
         notify("Deleted " + entry.label);
     });
@@ -14184,16 +19937,7 @@ void Trainer::object_delete_all() {
     enqueue([this]() {
         const std::size_t count = spawned_objects_.size();
         for (const auto& entry : spawned_objects_) {
-            if (entry.handle.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-                if (entry.attached_to_player) {
-                    inv_.call<void>(natives::hash::DETACH_ENTITY, entry.handle, true, true);
-                }
-                inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, entry.handle, true, true);
-                natives::delete_object_safe(inv_, entry.handle);
-                if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, entry.handle)) {
-                    inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entry.handle);
-                }
-            }
+            delete_spawned_object(entry);
         }
         spawned_objects_.clear();
         sync_spawned_objects_cache();
@@ -14281,7 +20025,7 @@ std::size_t Trainer::live_object_models_count() const {
 
 // ---------------------------------------------------------------------------
 // Manual Ped Model Changer (Crash-free TLS script-program task-token spawner
-// + PLAYER::_CHANGE_PLAYER_TO_PED + 2,319 categorized named peds)
+// + PLAYER::_CHANGE_PLAYER_TO_PED + 2,530 categorized named peds)
 // NOTE: PLAYER::SET_PLAYER_MODEL (0x895CEAF912BFC7FF) is DEAD in 1.0.2.1.
 // ---------------------------------------------------------------------------
 
@@ -14306,6 +20050,10 @@ void Trainer::begin_ped_morph_internal(uint64_t hash64, const std::string& label
     }
     if (pending_ped_morph_.phase != PedMorphPhase::Idle) {
         notify("Model morph already in progress");
+        return;
+    }
+    if (model_change_blocked_by_save()) {
+        notify("Save Protection: wait for the current save to finish");
         return;
     }
     const auto ped = get_player_ped();
@@ -14428,6 +20176,9 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
     pending_ped_morph_.poll_timer_sec += dt;
 
     auto abort_morph = [&](const std::string& msg, bool cleanup_pending_ped = false) {
+        if (!scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task)) {
+            return;
+        }
         if (cleanup_pending_ped && pending_ped_morph_.new_ped.valid()) {
             const auto active_now = get_player_ped();
             if (!handles_equal(pending_ped_morph_.new_ped, active_now) &&
@@ -14555,6 +20306,13 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
             (void)copy_outfit_between_peds(pending_ped_morph_.source_outfit_ped, new_ped);
         }
 
+        if (model_change_blocked_by_save()) {
+            natives::AlignedHandle spawned(new_ped);
+            inv_.call<void>(natives::hash::DELETE_PED, &spawned);
+            abort_morph("Save Protection: wait for the current save to finish");
+            return;
+        }
+
         // 3. Preserve original story protagonist handle (NEVER delete Jason/Lucia!).
         const bool old_is_temp = std::any_of(
             morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
@@ -14601,28 +20359,25 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
         }
 
         const auto old_ped = pending_ped_morph_.old_ped;
-        if (old_ped.valid() && !handles_equal(old_ped, np) &&
-            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, old_ped)) {
-            if (handles_equal(old_ped, original_protagonist_ped_)) {
-                // Hide & freeze story protagonist safely without deleting it!
-                // NOTE: 0x7CD027BC15860A21 (_ENSURE_ENTITY_IS_HIGH_PRIORITY) does NOT hide entities;
-                // use SET_ENTITY_ALPHA(0) + SET_ENTITY_VISIBLE(false) so the preserved protagonist
-                // actually disappears instead of remaining visible on top of the morphed ped.
-                inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, old_ped, true);
-                inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, old_ped, false, false, false);
-                (void)scarlett::set_entity_visibility_safe(inv_, old_ped, false);
-                inv_.call<void>(natives::hash::SET_ENTITY_VISIBLE, old_ped, false);
+        if (!pending_ped_morph_.old_ped_settled) {
+            const bool old_exists = old_ped.valid() &&
+                inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, old_ped);
+            const auto action = classify_replaced_player_ped(
+                old_exists,
+                handles_equal(old_ped, np),
+                handles_equal(old_ped, original_protagonist_ped_));
+            if (action == ReplacedPedAction::ParkStoryProtagonist) {
+                // Freeze, block events, and hide. Visibility alone leaves the AI fighting.
+                park_story_protagonist(inv_, old_ped);
                 original_protagonist_hidden_ = true;
-            } else {
-                auto old_it = std::find_if(
-                    morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
-                    [&](vise::NativeHandle h) { return handles_equal(h, old_ped); });
-                if (old_it != morphed_temp_peds_.end()) {
-                    morphed_temp_peds_.erase(old_it);
-                    natives::AlignedHandle aligned(old_ped);
-                    inv_.call<void>(natives::hash::DELETE_PED, &aligned);
-                }
+            } else if (action == ReplacedPedAction::DeleteMorphedPed) {
+                morphed_temp_peds_.erase(
+                    std::remove_if(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
+                                   [&](vise::NativeHandle h) { return handles_equal(h, old_ped); }),
+                    morphed_temp_peds_.end());
+                delete_replaced_morph_ped(inv_, old_ped);
             }
+            pending_ped_morph_.old_ped_settled = true;
         }
 
         if (!handles_equal(np, original_protagonist_ped_)) {
@@ -14645,15 +20400,27 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
                             0.0f);
         }
 
-        // Unfreeze, re-enable collision, and re-assert full visibility after player handover.
+        // Clear any per-thread freeze/collision locks acquired in WaitingSpawnTask before
+        // unfreezing and re-enabling collision so the morphed ped never sticks frozen.
+        const int32_t cur_tid = inv_.call<int32_t>(natives::hash::GET_ID_OF_THIS_THREAD);
+        (void)scarlett::clear_ped_script_lock(np, scarlett::PedLockKind::Freeze, false, 0, cur_tid, true);
+        (void)scarlett::clear_ped_script_lock(np, scarlett::PedLockKind::Collision, false, 0, cur_tid, true);
         inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, np, false);
         inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, np, true, true, false);
+        inv_.call<void>(natives::hash::SET_ENTITY_DYNAMIC, np, true);
+        inv_.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, np, true);
         (void)scarlett::set_entity_visibility_safe(inv_, np, true);
 
         const uint64_t actual_model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, np);
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             cached_player_model_hash_ = (actual_model != 0u) ? actual_model : pending_ped_morph_.model_hash;
+            animal_named_hash_ = cached_player_model_hash_;
+            animal_model_name_ = pending_ped_morph_.label;
+            // Restart the Temporary banner for this swap. Protection state is untouched.
+            if (!handles_equal(np, original_protagonist_ped_)) {
+                save_warning_banner_.note_model_swap();
+            }
         }
         {
             char diag[256]{};
@@ -14921,55 +20688,78 @@ void Trainer::heal_nearby_npc(std::size_t idx) {
     });
 }
 
-void Trainer::spawn_nearby_npc_as_bodyguard(std::size_t idx) {
-    enqueue([this, idx]() {
-        const auto ped = get_player_ped();
-        if (!ped.valid()) {
-            notify("Local player not ready");
-            return;
-        }
-        NearbyPedEntry target{};
-        {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            if (idx >= nearby_npcs_cache_.size()) {
-                notify("Nearby NPC index out of range - refresh first");
-                return;
-            }
-            target = nearby_npcs_cache_[idx];
-        }
-        if (target.model_hash64 == 0u) {
-            notify("Target NPC model hash unavailable");
-            return;
-        }
-        if (pending_bg_spawn_.phase != BodyguardSpawnPhase::Idle) {
-            notify("Bodyguard spawn already in progress");
-            return;
-        }
-        if (!inv_.call<bool>(natives::hash::IS_MODEL_VALID, target.model_hash64) ||
-            !inv_.call<bool>(natives::hash::IS_MODEL_A_PED, target.model_hash64)) {
-            notify("Model is not a valid ped: " + target.label);
-            return;
-        }
+void Trainer::begin_bodyguard_spawn_on_tick(vise::NativeHandle ped, uint64_t model_hash64,
+                                            const std::string& label, vise::NativeHandle source_outfit_ped) {
+    if (!ped.valid()) {
+        notify("Local player not ready");
+        return;
+    }
+    if (model_hash64 == 0u) {
+        notify("Invalid ped model hash");
+        return;
+    }
+    if (pending_bg_spawn_.phase != BodyguardSpawnPhase::Idle) {
+        notify("Bodyguard spawn already in progress");
+        return;
+    }
+    if (!inv_.call<bool>(natives::hash::IS_MODEL_VALID, model_hash64) ||
+        !inv_.call<bool>(natives::hash::IS_MODEL_A_PED, model_hash64)) {
+        notify("Model is not a valid ped: " + (label.empty() ? format_hash64(model_hash64) : label));
+        return;
+    }
 
-        const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
-        const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
-        const float safe_hdg = std::isfinite(hdg) ? hdg : 0.0f;
+    const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+    const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
+    const float safe_hdg = std::isfinite(hdg) ? hdg : 0.0f;
 
-        pending_bg_spawn_ = {};
-        pending_bg_spawn_.phase = BodyguardSpawnPhase::WaitingModel;
-        pending_bg_spawn_.model_hash = target.model_hash64;
-        pending_bg_spawn_.label = target.label.empty() ? format_hash64(target.model_hash64) : target.label;
-        pending_bg_spawn_.spawn_heading = safe_hdg;
-        pending_bg_spawn_.spawn_pos = {
-            pos.x - std::sin(safe_hdg) * 2.5f,
-            pos.y + std::cos(safe_hdg) * 2.5f,
-            pos.z,
-        };
-        pending_bg_spawn_.source_outfit_ped = target.handle;
+    pending_bg_spawn_ = {};
+    pending_bg_spawn_.phase = BodyguardSpawnPhase::WaitingModel;
+    pending_bg_spawn_.model_hash = model_hash64;
+    pending_bg_spawn_.label = label.empty() ? format_hash64(model_hash64) : label;
+    pending_bg_spawn_.spawn_heading = safe_hdg;
+    pending_bg_spawn_.spawn_pos = {
+        pos.x - std::sin(safe_hdg) * 2.5f,
+        pos.y + std::cos(safe_hdg) * 2.5f,
+        pos.z,
+    };
+    pending_bg_spawn_.source_outfit_ped = source_outfit_ped;
 
-        inv_.call<void>(natives::hash::REQUEST_MODEL, target.model_hash64);
-        notify("Spawning bodyguard copy: " + pending_bg_spawn_.label + "...");
+    inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash64);
+    notify("Spawning bodyguard: " + pending_bg_spawn_.label + "...");
+}
+
+void Trainer::spawn_bodyguard_by_hash(uint64_t model_hash64, const std::string& label,
+                                      vise::NativeHandle source_outfit_ped) {
+    enqueue([this, model_hash64, label, source_outfit_ped]() {
+        begin_bodyguard_spawn_on_tick(get_player_ped(), model_hash64, label, source_outfit_ped);
     });
+}
+
+void Trainer::spawn_bodyguard_by_name(const std::string& raw_input) {
+    uint64_t hash64 = 0u;
+    std::string label;
+    if (!parse_model_name_or_hash64(raw_input, hash64, label)) {
+        notify("Enter a valid ped model name or 0x... hash64");
+        return;
+    }
+    spawn_bodyguard_by_hash(hash64, label);
+}
+
+void Trainer::spawn_nearby_npc_as_bodyguard(std::size_t idx) {
+    NearbyPedEntry target{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (idx >= nearby_npcs_cache_.size()) {
+            notify("Nearby NPC index out of range - refresh first");
+            return;
+        }
+        target = nearby_npcs_cache_[idx];
+    }
+    if (target.model_hash64 == 0u) {
+        notify("Target NPC model hash unavailable");
+        return;
+    }
+    spawn_bodyguard_by_hash(target.model_hash64, target.label, target.handle);
 }
 
 void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
@@ -14980,6 +20770,9 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
     pending_bg_spawn_.poll_timer_sec += dt;
 
     auto abort_spawn = [&](const std::string& msg) {
+        if (!scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task)) {
+            return;
+        }
         if (pending_bg_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_bg_spawn_.model_hash);
         }
@@ -15069,8 +20862,218 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
         bodyguards_.push_back(TrackedBodyguard{guard_ped, false});
         bodyguard_count_cached_.store(bodyguards_.size(), std::memory_order_release);
 
-        abort_spawn("Spawned bodyguard copy: " + pending_bg_spawn_.label);
+        abort_spawn("Spawned bodyguard: " + pending_bg_spawn_.label);
     }
+}
+
+MenuPage Trainer::build_bodyguard_spawn_hub_page() {
+    const bool show_all = ped_show_all_models();
+    MenuPage p{};
+    p.id = "bg_spawn_hub";
+    p.subtitle = "SPAWN ANY NPC AS BODYGUARD (" + std::to_string(ped_catalog::kPedCatalog.size()) + ")";
+
+    p.rows.push_back(make_section("PICK ANY NPC"));
+    {
+        MenuRow quick_row = make_submenu(
+            "Quick Picks (SWAT, Police & Animals)",
+            "1-click favorites: Police, SWAT, Firefighter, EMT, Alligator, Sharks, Dog & more as bodyguards.",
+            "bg_spawn_quick");
+        quick_row.right_text = std::to_string(kPedQuickPicks.size());
+        p.rows.push_back(std::move(quick_row));
+    }
+    {
+        MenuRow search_all_row = make_submenu(
+            "Search All 2,500+ NPCs (Press /)",
+            "Search all " + std::to_string(ped_catalog::kPedCatalog.size()) +
+                " named GTA VI peds & animals and spawn any as your loyal bodyguard.",
+            "bg_spawn_all");
+        search_all_row.right_text = std::to_string(ped_catalog::kPedCatalog.size());
+        p.rows.push_back(std::move(search_all_row));
+    }
+
+    p.rows.push_back(make_section("NPC CATEGORIES"));
+    for (std::size_t ci = 0u; ci < ped_catalog::kPedCategories.size(); ++ci) {
+        const auto& cat = ped_catalog::kPedCategories[ci];
+        MenuRow cat_row = make_submenu(
+            cat.name,
+            "Browse & search " + std::to_string(cat.count) + " " + cat.name + " models to spawn as bodyguards.",
+            "bg_spawn_cat_" + std::to_string(ci));
+        cat_row.right_text = std::to_string(cat.count);
+        cat_row.on_activate = [this, ci]() {
+            validate_ped_category(ci);
+        };
+        p.rows.push_back(std::move(cat_row));
+    }
+
+    p.rows.push_back(make_section("CUSTOM"));
+    p.rows.push_back(make_text_input(
+        "Custom Name / 0xHash",
+        "Enter any ped model name (MM3-64) or 64-bit 0xHash to spawn as your bodyguard.",
+        "BODYGUARD",
+        [this](const std::string& raw) {
+            spawn_bodyguard_by_name(raw);
+        }));
+    p.rows.push_back(make_toggle(
+        "Show Unshipped / Unavailable Models",
+        "When OFF, hides models that failed live IS_MODEL_A_PED checks.",
+        show_all,
+        [this](bool v) { set_ped_show_all_models(v); }));
+
+    return p;
+}
+
+MenuPage Trainer::build_bodyguard_spawn_quick_picks_page() {
+    MenuPage p{};
+    p.id = "bg_spawn_quick";
+    p.subtitle = "BODYGUARD QUICK PICKS (" + std::to_string(kPedQuickPicks.size()) + ")";
+    p.searchable = true;
+
+    p.rows.push_back(make_search_trigger(
+        "Filter Quick Picks (/ or Ctrl+F)",
+        "Filter curated police, SWAT, responders, and animal bodyguards."));
+
+    p.rows.push_back(make_section("POLICE, SWAT & FIRST RESPONDERS"));
+    for (const auto& pick : kPedQuickPicks) {
+        if (pick.is_animal) {
+            continue;
+        }
+        const uint64_t hash = pick.model_hash64;
+        const std::string model_name = pick.model_name;
+        const std::string display = pick.display_name;
+        p.rows.push_back(make_action(
+            display,
+            "Spawn '" + model_name + "' [" + format_hash64(hash) + "] as bodyguard.",
+            [this, hash, display]() {
+                spawn_bodyguard_by_hash(hash, display);
+            },
+            pick.badge));
+        p.rows.back().picture = art::animal(hash);
+    }
+
+    p.rows.push_back(make_section("ANIMALS & WILDLIFE"));
+    for (const auto& pick : kPedQuickPicks) {
+        if (!pick.is_animal) {
+            continue;
+        }
+        const uint64_t hash = pick.model_hash64;
+        const std::string model_name = pick.model_name;
+        const std::string display = pick.display_name;
+        p.rows.push_back(make_action(
+            display,
+            "Spawn '" + model_name + "' [" + format_hash64(hash) + "] as bodyguard.",
+            [this, hash, display]() {
+                spawn_bodyguard_by_hash(hash, display);
+            },
+            pick.badge));
+        p.rows.back().picture = art::animal(hash);
+    }
+    return p;
+}
+
+// Keep the raw model as the binding key and in searchable text, even when
+// the menu displays the animal's common name instead.
+static void set_catalog_ped_picture(MenuPage& page, const ped_catalog::PedCatalogEntry& entry) {
+    if (!entry.display_name) return;
+    auto& row = page.rows.back();
+    row.id = make_row_id(page.id, entry.name);
+    row.label = entry.display_name;
+    row.description = std::string(entry.name) + " | " + row.description;
+    row.picture = art::animal(entry.model_hash64);
+}
+
+MenuPage Trainer::build_bodyguard_spawn_all_page() {
+    bool show_all = false;
+    std::array<uint8_t, ped_catalog::kPedCatalog.size()> valid_cache{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        show_all = ped_show_all_models_;
+        valid_cache = ped_model_valid_cache_;
+    }
+
+    MenuPage p{};
+    p.id = "bg_spawn_all";
+    p.subtitle = "ALL BODYGUARD NPCS (" + std::to_string(ped_catalog::kPedCatalog.size()) + ")  [/ SEARCH]";
+    p.searchable = true;
+    p.rows.reserve(ped_catalog::kPedCatalog.size() + 2u);
+
+    p.rows.push_back(make_search_trigger(
+        "Search All 2,500+ NPCs (/ or Ctrl+F)",
+        "Type any ped or animal name (e.g. swat, cop, gang, gator, dog, lucia) to spawn as bodyguard."));
+
+    for (std::size_t i = 0u; i < ped_catalog::kPedCatalog.size(); ++i) {
+        const uint8_t vst = valid_cache[i];
+        if (!show_all && vst == 2u) {
+            continue;
+        }
+        const auto& entry = ped_catalog::kPedCatalog[i];
+        const uint64_t hash = entry.model_hash64;
+        const std::string name = entry.name;
+        const char* cat_name = (entry.category_idx < ped_catalog::kPedCategories.size())
+                                   ? ped_catalog::kPedCategories[entry.category_idx].name
+                                   : "Ped";
+        std::string badge = (vst == 1u) ? "VALID" : ((vst == 2u) ? "N/A" : cat_name);
+        p.rows.push_back(make_action(
+            name,
+            std::string(cat_name) + " | Enter to spawn as bodyguard [" + format_hash64(hash) + "].",
+            [this, hash, name]() {
+                spawn_bodyguard_by_hash(hash, name);
+            },
+            std::move(badge)));
+        set_catalog_ped_picture(p, entry);
+    }
+    return p;
+}
+
+MenuPage Trainer::build_bodyguard_spawn_category_page(std::size_t category_idx) {
+    MenuPage p{};
+    p.id = "bg_spawn_cat_" + std::to_string(category_idx);
+    if (category_idx >= ped_catalog::kPedCategories.size()) {
+        p.subtitle = "BODYGUARD CATEGORY";
+        p.rows.push_back(make_action("Invalid category (Press Back)", "Press Back to return.", []() {}));
+        return p;
+    }
+
+    const auto& cat = ped_catalog::kPedCategories[category_idx];
+    const std::size_t first = static_cast<std::size_t>(cat.first_index);
+    const std::size_t end = std::min(first + static_cast<std::size_t>(cat.count),
+                                     ped_catalog::kPedCatalog.size());
+
+    bool show_all = false;
+    std::vector<uint8_t> cat_valid;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        show_all = ped_show_all_models_;
+        cat_valid.assign(ped_model_valid_cache_.begin() + static_cast<std::ptrdiff_t>(first),
+                         ped_model_valid_cache_.begin() + static_cast<std::ptrdiff_t>(end));
+    }
+
+    p.subtitle = std::string(cat.name) + " BODYGUARDS (" + std::to_string(cat.count) + ")  [/ SEARCH]";
+    p.searchable = true;
+    p.rows.reserve(cat.count + 2u);
+
+    p.rows.push_back(make_search_trigger(
+        std::string("Search ") + cat.name + " (/ or Ctrl+F)",
+        "Type to filter " + std::string(cat.name) + " bodyguard models."));
+
+    for (std::size_t i = first; i < end; ++i) {
+        const uint8_t vst = cat_valid[i - first];
+        if (!show_all && vst == 2u) {
+            continue;
+        }
+        const auto& entry = ped_catalog::kPedCatalog[i];
+        const uint64_t hash = entry.model_hash64;
+        const std::string name = entry.name;
+        std::string badge = (vst == 1u) ? "VALID" : ((vst == 2u) ? "N/A" : "SPAWN");
+        p.rows.push_back(make_action(
+            name,
+            "Enter to spawn '" + std::string(entry.display_name ? entry.display_name : entry.name) + "' as bodyguard [" + format_hash64(hash) + "].",
+            [this, hash, name]() {
+                spawn_bodyguard_by_hash(hash, name);
+            },
+            std::move(badge)));
+        set_catalog_ped_picture(p, entry);
+    }
+    return p;
 }
 
 void Trainer::delete_nearby_npc(std::size_t idx) {
@@ -15198,34 +21201,129 @@ bool Trainer::ped_show_all_models() const {
 }
 
 bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
+    const auto mark_banner_restored = [this]() {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        save_warning_banner_.note_restore();
+        save_warning_ = SaveWarning::none;
+    };
     if (!inv_.ready()) {
-        if (!quiet_if_not_morphed) {
+        if (!quiet_if_not_morphed)
             notify("Natives unavailable");
-        }
         return false;
     }
     const auto cur_ped = get_player_ped();
-    if (!original_protagonist_ped_.valid() ||
-        !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, original_protagonist_ped_)) {
+    if (!cur_ped.valid()) {
+        if (!quiet_if_not_morphed)
+            notify("Player unavailable. Wait before saving.");
+        return false;
+    }
+    const bool current_is_morph = handles_equal(pending_ped_morph_.new_ped, cur_ped) ||
+        std::any_of(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
+                    [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); });
+    if (original_protagonist_ped_.valid() && !handles_equal(cur_ped, original_protagonist_ped_) &&
+        !current_is_morph) {
+        const auto model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, cur_ped);
+        if (story_protagonist_perschar_for_model(model) == 0u) {
+            if (!quiet_if_not_morphed)
+                notify("Current player model changed outside Model Changer");
+            return false;
+        }
+        // Story switched protagonists itself. Clean up the disguise without touching
+        // the lead the game is now controlling or the former off-duty protagonist.
+        for (const auto& temp : morphed_temp_peds_)
+            delete_replaced_morph_ped(inv_, temp);
+        morphed_temp_peds_.clear();
         original_protagonist_ped_ = {};
         original_protagonist_model_hash_ = 0u;
         original_protagonist_perschar_hash_ = 0u;
         original_protagonist_hidden_ = false;
-        if (!quiet_if_not_morphed) {
-            notify("Already on story protagonist ped");
+        if (!quiet_if_not_morphed)
+            notify("Already playing as a story protagonist");
+        mark_banner_restored();
+        return true;
+    }
+    bool god_mode_on = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        god_mode_on = self_.god_mode;
+    }
+
+    if (!original_protagonist_ped_.valid() ||
+        !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, original_protagonist_ped_)) {
+        // If the parked protagonist despawned (e.g. far teleport or reload while morphed),
+        // recover the live protagonist ped through PersChar instead of stranding the player.
+        vise::NativeHandle recovered{};
+        uint32_t recovered_pc_hash = 0u;
+        const uint64_t cur_model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, cur_ped);
+        const bool need_perschar_recovery =
+            current_is_morph ||
+            (cur_model != 0u && story_protagonist_perschar_for_model(cur_model) == 0u);
+        if (need_perschar_recovery) {
+            std::array<uint32_t, 4> candidates{};
+            std::size_t cand_count = 0u;
+            auto push_pc = [&](uint32_t h) {
+                if (h != scarlett::kPersCharJason && h != scarlett::kPersCharLucia) {
+                    return;
+                }
+                for (std::size_t i = 0u; i < cand_count; ++i) {
+                    if (candidates[i] == h) return;
+                }
+                if (cand_count < candidates.size()) {
+                    candidates[cand_count++] = h;
+                }
+            };
+            push_pc(original_protagonist_perschar_hash_);
+            push_pc(inv_.call<uint32_t>(natives::hash::GET_PLAYER_CHARACTER_HASH, static_cast<int32_t>(0)));
+            push_pc(scarlett::kPersCharJason);
+            push_pc(scarlett::kPersCharLucia);
+
+            for (std::size_t i = 0u; i < cand_count; ++i) {
+                const uint32_t pc_hash = candidates[i];
+                const auto perschar = inv_.call<vise::NativeHandle>(
+                    natives::hash::QUERY_PERSCHAR_INDEX_FROM_HASH, pc_hash);
+                if (!perschar.valid() ||
+                    !inv_.call<bool>(natives::hash::PERSCHAR_IS_PERSISTENT_CHAR_VALID, perschar)) {
+                    continue;
+                }
+                auto ped_idx = inv_.call<vise::NativeHandle>(natives::hash::GET_PERSCHAR_PED_INDEX, perschar);
+                if (!ped_idx.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped_idx)) {
+                    (void)inv_.call<vise::NativeHandle>(natives::hash::PERSCHAR_FORCE_SPAWN, perschar);
+                    ped_idx = inv_.call<vise::NativeHandle>(natives::hash::GET_PERSCHAR_PED_INDEX, perschar);
+                }
+                if (ped_idx.valid() &&
+                    !handles_equal(ped_idx, cur_ped) &&
+                    inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped_idx)) {
+                    recovered = ped_idx;
+                    recovered_pc_hash = pc_hash;
+                    break;
+                }
+            }
         }
-        return false;
+        if (recovered.valid()) {
+            original_protagonist_ped_ = recovered;
+            original_protagonist_perschar_hash_ = recovered_pc_hash;
+            original_protagonist_model_hash_ = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, recovered);
+        } else {
+            original_protagonist_ped_ = {};
+            original_protagonist_model_hash_ = 0u;
+            original_protagonist_perschar_hash_ = 0u;
+            original_protagonist_hidden_ = false;
+            if (!quiet_if_not_morphed) {
+                notify(current_is_morph ? "Original protagonist is unavailable. Restore a story character before saving."
+                                        : "Already on story protagonist ped");
+            }
+            return false;
+        }
     }
     if (handles_equal(cur_ped, original_protagonist_ped_)) {
         if (original_protagonist_hidden_) {
-            inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, original_protagonist_ped_, false);
-            inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, original_protagonist_ped_, true, true, false);
-            (void)scarlett::set_entity_visibility_safe(inv_, original_protagonist_ped_, true);
+            unpark_story_protagonist(inv_, original_protagonist_ped_, god_mode_on);
             original_protagonist_hidden_ = false;
         }
         if (!quiet_if_not_morphed) {
             notify("Already on original protagonist ped");
         }
+        mark_banner_restored();
         return true;
     }
 
@@ -15239,9 +21337,7 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
     const int32_t seat = veh.valid() ? find_ped_vehicle_seat(cur_ped, veh) : -2;
 
     const auto orig = original_protagonist_ped_;
-    inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, orig, false);
-    inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, orig, true, true, false);
-    (void)scarlett::set_entity_visibility_safe(inv_, orig, true);
+    unpark_story_protagonist(inv_, orig, god_mode_on);
     original_protagonist_hidden_ = false;
 
     if (finite_vec3(pos)) {
@@ -15257,27 +21353,28 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         false,
         false);
     if (!swapped) {
+        park_story_protagonist(inv_, orig);
+        original_protagonist_hidden_ = true;
         if (!quiet_if_not_morphed) {
             notify("Failed to switch back to original protagonist ped");
         }
         return false;
     }
 
+    // Never re-park `orig` once CHANGE_PLAYER_TO_PED succeeded, even if PLAYER_PED_ID()
+    // settles asynchronously on the next tick — re-parking would leave the player frozen
+    // and invisible after handover completes.
     if (veh.valid() && seat >= -1 && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, veh)) {
         inv_.call<void>(natives::hash::TASK_WARP_PED_INTO_VEHICLE, orig, veh, seat);
     }
 
-    // Delete temporary morphed ped cleanly now that control is back on original protagonist.
-    auto temp_it = std::find_if(
-        morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
-        [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); });
-    if (temp_it != morphed_temp_peds_.end()) {
-        morphed_temp_peds_.erase(temp_it);
-        if (cur_ped.valid() && !handles_equal(cur_ped, orig) &&
-            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, cur_ped)) {
-            natives::AlignedHandle aligned(cur_ped);
-            inv_.call<void>(natives::hash::DELETE_PED, &aligned);
-        }
+    // Only delete a ped owned by Model Changer once control has actually left it.
+    if (current_is_morph && !handles_equal(get_player_ped(), cur_ped)) {
+        morphed_temp_peds_.erase(
+            std::remove_if(morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
+                           [&](vise::NativeHandle h) { return handles_equal(h, cur_ped); }),
+            morphed_temp_peds_.end());
+        delete_replaced_morph_ped(inv_, cur_ped);
     }
 
     {
@@ -15291,7 +21388,6 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
         wardrobe_inventory_loaded_ = false;
         wardrobe_owned_map_.clear();
     }
-    refresh_player_wardrobe(true);
 
     // Back on the original story protagonist: clear saved morph state so future
     // Jason <-> Lucia switches followed by new NPC morphs capture the active protagonist cleanly.
@@ -15303,11 +21399,16 @@ bool Trainer::restore_original_protagonist_internal(bool quiet_if_not_morphed) {
     if (!quiet_if_not_morphed) {
         notify("Restored original protagonist ped");
     }
+    mark_banner_restored();
     return true;
 }
 
 void Trainer::restore_original_protagonist() {
     enqueue([this]() {
+        if (pending_ped_morph_.phase != PedMorphPhase::Idle) {
+            notify("Wait for the current model change to finish");
+            return;
+        }
         (void)restore_original_protagonist_internal(false);
     });
 }
@@ -15325,6 +21426,59 @@ void Trainer::restore_protagonist(bool lucia) {
             }
         }
         try_swap_protagonist_path_a(target_hash);
+    });
+}
+
+void Trainer::restore_character_failsafe() {
+    bool god_mode_on = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        self_.noclip = false;
+        self_.invisible = false;
+        camera_.freecam = false;
+        god_mode_on = self_.god_mode;
+    }
+    enqueue([this, god_mode_on]() {
+        if (!inv_.ready()) {
+            notify("Natives unavailable");
+            return;
+        }
+        const auto start_ped = get_player_ped();
+        const auto start_target = start_ped.valid() ? get_move_target(start_ped) : vise::NativeHandle{};
+
+        // 1. Disarm any active flight/camera/morph overrides cleanly.
+        stop_freecam_unconditionally(start_ped);
+        stop_noclip_unconditionally(start_target, start_ped);
+        prev_noclip_ = false;
+        if (pending_ped_morph_.phase != PedMorphPhase::Idle) {
+            if (pending_ped_morph_.model_hash != 0u) {
+                inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED, pending_ped_morph_.model_hash);
+            }
+            pending_ped_morph_ = {};
+        }
+
+        // 2. Recover story protagonist via preserved handle or PersChar fallback.
+        const bool restored_protag = restore_original_protagonist_internal(true);
+
+        // 3. Reset visibility, alpha, props, script locks, physics, tasks, and player control.
+        const auto ped = get_player_ped();
+        if (ped.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+            unpark_story_protagonist(inv_, ped, god_mode_on);
+            inv_.call<void>(natives::hash::RESET_ENTITY_ALPHA, ped);
+            inv_.call<void>(natives::hash::RESET_ALL_PED_PROPS_VISIBILITY, ped);
+            inv_.call<void>(natives::hash::CLEAR_PED_BLOOD_DAMAGE, ped);
+            inv_.call<void>(natives::hash::CLEAR_PED_WETNESS, ped);
+            inv_.call<void>(natives::hash::CLEAR_PED_TASKS_IMMEDIATELY, ped, false, false);
+        }
+        inv_.call<void>(natives::hash::RENDER_SCRIPT_CAMS,
+                        false, false, static_cast<int32_t>(0), true, false, static_cast<int32_t>(0));
+        inv_.call<void>(natives::hash::CLEAR_FOCUS);
+        inv_.call<void>(natives::hash::SET_PLAYER_CONTROL,
+                        static_cast<int32_t>(0), true, static_cast<int32_t>(0));
+
+        notify(restored_protag
+                   ? "Character Failsafe: restored protagonist, visibility, physics & control"
+                   : "Character Failsafe: restored visibility, physics, props & control");
     });
 }
 
@@ -15467,6 +21621,9 @@ void Trainer::equip_catalog_wardrobe_item(uint32_t item_hash, const std::string&
             notify("Local player not ready");
             return;
         }
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe, ped,
+                                equip_on ? HoverPreviewTarget{HoverPreviewKind::Wardrobe, item_hash}
+                                         : HoverPreviewTarget{});
 
         // On live GTA VI 1.0.2.1, dress the ped directly in place via the game's
         // look-inventory pipeline (0x01AD8D40 -> 0x01AD8A60 -> 0x02772770 -> 0x027993D0)
@@ -15510,7 +21667,7 @@ void Trainer::equip_catalog_wardrobe_item(uint32_t item_hash, const std::string&
                     target_ci->category_idx, remove_cats);
             }
 
-            const std::vector<uint32_t> pieces = wardrobe_logic::build_live_dress_piece_list(
+            (void)wardrobe_logic::build_live_dress_piece_list(
                 state.items, live_dressed_items_, item_hash, equip_on, lookup_cat);
 
             if (!equip_on) {
@@ -15532,16 +21689,35 @@ void Trainer::equip_catalog_wardrobe_item(uint32_t item_hash, const std::string&
                 return;
             }
 
-            // Dress directly in place with the updated piece list (which already omits
-            // conflicting pieces) instead of pre-stripping MetaPed categories first, so
-            // swapping shirts/tops transitions atomically without a brief naked flash frame.
+            // Phase 1: dress directly with the single selected item. LookFillItem (0x02772770,
+            // flags=0) preserves all existing non-conflicting MetaPed components on the ped
+            // automatically, so passing only `item_hash` avoids stale worn inventory items
+            // overwriting the chosen piece and avoids any pre-strip naked flash frame.
+            // Phase 2 (~10 ticks later, after streaming completes) strips only conflicting *other*
+            // MetaPed categories (e.g. tanktops/tshirts when equipping a Shirt) and re-applies
+            // instantly from cache so cross-category swaps never stay hidden under old layers.
+            pending_live_dress_cleanup_ = {};
             std::string dress_reason;
+            uint32_t fill_rc = 0u;
             const bool dressed = scarlett::dress_ped_live_items(
-                inv_, ped, pieces.data(), pieces.size(), &dress_reason);
+                inv_, ped, &item_hash, 1u, &dress_reason, &fill_rc);
+            std::vector<uint32_t> other_cats;
+            if (dressed && target_ci != nullptr) {
+                wardrobe_logic::append_conflicting_other_metaped_categories(
+                    target_ci->category_idx, other_cats);
+                if (!other_cats.empty()) {
+                    pending_live_dress_cleanup_.active = true;
+                    pending_live_dress_cleanup_.wait_ticks = 10;
+                    pending_live_dress_cleanup_.expected_ped = ped;
+                    pending_live_dress_cleanup_.item_hash = item_hash;
+                    pending_live_dress_cleanup_.other_cats = std::move(other_cats);
+                }
+            }
             char log_buf[192]{};
             std::snprintf(log_buf, sizeof(log_buf),
-                          "[wardrobe] live dress: item=0x%08X pieces=%zu ok=%d reason=%s",
-                          item_hash, pieces.size(), dressed ? 1 : 0,
+                          "[wardrobe] live dress: item=0x%08X pieces=1 ok=%d fill_rc=0x%X cleanup=%zu reason=%s",
+                          item_hash, dressed ? 1 : 0, fill_rc,
+                          pending_live_dress_cleanup_.active ? pending_live_dress_cleanup_.other_cats.size() : 0u,
                           dress_reason.empty() ? "-" : dress_reason.c_str());
             log(dressed ? VISE_LOG_INFO : VISE_LOG_WARN, log_buf);
             if (dressed) {
@@ -15864,29 +22040,116 @@ bool Trainer::wardrobe_is_male() const {
     return cached_protagonist_hash_ != scarlett::kPersCharLucia;
 }
 
+void Trainer::set_wardrobe_random_slot_locked(std::size_t slot, bool locked) {
+    const uint32_t bit = wardrobe_random::random_slot_bit(slot);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    wardrobe_random_lock_mask_ = locked ? (wardrobe_random_lock_mask_ | bit)
+                                        : (wardrobe_random_lock_mask_ & ~bit);
+}
+
+uint32_t Trainer::wardrobe_random_lock_mask() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return wardrobe_random_lock_mask_;
+}
+
+void Trainer::randomize_wardrobe_outfit(uint32_t slot_mask) {
+    const bool is_male = wardrobe_is_male();
+    const bool show_all = wardrobe_show_all_genders();
+    uint32_t lock_mask = 0u;
+    std::unordered_map<uint32_t, bool> owned_map;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        lock_mask = wardrobe_random_lock_mask_;
+        owned_map = wardrobe_owned_map_;
+    }
+    enqueue([this, slot_mask, lock_mask, is_male, show_all, owned_map = std::move(owned_map)]() {
+        if (!inv_.ready()) {
+            notify("Natives unavailable");
+            return;
+        }
+        if (pending_random_outfit_.next < pending_random_outfit_.items.size()) {
+            notify("Random outfit already in progress");
+            return;
+        }
+        auto eligible = [is_male, show_all](const wardrobe_catalog::WardrobeCatalogItem& it) noexcept {
+            return wardrobe_catalog::item_matches_gender(it, is_male, show_all);
+        };
+        auto is_worn = [this, &owned_map](uint32_t h) {
+            const auto it = owned_map.find(h);
+            if (it != owned_map.end() && it->second) {
+                return true;
+            }
+            return std::find(live_dressed_items_.begin(), live_dressed_items_.end(), h) !=
+                   live_dressed_items_.end();
+        };
+        const auto picks = wardrobe_random::plan_random_outfit(
+            wardrobe_catalog::kWardrobeItems, slot_mask, lock_mask,
+            wardrobe_random_last_picks_, wardrobe_random_rng_, eligible, is_worn);
+        if (picks.empty()) {
+            notify((slot_mask & ~lock_mask) == 0u ? "Random outfit: slot(s) locked"
+                                                  : "Random outfit: no other items for this slot");
+            return;
+        }
+        pending_random_outfit_ = {};
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            pending_random_outfit_.protagonist_hash = cached_protagonist_hash_;
+        }
+        pending_random_outfit_.items.reserve(picks.size());
+        for (const auto& pick : picks) {
+            pending_random_outfit_.items.emplace_back(
+                pick.item_hash,
+                wardrobe_catalog::format_wardrobe_item_label(wardrobe_catalog::kWardrobeItems[pick.item_index]));
+        }
+        notify("Random outfit: equipping " + std::to_string(picks.size()) + " item(s)...");
+    });
+}
+
+// Issues one random pick at a time through the single-item equip path, waiting for the
+// previous equip (and its phase-2 cleanup) to settle so wardrobe changes never burst (#42).
+void Trainer::advance_random_outfit() {
+    auto& pro = pending_random_outfit_;
+    if (pro.next >= pro.items.size()) {
+        if (!pro.items.empty()) {
+            pro = {};
+        }
+        return;
+    }
+    uint32_t protagonist_hash = 0u;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        protagonist_hash = cached_protagonist_hash_;
+    }
+    // A zero hash is a transient read (e.g. mid-respawn), not a switch.
+    if (pro.protagonist_hash != 0u && protagonist_hash != 0u && protagonist_hash != pro.protagonist_hash) {
+        // Picks were planned for the other protagonist's gender filter; don't dress the new one.
+        pro = {};
+        notify("Random outfit cancelled (protagonist changed)");
+        return;
+    }
+    if (pro.cooldown_ticks > 0) {
+        --pro.cooldown_ticks;
+        return;
+    }
+    if (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle || pending_live_dress_cleanup_.active) {
+        return;
+    }
+    const auto& [hash, label] = pro.items[pro.next];
+    ++pro.next;
+    equip_catalog_wardrobe_item(hash, label, true);
+    // The equip runs from the action queue next tick; give it time to arm its cleanup.
+    pro.cooldown_ticks = 3;
+}
+
 bool Trainer::copy_outfit_between_peds(vise::NativeHandle src_ped, vise::NativeHandle dst_ped) noexcept {
     if (!inv_.ready() || !src_ped.valid() || !dst_ped.valid()) {
         return false;
     }
-    const uint32_t coll = inv_.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
+    const uint32_t coll = capture_ped_appearance(inv_, src_ped);
     if (!natives::is_valid_outfit_collection(coll)) {
         return false;
     }
-    bool copied = inv_.call<bool>(natives::hash::COPY_APPEARANCE_OF_PED_TO_COLL, src_ped, coll);
-    if (!copied) {
-        copied = inv_.call<bool>(natives::hash::COPY_PED_OUTFIT_TO_COLLECTION, src_ped, coll);
-    }
-    bool applied = false;
-    if (copied) {
-        applied = inv_.call<bool>(
-            natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL,
-            coll, uint64_t{0}, dst_ped, uint64_t{0}, uint64_t{0}, uint32_t{0});
-        if (!applied) {
-            applied = inv_.call<bool>(
-                natives::hash::FORCE_APPLY_OUTFIT_FROM_COLL,
-                coll, uint64_t{0}, dst_ped, uint32_t{0});
-        }
-    }
+    const bool applied = apply_ped_appearance(inv_, dst_ped, coll);
     inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
     return applied;
 }
@@ -15942,6 +22205,7 @@ void Trainer::copy_outfit_from_nearby_npc(std::size_t idx) {
 void Trainer::apply_outfit_preset(uint32_t preset_hash, const std::string& label) {
     const std::string resolved = label.empty() ? format_hash32(preset_hash) : label;
     enqueue([this, preset_hash, resolved]() {
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe);
         const auto ped = get_player_ped();
         if (!ped.valid()) {
             notify("Local player not ready");
@@ -15973,6 +22237,8 @@ void Trainer::equip_wardrobe_item(uint32_t item_hash, const std::string& label, 
             notify("Local player not ready");
             return;
         }
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe, ped,
+                                {HoverPreviewKind::Wardrobe, item_hash, variant_hash});
         const uint32_t coll = inv_.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
         if (!natives::is_valid_outfit_collection(coll)) {
             notify("Failed to allocate outfit collection");
@@ -15982,7 +22248,9 @@ void Trainer::equip_wardrobe_item(uint32_t item_hash, const std::string& label, 
         const uint64_t pair = natives::pack_outfit_item_pair(item_hash, variant_hash);
         const bool inserted = inv_.call<bool>(natives::hash::INSERT_OUTFIT_COLLECTION_ITEM, coll, pair);
         bool applied = false;
+        bool force_applied = false;
         if (inserted) {
+            force_applied = true;
             applied = inv_.call<bool>(
                 natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL,
                 coll, uint64_t{0}, ped, uint64_t{0}, uint64_t{0}, uint32_t{0});
@@ -15992,7 +22260,11 @@ void Trainer::equip_wardrobe_item(uint32_t item_hash, const std::string& label, 
                     coll, uint64_t{0}, ped, uint32_t{0});
             }
         }
-        inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+        if (force_applied) {
+            defer_outfit_collection_release(coll);
+        } else {
+            inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+        }
         notify(applied ? ("Equipped " + resolved) : ("Item incompatible with ped: " + resolved));
     });
 }
@@ -16004,6 +22276,7 @@ void Trainer::remove_wardrobe_item(uint32_t item_hash, const std::string& label)
     }
     const std::string resolved = label.empty() ? format_hash32(item_hash) : label;
     enqueue([this, item_hash, resolved]() {
+        hover_preview_.activate(inv_, HoverPreviewKind::Wardrobe);
         const auto ped = get_player_ped();
         if (!ped.valid()) {
             notify("Local player not ready");
@@ -16012,13 +22285,19 @@ void Trainer::remove_wardrobe_item(uint32_t item_hash, const std::string& label)
         inv_.call<void>(natives::hash::REMOVE_OUTFIT_KIT_FROM_PED, ped, item_hash);
         const uint32_t coll = inv_.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
         if (natives::is_valid_outfit_collection(coll)) {
+            bool force_applied = false;
             if (inv_.call<bool>(natives::hash::COPY_PED_OUTFIT_TO_COLLECTION, ped, coll) &&
                 inv_.call<bool>(natives::hash::REMOVE_OUTFIT_COLLECTION_ITEM, coll, item_hash)) {
+                force_applied = true;
                 (void)inv_.call<bool>(
                     natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL,
                     coll, uint64_t{0}, ped, uint64_t{0}, uint64_t{0}, uint32_t{0});
             }
-            inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+            if (force_applied) {
+                defer_outfit_collection_release(coll);
+            } else {
+                inv_.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+            }
         }
         notify("Removed " + resolved);
     });
@@ -16411,7 +22690,10 @@ MenuPage Trainer::build_object_spawner_page() {
     MenuPage p{};
     p.id = "obj_spawner";
     p.subtitle = "OBJECT SPAWNER";
+    p.rows.push_back(make_submenu("Saved Prop Sets", "Save placed props and reload their layout.", "obj_sets"));
 
+    p.rows.push_back(make_submenu("Prop Catalog (" + std::to_string(std::size(extra_catalog::props)) + ")",
+        "Search by name or browse categories. Some props are large. Pictures appear where available.", "obj_catalog"));
     p.rows.push_back(make_section("WORLD PROPS (HUMAN-SCALE)"));
 
     {
@@ -16500,6 +22782,64 @@ MenuPage Trainer::build_object_spawner_page() {
     return p;
 }
 
+MenuPage Trainer::build_prop_catalog_page(const std::string& id) {
+    namespace catalog = extra_catalog;
+    MenuPage page{};
+    page.id = id;
+    page.searchable = true;
+    page.subtitle = "PROP CATALOG";
+    if (id == "obj_catalog") {
+        page.rows.push_back(make_submenu("With Pictures (" + std::to_string(std::size(catalog::pictured)) + ")",
+            "Only props with artwork in the game.", "obj_pictures"));
+        page.rows.push_back(make_submenu("Search All Props", "Use / to filter by name, model, or category.", "obj_all"));
+        for (size_t index = 0; index < std::size(catalog::groups); ++index) {
+            const auto& group = catalog::groups[index];
+            auto row = make_submenu(group.name, "Browse this prop category.", "obj_group_" + std::to_string(index));
+            row.right_text = std::to_string(group.count);
+            page.rows.push_back(std::move(row));
+        }
+        return page;
+    }
+
+    const bool pictured = id == "obj_pictures";
+    const bool all = id == "obj_all";
+    size_t selected = 0;
+    if (!all && !pictured && (!parse_menu_suffix_index(id, "obj_group_", selected) ||
+                             selected >= std::size(catalog::groups))) return page;
+    const size_t count = all ? std::size(catalog::props) :
+        pictured ? std::size(catalog::pictured) : catalog::groups[selected].count;
+    const std::string title = all ? "ALL PROPS" : pictured ? "WITH PICTURES" : catalog::groups[selected].name;
+    page.subtitle = title + " (" + std::to_string(count) + ")";
+    page.rows.reserve(count + 1);
+    page.rows.push_back(make_search_trigger("Filter Props (/ or Ctrl+F)", "Search by display name, model, or category."));
+    const auto add = [&](const catalog::Prop& prop, const char* category) {
+        const auto hash = prop.hash;
+        const auto* model = prop.model;
+        auto row = make_action(prop.title, std::string(category) + " | " + model + " | Enter to spawn.",
+            [this, hash, model]() {
+                const auto opts = object_spawn_options();
+                spawn_object_by_hash(hash, model, opts.place_on_ground, opts.dynamic, opts.spawn_frozen);
+            });
+        row.id = make_row_id(id, model);
+        row.picture = art::object(hash);
+        page.rows.push_back(std::move(row));
+    };
+    if (pictured) {
+        size_t group = 0;
+        for (auto index : catalog::pictured) {
+            while (group + 1 < std::size(catalog::groups) && index >= catalog::groups[group + 1].first) ++group;
+            add(catalog::props[index], catalog::groups[group].name);
+        }
+    } else {
+        for (size_t index = 0; index < std::size(catalog::groups); ++index) {
+            if (!all && index != selected) continue;
+            const auto& group = catalog::groups[index];
+            for (size_t i = group.first; i < group.first + group.count; ++i) add(catalog::props[i], group.name);
+        }
+    }
+    return page;
+}
+
 MenuPage Trainer::build_object_verified_page() {
     MenuPage p{};
     p.id = "obj_verified";
@@ -16522,6 +22862,7 @@ MenuPage Trainer::build_object_verified_page() {
                 spawn_object_by_hash(hash, display, o.place_on_ground, o.dynamic, o.spawn_frozen);
             },
             entry.category));
+        p.rows.back().picture = art::object(hash);
     }
 
     return p;
@@ -16568,6 +22909,7 @@ MenuPage Trainer::build_object_live_page() {
                     spawn_object_by_hash(hash, lbl, o.place_on_ground, o.dynamic, o.spawn_frozen);
                 },
                 entry.is_known ? "KNOWN" : (is_world ? "WORLD" : "PROP")));
+            p.rows.back().picture = art::object(hash);
         }
     }
 
@@ -16605,6 +22947,7 @@ MenuPage Trainer::build_object_manage_page() {
             "Open Object Inspector for " + obj.label + " (" + format_hash64(obj.model_hash64) + ").",
             "obj_inspect_" + std::to_string(i));
         row.right_text = status;
+        row.picture = art::object(obj.model_hash64);
         p.rows.push_back(std::move(row));
     }
 
@@ -16625,6 +22968,7 @@ MenuPage Trainer::build_object_inspector_page(std::size_t idx) {
 
     MenuPage p{};
     p.id = "obj_inspect_" + std::to_string(idx);
+    p.bindable = false; // Addressed by list position, not by entity: see MenuPage::bindable.
     p.subtitle = "OBJECT INSPECTOR";
 
     if (idx >= spawned.size()) {
@@ -16711,12 +23055,13 @@ MenuPage Trainer::build_wardrobe_models_hub_page() {
     MenuPage p{};
     p.id = "wardrobe_models";
     p.subtitle = "WARDROBE & MODEL CHANGER";
+    p.show_preview_status = true;
 
     p.rows.push_back(make_section("CUSTOMIZATION SUBMENUS"));
     {
         MenuRow mc_row = make_submenu(
             "Model Changer (NPCs & Peds)",
-            "2,319 categorized named peds (including Animals, Police, Gangs, Story), Become Nearest NPC, and safe Jason/Lucia restore.",
+            "2,530 categorized named peds (including Animals, Police, Gangs, Story), Become Nearest NPC, and safe Jason/Lucia restore.",
             "model_changer");
         mc_row.right_text = std::to_string(ped_catalog::kPedCatalog.size()) + " peds";
         p.rows.push_back(std::move(mc_row));
@@ -16733,6 +23078,8 @@ MenuPage Trainer::build_wardrobe_models_hub_page() {
         p.rows.push_back(std::move(wc_row));
     }
 
+    p.rows.push_back(make_section("PROTAGONIST RECOVERY"));
+    add_save_protection_rows(p);
     p.rows.push_back(make_section("QUICK ACTIONS"));
     p.rows.push_back(make_action(
         "Become Nearest NPC (1-Click)",
@@ -16804,7 +23151,7 @@ MenuPage Trainer::build_model_changer_page() {
 
     {
         MenuRow search_all_row = make_submenu(
-            "Search All 2,300+ Peds",
+            "Search All 2,500+ Peds",
             "Search across all " + std::to_string(ped_catalog::kPedCatalog.size()) +
                 " named GTA VI peds & animals using the / search bar - Enter to morph.",
             "model_all");
@@ -16865,11 +23212,7 @@ MenuPage Trainer::build_model_changer_page() {
         }));
 
     p.rows.push_back(make_section("PROTAGONIST RECOVERY"));
-    p.rows.push_back(make_action(
-        "Restore Original Protagonist",
-        "Unhides and switches cleanly back to your saved original protagonist ped.",
-        [this]() { restore_original_protagonist(); },
-        "RESTORE"));
+    add_save_protection_rows(p);
     p.rows.push_back(make_action(
         "Restore Jason",
         "1-click safe recovery back to Jason protagonist ped.",
@@ -16881,6 +23224,7 @@ MenuPage Trainer::build_model_changer_page() {
         [this]() { restore_protagonist(true); },
         "LUCIA"));
 
+    add_animal_control_rows(p);
     return p;
 }
 
@@ -16909,6 +23253,7 @@ MenuPage Trainer::build_model_quick_picks_page() {
                 change_player_model_hash(hash, model_name);
             },
             pick.badge));
+        p.rows.back().picture = art::animal(hash);
     }
 
     p.rows.push_back(make_section("POLICE, SWAT & FIRST RESPONDERS"));
@@ -16926,14 +23271,11 @@ MenuPage Trainer::build_model_quick_picks_page() {
                 change_player_model_hash(hash, model_name);
             },
             pick.badge));
+        p.rows.back().picture = art::animal(hash);
     }
 
     p.rows.push_back(make_section("PROTAGONIST RECOVERY"));
-    p.rows.push_back(make_action(
-        "Restore Original Protagonist",
-        "Unhides and switches cleanly back to your saved original protagonist ped.",
-        [this]() { restore_original_protagonist(); },
-        "RESTORE"));
+    add_save_protection_rows(p);
     p.rows.push_back(make_action(
         "Restore Jason",
         "1-click safe recovery back to Jason protagonist ped.",
@@ -16964,7 +23306,7 @@ MenuPage Trainer::build_model_all_page() {
     p.rows.reserve(ped_catalog::kPedCatalog.size() + 3u);
 
     p.rows.push_back(make_search_trigger(
-        "Search All 2,300+ Peds (/ or Ctrl+F)",
+        "Search All 2,500+ Peds (/ or Ctrl+F)",
         "Type any ped or animal name (e.g. shark, gator, frog, dog, cop, lucia) to filter instantly."));
 
     p.rows.push_back(make_toggle(
@@ -16992,6 +23334,7 @@ MenuPage Trainer::build_model_all_page() {
                 change_player_model_hash(hash, name);
             },
             std::move(badge)));
+        set_catalog_ped_picture(p, entry);
     }
 
     return p;
@@ -17062,6 +23405,7 @@ MenuPage Trainer::build_model_category_page(std::size_t category_idx) {
                 change_player_model_hash(hash, name);
             },
             badge));
+        set_catalog_ped_picture(p, entry);
     }
 
     return p;
@@ -17110,6 +23454,7 @@ MenuPage Trainer::build_model_nearby_page() {
                     " - Select to Inspect / Quick Actions.",
                 "model_nearby_act_" + std::to_string(i));
             row.right_text = dist_buf;
+            row.picture = art::animal(npc.model_hash64);
             p.rows.push_back(std::move(row));
         }
     }
@@ -17128,6 +23473,7 @@ MenuPage Trainer::build_model_nearby_action_page(std::size_t idx) {
 
     MenuPage p{};
     p.id = "model_nearby_act_" + std::to_string(idx);
+    p.bindable = false; // Addressed by list position, not by entity: see MenuPage::bindable.
     p.subtitle = "NEARBY NPC INSPECTOR";
 
     if (idx >= nearby.size()) {
@@ -17231,6 +23577,7 @@ MenuPage Trainer::build_model_verified_page() {
                 change_player_model_hash(hash, display);
             },
             entry.category));
+        p.rows.back().picture = art::animal(hash);
     }
 
     return p;
@@ -17270,6 +23617,7 @@ MenuPage Trainer::build_model_live_page() {
                     change_player_model_hash(hash, lbl);
                 },
                 entry.is_known ? "KNOWN" : "LIVE"));
+            p.rows.back().picture = art::animal(hash);
         }
     }
 
@@ -17292,6 +23640,7 @@ MenuPage Trainer::build_wardrobe_customizer_page() {
     MenuPage p{};
     p.id = "wardrobe_customizer";
     p.subtitle = std::string("WARDROBE (") + (is_male ? "JASON" : "LUCIA") + ")";
+    p.show_preview_status = true;
 
     p.rows.push_back(make_section("NAMED WARDROBE (6,311 ITEMS)"));
     {
@@ -17340,6 +23689,53 @@ MenuPage Trainer::build_wardrobe_customizer_page() {
         "Reloads live owned & worn [WORN]/[OWNED] tags from your character's inventory.",
         [this]() { refresh_player_wardrobe(false); },
         owned_count > 0u ? (std::to_string(owned_count) + " owned") : "SYNC"));
+
+    p.rows.push_back(make_section("RANDOMIZE OUTFIT"));
+    {
+        const uint32_t lock_mask = wardrobe_random_lock_mask();
+        p.rows.push_back(make_action(
+            "Randomize Outfit",
+            "Rerolls Hair, Hat, Glasses, Top, Jacket, Legs & Shoes from the catalog for the current gender filter, "
+            "one item at a time. Skips locked slots, worn items and the last pick. Idea: Menyoo DX12 'Randomize Outfit (Full Reroll)'.",
+            [this]() { randomize_wardrobe_outfit(wardrobe_random::kAllRandomSlotsMask); },
+            "ROLL"));
+        std::vector<std::string> slot_labels;
+        slot_labels.reserve(wardrobe_random::kRandomSlotCount);
+        for (const auto& slot : wardrobe_random::kRandomSlots) {
+            slot_labels.emplace_back(slot.name);
+        }
+        int slot_choice = 0;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            slot_choice = wardrobe_random_slot_choice_;
+        }
+        MenuRow slot_row = make_choice(
+            "Randomize Slot",
+            "Left/Right picks a slot, Enter rerolls just that slot (never the worn item or the last pick).",
+            std::move(slot_labels),
+            slot_choice,
+            [this](int idx) {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                wardrobe_random_slot_choice_ = idx;
+            });
+        slot_row.on_activate = [this]() {
+            int idx = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                idx = wardrobe_random_slot_choice_;
+            }
+            randomize_wardrobe_outfit(wardrobe_random::random_slot_bit(static_cast<std::size_t>(std::max(idx, 0))));
+        };
+        p.rows.push_back(std::move(slot_row));
+        for (std::size_t s = 0u; s < wardrobe_random::kRandomSlotCount; ++s) {
+            const std::string name = wardrobe_random::kRandomSlots[s].name;
+            p.rows.push_back(make_toggle(
+                "Lock " + name,
+                "Keeps your current " + name + " when randomizing.",
+                (lock_mask & wardrobe_random::random_slot_bit(s)) != 0u,
+                [this, s](bool v) { set_wardrobe_random_slot_locked(s, v); }));
+        }
+    }
 
     p.rows.push_back(make_section("OUTFITS & SNAPSHOTS"));
     p.rows.push_back(make_action(
@@ -17471,6 +23867,7 @@ MenuPage Trainer::build_wardrobe_clothing_categories_page() {
 
     MenuPage p{};
     p.id = "wardrobe_clothing";
+    p.show_preview_status = true;
     p.subtitle = std::string("CLOTHING CATEGORIES (31) - ") + (show_all ? "ALL" : (is_male ? "JASON" : "LUCIA"));
     p.searchable = true;
     p.rows.reserve(35u);
@@ -17509,6 +23906,7 @@ MenuPage Trainer::build_wardrobe_hair_body_categories_page() {
 
     MenuPage p{};
     p.id = "wardrobe_hair_body";
+    p.show_preview_status = true;
     p.subtitle = std::string("HAIR & BODY CATEGORIES (12) - ") + (show_all ? "ALL" : (is_male ? "JASON" : "LUCIA"));
     p.searchable = true;
     p.rows.reserve(16u);
@@ -17563,6 +23961,7 @@ MenuPage Trainer::build_wardrobe_category_page(std::size_t category_idx) {
     }
 
     p.subtitle = std::string(cat.name) + " (" + std::to_string(matched.size()) + ")";
+    p.show_preview_status = true;
     p.rows.reserve(matched.size() + 4u);
 
     p.rows.push_back(make_search_trigger(
@@ -17595,6 +23994,8 @@ MenuPage Trainer::build_wardrobe_category_page(std::size_t category_idx) {
                 [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, true); },
                 std::move(badge));
             row.on_secondary = [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, false); };
+            row.hover_preview = {HoverPreviewKind::Wardrobe, hash};
+            row.picture = art::clothing(hash);
             p.rows.push_back(std::move(row));
         }
     }
@@ -17613,6 +24014,7 @@ MenuPage Trainer::build_wardrobe_all_page() {
 
     MenuPage p{};
     p.id = "wardrobe_all";
+    p.show_preview_status = true;
     p.searchable = true;
     p.rows.reserve(wardrobe_catalog::kWardrobeItems.size() + 3u);
 
@@ -17648,6 +24050,8 @@ MenuPage Trainer::build_wardrobe_all_page() {
             [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, true); },
             std::move(badge));
         row.on_secondary = [this, hash, lbl]() { equip_catalog_wardrobe_item(hash, lbl, false); };
+        row.hover_preview = {HoverPreviewKind::Wardrobe, hash};
+        row.picture = art::clothing(hash);
         p.rows.push_back(std::move(row));
     }
 
@@ -17661,6 +24065,7 @@ MenuPage Trainer::build_wardrobe_catalog_page() {
 
     MenuPage p{};
     p.id = "wardrobe_catalog";
+    p.show_preview_status = true;
     p.subtitle = "OUTFIT PRESETS & LIVE ITEMS";
     p.searchable = true;
 
@@ -17737,6 +24142,8 @@ MenuPage Trainer::build_wardrobe_catalog_page() {
                 [this, hash, lbl, var]() { equip_wardrobe_item(hash, lbl, var); },
                 it.is_kit ? "KIT" : "ITEM");
             row.on_secondary = [this, hash, lbl]() { remove_wardrobe_item(hash, lbl); };
+            row.hover_preview = {HoverPreviewKind::Wardrobe, hash, var};
+            row.picture = art::clothing(hash);
             p.rows.push_back(std::move(row));
         }
     }
@@ -17758,6 +24165,2215 @@ MenuPage Trainer::build_wardrobe_strip_page() {
             std::string(tag.description) + " [" + format_hash32(h) + "]",
             [this, h, name]() { remove_wardrobe_tag(h, name); },
             tag.tag_name));
+    }
+
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Animation Player (Player > Animation Player)
+// ---------------------------------------------------------------------------
+
+void Trainer::request_custom_anim_playback(const std::string& dict_input,
+                                           const std::string& clip_input) {
+    uint32_t dict_hash = 0u;
+    uint32_t clip_hash = 0u;
+    if (!anims::parse_hash_or_name_u32(dict_input, dict_hash)) {
+        notify("Invalid anim dict (enter name or 0xHEX hash)");
+        return;
+    }
+    if (!anims::parse_hash_or_name_u32(clip_input, clip_hash)) {
+        notify("Invalid anim clip (enter name or 0xHEX hash)");
+        return;
+    }
+    anims::AnimPlaybackOptions opts{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+        anim_custom_dict_input_ = dict_input;
+        anim_custom_clip_input_ = clip_input;
+    }
+    enqueue([this, dict_hash, clip_hash, dict_input, clip_input, opts]() {
+        const auto ped = get_player_ped();
+        if (!ped.valid()) {
+            notify("No active player ped");
+            return;
+        }
+        const auto outcome = anims::begin_anim_dict_request(
+            anim_request_,
+            dict_hash,
+            clip_hash,
+            dict_input,
+            clip_input,
+            opts,
+            [this](uint32_t dh) { return inv_.call<bool>(natives::hash::DOES_ANIM_DICT_EXIST, dh); },
+            [this](uint32_t dh) { inv_.call<void>(natives::hash::REQUEST_ANIM_DICT, dh); },
+            [this](uint32_t dh) { inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh); },
+            [this, ped](anims::AnimRequestState& st) {
+                const vise::NativeHandle playing_ped = st.ped.valid() ? st.ped : ped;
+                anims::stop_active_animation(inv_, playing_ped, st);
+            });
+        if (outcome == anims::AnimTickOutcome::DictMissing) {
+            notify("Anim dict not found in 1.0.2.1: " + format_hash32(dict_hash));
+            return;
+        }
+        anim_request_.ped = ped;
+        notify("Streaming anim dict " + format_hash32(dict_hash) + "...");
+    });
+}
+
+void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
+    if (anim_request_.phase != anims::AnimRequestPhase::WaitingDict &&
+        anim_request_.phase != anims::AnimRequestPhase::WaitingPlayback) {
+        return;
+    }
+    const auto remove_dict = [this](uint32_t dh) {
+        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+    };
+    if (!handles_equal(ped, anim_request_.ped)) {
+        anims::release_anim_dict(anim_request_, remove_dict);
+        anim_request_ = {};
+        notify("Animation canceled because the player ped changed");
+        return;
+    }
+    const auto outcome = anims::advance_anim_request_tick(
+        anim_request_,
+        dt,
+        [this](uint32_t dh) { return inv_.call<bool>(natives::hash::HAS_ANIM_DICT_LOADED, dh); },
+        [this, ped](uint32_t dh, uint32_t ch, const anims::AnimPlaybackOptions& opts) {
+            vise::Vec3 pos{};
+            vise::Vec3 rot{};
+            if (opts.use_at_position) {
+                pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+                rot = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_ROTATION, ped, int32_t{2});
+            }
+            const auto params = anims::build_scripted_anim_params(dh, ch, opts, pos, rot);
+            vise::NativeCall call{};
+            call.push_handle(ped);
+            natives::Invoker::push_arg(call, &params);
+            return inv_.call_raw(natives::hash::PLAY_ENTITY_SCRIPTED_ANIM, call);
+        },
+        [this, ped](uint32_t dh, uint32_t ch) {
+            return inv_.call<bool>(natives::hash::IS_ENTITY_PLAYING_ANIM, ped, dh, ch, int32_t{1});
+        },
+        remove_dict,
+        [this, ped](anims::AnimRequestState& st) {
+            anims::stop_active_animation(inv_, st.ped.valid() ? st.ped : ped, st);
+        });
+
+    if (outcome == anims::AnimTickOutcome::StartedPlaying) {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_last_played_label_ = anim_request_.dict_label + " / " + anim_request_.clip_label;
+        }
+        notify("Playing anim: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
+    } else if (outcome == anims::AnimTickOutcome::TimedOut) {
+        notify("Timed out loading anim dict " + format_hash32(anim_request_.dict_hash));
+    } else if (outcome == anims::AnimTickOutcome::PlaybackFailed) {
+        notify("Anim did not start: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
+    }
+}
+
+namespace {
+
+BOOL CALLBACK collect_game_windows(HWND hwnd, LPARAM lparam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
+        reinterpret_cast<std::vector<HWND>*>(lparam)->push_back(hwnd);
+    }
+    return TRUE;
+}
+
+void ensure_module_pinned() noexcept {
+    HMODULE pinned = nullptr;
+    (void)GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             reinterpret_cast<LPCWSTR>(&collect_game_windows), &pinned);
+}
+
+// Asks every visible top-level window of this process to close, which is what the title
+// bar close button does, so the game runs its own shutdown. If the process is still alive
+// after the grace period it is ended directly. Returns the number of windows asked.
+std::size_t request_clean_process_exit(double force_after_sec) {
+    std::vector<HWND> windows;
+    EnumWindows(&collect_game_windows, reinterpret_cast<LPARAM>(&windows));
+    for (HWND hwnd : windows) {
+        (void)PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    const DWORD grace_ms = windows.empty() ? 0u : static_cast<DWORD>(std::max(force_after_sec, 0.0) * 1000.0);
+    // The waiting thread runs this module's code, so keep the module mapped.
+    ensure_module_pinned();
+    try {
+        std::thread([grace_ms]() {
+            if (grace_ms > 0u) {
+                Sleep(grace_ms);
+            }
+            ExitProcess(0u);
+        }).detach();
+    } catch (...) {
+        if (windows.empty()) {
+            ExitProcess(0u);
+        }
+    }
+    return windows.size();
+}
+
+} // namespace
+
+void Trainer::sync_pause_quit_entry() {
+    if (host_ == nullptr) {
+        return;
+    }
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = settings_.pause_quit_row;
+    }
+    bool registered = false;
+    {
+        std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+        registered = vise_handle_valid(pause_quit_handle_);
+    }
+    if (!enabled && !registered) {
+        return;
+    }
+    if (enabled && !registered && uptime_seconds_ < pause_quit_next_attempt_) {
+        return;
+    }
+    vise::Host api(host_);
+    const bool can_register = enabled && !registered && api.has_pause_menu();
+    if (enabled && !registered && !can_register) {
+        pause_quit_next_attempt_ = uptime_seconds_ + 5.0; // host without pause menu support: look again later
+    }
+    switch (pause_quit::registration_action(enabled, registered, can_register)) {
+        case pause_quit::RegistrationAction::Register: {
+            vise_handle_t handle{};
+            vise_pause_entry_desc_v1 desc{};
+            desc.size = sizeof(desc);
+            desc.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
+            desc.label = vise::view(pause_quit::kEntryLabel);
+            desc.on_select = &Trainer::on_pause_quit_select;
+            desc.user = this;
+            desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+            desc.icon_index = 6u;
+            vise_status_t st = api.register_pause_entry(&desc, &handle);
+            if (st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
+                desc.icon_kind = VISE_PAUSE_ICON_DEFAULT;
+                desc.icon_index = 0u;
+                st = api.register_pause_entry(&desc, &handle);
+            }
+            if (st == VISE_ERR_INVALID_ARG) {
+                // Hosts predating the flags already use individual rows.
+                st = api.register_pause_entry(
+                    pause_quit::kEntryLabel, &Trainer::on_pause_quit_select, nullptr, this, &handle);
+            }
+            if (st == VISE_OK && vise_handle_valid(handle)) {
+                {
+                    std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+                    pause_quit_handle_ = handle;
+                    pause_quit_gate_.reset();
+                }
+                log(VISE_LOG_INFO, "[vise-menu] Pause menu Quit Game row registered");
+            } else {
+                pause_quit_next_attempt_ = uptime_seconds_ + 5.0;
+                if (!pause_quit_warned_) {
+                    pause_quit_warned_ = true;
+                    log(VISE_LOG_WARN, "[vise-menu] Pause menu Quit Game row could not be registered (status " +
+                                           std::to_string(static_cast<int>(st)) + "); retrying");
+                }
+            }
+            break;
+        }
+        case pause_quit::RegistrationAction::Unregister:
+            release_pause_quit_entry();
+            log(VISE_LOG_INFO, "[vise-menu] Pause menu Quit Game row removed");
+            break;
+        case pause_quit::RegistrationAction::None:
+        default:
+            break;
+    }
+}
+
+void Trainer::release_pause_quit_entry() {
+    vise_handle_t handle{};
+    {
+        std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+        handle = pause_quit_handle_;
+        pause_quit_handle_ = {};
+        pause_quit_gate_.reset();
+    }
+    pause_quit_warned_ = false;
+    pause_quit_next_attempt_ = 0.0;
+    if (host_ != nullptr && vise_handle_valid(handle)) {
+        (void)vise::Host(host_).unregister_pause_entry(handle);
+    }
+}
+
+std::int32_t VISE_CALL Trainer::on_pause_quit_select(void* user, vise_handle_t /*entry*/) {
+    if (user == nullptr) {
+        return 0;
+    }
+    try {
+        return static_cast<Trainer*>(user)->handle_pause_quit_select();
+    } catch (...) {
+        return 1;
+    }
+}
+
+std::int32_t Trainer::handle_pause_quit_select() {
+    if (shutting_down_.load(std::memory_order_acquire) || pause_quit_exiting_.load(std::memory_order_acquire)) {
+        return 1;
+    }
+    const double now_sec = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    pause_quit::SelectOutcome outcome{};
+    {
+        std::lock_guard<std::mutex> lk(pause_quit_mutex_);
+        outcome = pause_quit_gate_.select(now_sec);
+    }
+    if (outcome == pause_quit::SelectOutcome::Armed) {
+        notify("Quit Game: select it again within 5 seconds to confirm");
+    } else {
+        quit_game_now();
+    }
+    return 1;
+}
+
+void Trainer::quit_game_now() {
+    if (pause_quit_exiting_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    notify("Quitting game...");
+    (void)save_profile();
+    const std::size_t asked = request_clean_process_exit(pause_quit::kForceExitGraceSec);
+    log(VISE_LOG_INFO, "[vise-menu] Quit Game confirmed; asked " + std::to_string(asked) +
+                           " window(s) to close");
+}
+
+void Trainer::subscribe_custom_anim_events() {
+    unsubscribe_custom_anim_events();
+    if (host_ == nullptr) {
+        return;
+    }
+    vise::Host api(host_);
+    if (!api.has_events()) {
+        return;
+    }
+    (void)api.subscribe_event("vise.vfs.anim_registered", &Trainer::on_vfs_anim_event, this,
+                              &anim_registered_event_);
+    (void)api.subscribe_event("vise.vfs.anim_catalog_updated", &Trainer::on_vfs_anim_event, this,
+                              &anim_catalog_event_);
+}
+
+void Trainer::unsubscribe_custom_anim_events() {
+    if (host_ == nullptr) {
+        anim_registered_event_ = {};
+        anim_catalog_event_ = {};
+        return;
+    }
+    vise::Host api(host_);
+    if (vise_handle_valid(anim_registered_event_)) {
+        (void)api.unsubscribe_event(anim_registered_event_);
+        anim_registered_event_ = {};
+    }
+    if (vise_handle_valid(anim_catalog_event_)) {
+        (void)api.unsubscribe_event(anim_catalog_event_);
+        anim_catalog_event_ = {};
+    }
+}
+
+void VISE_CALL Trainer::on_vfs_anim_event(void* user, vise_str_view_t name, vise_str_view_t payload) {
+    if (user == nullptr) {
+        return;
+    }
+    static_cast<Trainer*>(user)->handle_vfs_anim_event(vise::view(name), vise::view(payload));
+}
+
+void Trainer::handle_vfs_anim_event(std::string_view name, std::string_view payload) {
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (name == "vise.vfs.anim_registered") {
+        if (!payload.empty()) {
+            (void)custom_anim_catalog_.apply_registered_json(payload);
+        }
+        return;
+    }
+    if (name != "vise.vfs.anim_catalog_updated") {
+        return;
+    }
+    if (!payload.empty() && payload.front() == '[') {
+        (void)custom_anim_catalog_.apply_snapshot_json(payload);
+    }
+}
+
+namespace {
+
+[[nodiscard]] std::string anim_hash_token(uint32_t hash) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%08X", hash);
+    return buf;
+}
+
+[[nodiscard]] bool parse_anim_hash_token(std::string_view text, uint32_t& out) {
+    if (text.size() != 8u) {
+        return false;
+    }
+    uint32_t value = 0u;
+    for (char ch : text) {
+        uint32_t nib = 0u;
+        if (ch >= '0' && ch <= '9') {
+            nib = static_cast<uint32_t>(ch - '0');
+        } else if (ch >= 'A' && ch <= 'F') {
+            nib = static_cast<uint32_t>(10 + (ch - 'A'));
+        } else if (ch >= 'a' && ch <= 'f') {
+            nib = static_cast<uint32_t>(10 + (ch - 'a'));
+        } else {
+            return false;
+        }
+        value = (value << 4u) | nib;
+    }
+    out = value;
+    return true;
+}
+
+[[nodiscard]] std::string anim_play_key(const std::string& name, uint32_t hash) {
+    return name.empty() ? format_hash32(hash) : name;
+}
+
+} // namespace
+
+MenuPage Trainer::build_self_animations_page() {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+    anims::AnimPlaybackOptions opts{};
+    std::size_t fav_count = 0u;
+    std::string custom_dict;
+    std::string custom_clip;
+    std::string last_played;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+        fav_count = anim_favorites_.count();
+        custom_dict = anim_custom_dict_input_;
+        custom_clip = anim_custom_clip_input_;
+        last_played = anim_last_played_label_;
+    }
+
+    MenuPage p{};
+    p.id = "self_animations";
+    p.subtitle = "ANIMATION PLAYER";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops active scripted animation (STOP_ANIM_TASK + STOP_ANIM_PLAYBACK), unloads anim dict, and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    {
+        const std::size_t dicts = custom_anim_catalog_.clip_dict_count();
+        MenuRow custom_row = make_submenu(
+            "Custom Streamed Packs",
+            "Play .zcd clips streamed by vise-vfs and inspect registered .mrf AnimGraphs and .zfd FrameFilters.",
+            "self_anim_custom");
+        if (dicts == 0u) {
+            custom_row.right_text = "None";
+        } else if (dicts == 1u) {
+            custom_row.right_text = "1 dict";
+        } else {
+            custom_row.right_text = std::to_string(dicts) + " dicts";
+        }
+        p.rows.push_back(std::move(custom_row));
+    }
+
+    {
+        MenuRow fav_row = make_submenu(
+            "Favorite Animations",
+            "Quick-play your starred animations. Press Right / F7 / X on any preset to favorite or unfavorite.",
+            "self_anim_favorites");
+        fav_row.right_text = std::to_string(fav_count);
+        p.rows.push_back(std::move(fav_row));
+    }
+
+    {
+        MenuRow all_row = make_submenu(
+            "Search All Curated Presets (Press /)",
+            "Browse or live-search all 48 curated 1.0.2.1 ped animations (dance, sit, smoke, lean, phone, gym, combat).",
+            "self_anim_all");
+        all_row.right_text = std::to_string(anims::kCuratedAnimPresets.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    p.rows.push_back(make_section("CATEGORIES"));
+    for (const auto& cat : anims::kCuratedAnimCategories) {
+        std::size_t cat_count = 0u;
+        for (const auto& pr : anims::kCuratedAnimPresets) {
+            if (std::string_view(pr.category_id) == cat.id) {
+                ++cat_count;
+            }
+        }
+        MenuRow r = make_submenu(cat.label, cat.description, cat.id);
+        r.right_text = std::to_string(cat_count);
+        p.rows.push_back(std::move(r));
+    }
+
+    p.rows.push_back(make_section("PLAYBACK FLAGS & OPTIONS"));
+    p.rows.push_back(make_toggle(
+        "Loop Animation",
+        "Sets eAnimFlags bit 0 (AF_LOOPING) for scripted dict+clip animations.",
+        opts.loop,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.loop = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Hold Last Frame",
+        "Sets eAnimFlags bit 1 (AF_HOLD_LAST_FRAME) when a scripted clip finishes.",
+        opts.hold_last_frame,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.hold_last_frame = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Upper Body Only",
+        "Sets eAnimFlags bit 4 (AF_UPPERBODY) so legs remain free during scripted clips.",
+        opts.upper_body,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.upper_body = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Movable / Secondary Slot",
+        "Sets eAnimFlags bit 5 (AF_SECONDARY) so you can move while playing scripted clips.",
+        opts.movable,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.movable = v; }));
+
+    p.rows.push_back(make_float_slider(
+        "Playback Speed",
+        "Scripted animation playback rate multiplier (0.25x to 2.50x).",
+        anims::sanitize_playback_rate(opts.playback_rate),
+        anims::kMinPlaybackRate, anims::kMaxPlaybackRate, 0.25f, "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.playback_rate = anims::sanitize_playback_rate(v);
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Curated Play Mode: At Position",
+        "Off = TASK_START_SCENARIO_IN_PLACE_HASH (default); On = TASK_START_SCENARIO_AT_POSITION at current coords.",
+        opts.use_at_position,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.use_at_position = v; }));
+
+    p.rows.push_back(make_toggle(
+        "Play Enter Transition",
+        "Plays entry transition animation when starting curated scenarios in place.",
+        opts.play_enter_anim,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.play_enter_anim = v; }));
+
+    p.rows.push_back(make_section("CUSTOM ANIM DICT & CLIP (1.0.2.1 JOAAT32)"));
+    p.rows.push_back(make_text_input(
+        "Set Anim Dict (Name or 0xHEX)",
+        "Streams via STREAMING::REQUEST_ANIM_DICT(joaat32). Verified with DOES_ANIM_DICT_EXIST before requesting.",
+        "Anim Dict name or 0xHEX:",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!anims::parse_hash_or_name_u32(val, h)) {
+                notify("Invalid anim dict input");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                anim_custom_dict_input_ = val;
+            }
+            notify("Anim Dict set: " + val + " (" + format_hash32(h) + ")");
+        },
+        custom_dict.empty() ? "SET DICT" : custom_dict));
+
+    p.rows.push_back(make_text_input(
+        "Set Anim Clip (Name or 0xHEX)",
+        "Clip name or 0xHEX hash passed in ScriptedAnimParams+0x0C to TASK::PLAY_ENTITY_SCRIPTED_ANIM.",
+        "Anim Clip name or 0xHEX:",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!anims::parse_hash_or_name_u32(val, h)) {
+                notify("Invalid anim clip input");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                anim_custom_clip_input_ = val;
+            }
+            notify("Anim Clip set: " + val + " (" + format_hash32(h) + ")");
+        },
+        custom_clip.empty() ? "SET CLIP" : custom_clip));
+
+    p.rows.push_back(make_action(
+        "Play Custom Dict + Clip",
+        "Async-loads the configured anim dict via REQUEST_ANIM_DICT and plays via TASK::PLAY_ENTITY_SCRIPTED_ANIM (0xB818030E885E113A).",
+        [this]() {
+            std::string d, c;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                d = anim_custom_dict_input_;
+                c = anim_custom_clip_input_;
+            }
+            request_custom_anim_playback(d, c);
+        },
+        last_played.empty() ? "PLAY" : "READY"));
+
+    return p;
+}
+
+void Trainer::append_streamed_pack_controls(MenuPage& page) {
+    anims::AnimPlaybackOptions opts{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+    }
+
+    page.rows.push_back(make_action(
+        "Refresh Streamed Packs",
+        "Re-reads the vise-vfs catalog now. New .zcd, .mrf, and .zfd files show up without restarting.",
+        [this]() {
+            if (!custom_anim_catalog_.refresh_from_vfs_dll(true)) {
+                notify("Streamed pack refresh failed (vise-vfs is not loaded)");
+                return;
+            }
+            const std::size_t dicts = custom_anim_catalog_.clip_dict_count();
+            notify("Streamed packs refreshed: " + std::to_string(dicts) +
+                   (dicts == 1u ? " clip dictionary" : " clip dictionaries"));
+        },
+        "RELOAD"));
+
+    page.rows.push_back(make_toggle(
+        "Loop Animation",
+        "Sets eAnimFlags bit 0 (AF_LOOPING) for streamed clip playback.",
+        opts.loop,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.loop = v; }));
+
+    page.rows.push_back(make_toggle(
+        "Upper Body Only",
+        "Sets eAnimFlags bit 4 (AF_UPPERBODY) so legs stay free during streamed clips.",
+        opts.upper_body,
+        [this](bool v) { std::lock_guard<std::mutex> lk(state_mutex_); anim_opts_.upper_body = v; }));
+
+    page.rows.push_back(make_float_slider(
+        "Playback Speed",
+        "Streamed clip playback rate (0.25x to 2.50x).",
+        anims::sanitize_playback_rate(opts.playback_rate),
+        anims::kMinPlaybackRate, anims::kMaxPlaybackRate, 0.25f, "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.playback_rate = anims::sanitize_playback_rate(v);
+        }));
+}
+
+MenuPage Trainer::build_self_anim_custom_page() {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+    const auto assets = custom_anim_catalog_.assets();
+
+    MenuPage p{};
+    p.id = "self_anim_custom";
+    p.subtitle = "CUSTOM STREAMED PACKS";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops active scripted animation, unloads the anim dict, and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    append_streamed_pack_controls(p);
+
+    std::size_t dicts = 0u;
+    std::size_t graphs = 0u;
+    std::size_t filters = 0u;
+    for (const auto& asset : assets) {
+        if (asset.kind == custom_anims::kKindClipDict) {
+            ++dicts;
+        } else if (asset.kind == custom_anims::kKindNetworkDef) {
+            ++graphs;
+        } else if (asset.kind == custom_anims::kKindFrameFilter) {
+            ++filters;
+        }
+    }
+
+    if (assets.empty()) {
+        p.rows.push_back(make_action(
+            "Drop .zcd / .mrf files into mods/stream/addon/",
+            "vise-vfs publishes streamed clip dictionaries, MoVE AnimGraphs, and frame filters on the host event bus.",
+            []() {},
+            "INFO"));
+        return p;
+    }
+
+    if (dicts > 0u) {
+        p.rows.push_back(make_section("CLIP DICTIONARIES (.zcd)"));
+        for (const auto& asset : assets) {
+            if (asset.kind != custom_anims::kKindClipDict) {
+                continue;
+            }
+            const std::string label = asset.name.empty() ? format_hash32(asset.hash32) : asset.name;
+            if (asset.clips.empty()) {
+                p.rows.push_back(make_action(
+                    label,
+                    "No parsed clips. Dict hash " + format_hash32(asset.hash32) +
+                        " strIdx " + std::to_string(asset.str_index),
+                    []() {},
+                    format_hash32(asset.hash32)));
+                continue;
+            }
+            MenuRow row = make_submenu(
+                label,
+                std::to_string(asset.clips.size()) + " clip(s). Dict hash " + format_hash32(asset.hash32),
+                "self_anim_zcd_" + anim_hash_token(asset.hash32));
+            row.right_text = std::to_string(asset.clips.size());
+            p.rows.push_back(std::move(row));
+        }
+    }
+
+    auto push_info = [&](const custom_anims::CustomAnimAsset& asset) {
+        const std::string label = asset.name.empty() ? format_hash32(asset.hash32) : asset.name;
+        p.rows.push_back(make_action(
+            label,
+            "hash " + format_hash32(asset.hash32) + "  strIdx " + std::to_string(asset.str_index) +
+                (asset.path.empty() ? std::string{} : "  " + asset.path),
+            []() {},
+            asset.addon ? "ADDON" : "OVERRIDE"));
+    };
+
+    if (graphs > 0u) {
+        p.rows.push_back(make_section("MOVE ANIMGRAPHS (.mrf)"));
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindNetworkDef) {
+                push_info(asset);
+            }
+        }
+    }
+    if (filters > 0u) {
+        p.rows.push_back(make_section("FRAME FILTERS (.zfd)"));
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindFrameFilter) {
+                push_info(asset);
+            }
+        }
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_zcd_page(const std::string& menu_id) {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+    uint32_t wanted = 0u;
+    const bool have_hash = menu_id.size() > 14u && parse_anim_hash_token(menu_id.substr(14), wanted);
+    const auto assets = custom_anim_catalog_.assets();
+    const custom_anims::CustomAnimAsset* found = nullptr;
+    if (have_hash) {
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindClipDict && asset.hash32 == wanted) {
+                found = &asset;
+                break;
+            }
+        }
+    }
+
+    MenuPage p{};
+    p.id = menu_id;
+    p.subtitle = found != nullptr && !found->name.empty() ? found->name : "CUSTOM CLIP DICT";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops active scripted animation, unloads the anim dict, and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    append_streamed_pack_controls(p);
+
+    if (found == nullptr) {
+        p.rows.push_back(make_action(
+            "Clip dictionary is no longer registered",
+            "The streamed pack disappeared from the vise-vfs catalog.",
+            []() {},
+            "MISSING"));
+        return p;
+    }
+
+    const std::string dict_key = anim_play_key(found->name, found->hash32);
+    if (found->clips.empty()) {
+        p.rows.push_back(make_action(
+            dict_key,
+            "No parsed clips. Dict hash " + format_hash32(found->hash32),
+            []() {},
+            format_hash32(found->hash32)));
+        return p;
+    }
+
+    for (const auto& clip : found->clips) {
+        const std::string clip_key = anim_play_key(clip.name, clip.hash32);
+        const std::string clip_label = clip.name.empty() ? clip_key : clip.name;
+        p.rows.push_back(make_action(
+            clip_label,
+            "Play on the player ped. Clip hash " + format_hash32(clip.hash32) +
+                "  duration " + std::to_string(clip.duration) + "s",
+            [this, dict_key, clip_key, clip_label]() {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    anim_last_played_label_ = dict_key + " / " + clip_label;
+                }
+                request_custom_anim_playback(dict_key, clip_key);
+            },
+            "PLAY"));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_favorites_page() {
+    std::vector<std::string> fav_ids;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_ids = anim_favorites_.ids();
+    }
+
+    MenuPage p{};
+    p.id = "self_anim_favorites";
+    p.subtitle = "FAVORITE ANIMATIONS (" + std::to_string(fav_ids.size()) + ")";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Immediately stops active animation and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    if (fav_ids.empty()) {
+        p.rows.push_back(make_action(
+            "No favorites yet (Browse presets & press Right/F7/X)",
+            "Star any preset in Curated Presets or Categories to pin it here.",
+            []() {},
+            "EMPTY"));
+        return p;
+    }
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        const bool is_fav = std::find(fav_ids.begin(), fav_ids.end(), preset.id) != fav_ids.end();
+        if (!is_fav) {
+            continue;
+        }
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Enter: Play | Right/F7/X: Unfavorite | Key: ") + preset.raw_key +
+                " (" + format_hash32(preset.scenario_hash) + ")",
+            [this, preset]() {
+                anims::AnimPlaybackOptions opts{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    opts = anim_opts_;
+                    anim_last_played_label_ = preset.display_name;
+                }
+                enqueue([this, preset, opts]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+        row.starred = true;
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") + preset.display_name);
+        };
+        p.rows.push_back(std::move(row));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_all_page() {
+    anims::AnimFavorites fav_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_copy = anim_favorites_;
+    }
+
+    MenuPage p{};
+    p.id = "self_anim_all";
+    p.subtitle = "ALL ANIMATIONS (" + std::to_string(anims::kCuratedAnimPresets.size()) + ")  [/ SEARCH]";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Immediately stops active animation and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Enter: Play | Right/F7/X: Toggle Favorite | Key: ") + preset.raw_key +
+                " (" + format_hash32(preset.scenario_hash) + ")",
+            [this, preset]() {
+                anims::AnimPlaybackOptions opts{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    opts = anim_opts_;
+                    anim_last_played_label_ = preset.display_name;
+                }
+                enqueue([this, preset, opts]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+        row.starred = fav_copy.contains(preset.id);
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") + preset.display_name);
+        };
+        p.rows.push_back(std::move(row));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_self_anim_category_page(const std::string& category_id) {
+    const anims::CuratedAnimCategory* cat = nullptr;
+    for (const auto& c : anims::kCuratedAnimCategories) {
+        if (category_id == c.id) {
+            cat = &c;
+            break;
+        }
+    }
+    anims::AnimFavorites fav_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_copy = anim_favorites_;
+    }
+
+    MenuPage p{};
+    p.id = category_id;
+    p.subtitle = cat ? (std::string(cat->subtitle) + "  [/ SEARCH]") : "ANIMATIONS";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Immediately stops active animation and clears ped tasks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                anims::stop_active_animation(inv_, ped, anim_request_);
+                notify("Stopped animation");
+            });
+        },
+        "STOP"));
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        if (category_id != preset.category_id) {
+            continue;
+        }
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Enter: Play | Right/F7/X: Toggle Favorite | Key: ") + preset.raw_key +
+                " (" + format_hash32(preset.scenario_hash) + ")",
+            [this, preset]() {
+                anims::AnimPlaybackOptions opts{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    opts = anim_opts_;
+                    anim_last_played_label_ = preset.display_name;
+                }
+                enqueue([this, preset, opts]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+        row.starred = fav_copy.contains(preset.id);
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") + preset.display_name);
+        };
+        p.rows.push_back(std::move(row));
+    }
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Protagonist Core Stats (Player > Protagonist Core Stats)
+// ---------------------------------------------------------------------------
+
+void Trainer::sample_core_stats_tick(vise::NativeHandle ped, double dt) {
+    core_stats_poll_timer_sec_ = std::max(0.0, core_stats_poll_timer_sec_ - dt);
+    if (core_stats_poll_timer_sec_ > 0.0 || !gameplay_ped_ready(inv_, ped)) {
+        return;
+    }
+    core_stats_poll_timer_sec_ = 0.5;
+    const auto snap = stats::sample_core_stats(inv_, ped);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    core_stats_snap_ = snap;
+    if (snap.valid) {
+        core_stats_.attr_ranks = snap.attr_ranks;
+        core_stats_.max_health = snap.max_health;
+    }
+}
+
+MenuPage Trainer::build_self_core_stats_page() {
+    stats::CoreStatsState cs{};
+    stats::CoreStatsSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        cs = core_stats_;
+        snap = core_stats_snap_;
+    }
+
+    MenuPage p{};
+    p.id = "self_core_stats";
+    p.subtitle = "PROTAGONIST CORE STATS";
+
+    p.rows.push_back(make_section("ONE-CLICK CORE PRESETS"));
+
+    p.rows.push_back(make_action(
+        "Refill All Cores (Health + Stamina + Focus + Armor + Breath)",
+        "Instantly refills Health, 6-zone Body Armor, Stamina, Focus (if unlocked), and Underwater Breath.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                const auto rep = stats::refill_all_cores(inv_, ped);
+                core_stats_poll_timer_sec_ = 0.0;
+                char buf[128]{};
+                std::snprintf(buf, sizeof(buf), "Cores refilled (HP %d | ARM %.0f | Focus %s)",
+                              rep.health, static_cast<double>(rep.total_armour),
+                              rep.focus_refilled ? "FULL" : "N/A");
+                notify(buf);
+            });
+        },
+        snap.valid ? stats::format_core_summary(snap) : "REFILL"));
+
+    p.rows.push_back(make_action(
+        "Max Out Protagonist Cores (HP 500 + Boosts)",
+        "Sets Max Health to 500, enables Health/Stamina/Focus boosts, increases recovery, removes stamina drain, and refills all cores.",
+        [this]() {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.max_health = 500;
+                core_stats_.health_recharge_mult = 4.0f;
+                core_stats_.max_health_recharge_pct = 1.0f;
+                core_stats_.stamina_depletion_mult = 0.0f;
+                core_stats_.stamina_recharge_mult = 5.0f;
+                core_stats_.health_boost_active = true;
+                core_stats_.stamina_boost_active = true;
+                core_stats_.focus_boost_active = true;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                stats::CoreStatsState updated{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    updated = core_stats_;
+                }
+                stats::apply_max_health(inv_, ped, updated, 500, true);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_.ped_edits = std::move(updated.ped_edits);
+                }
+                stats::apply_health_recharge_tuning(inv_, ped, 4.0f, 1.0f);
+                stats::apply_stamina_tuning(inv_, ped, 0.0f, 5.0f);
+                stats::apply_core_boosts(inv_, ped, true, true, true);
+                (void)stats::refill_all_cores(inv_, ped);
+                core_stats_poll_timer_sec_ = 0.0;
+                notify("Protagonist cores maxed (HP 500, Boosts ON)");
+            });
+        },
+        "MAX"));
+
+    p.rows.push_back(make_action(
+        "Restore Default Core Stats",
+        "Restores session-edited Max Health, recharge/depletion multipliers, boosts, breath flag, and live attribute ranks.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                stats::CoreStatsState updated{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    updated = core_stats_;
+                }
+                stats::restore_core_stats_defaults(inv_, ped, updated);
+                const bool pending = !updated.ped_edits.empty();
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_ = updated;
+                }
+                core_stats_poll_timer_sec_ = 0.0;
+                notify(pending ? "Some core stat edits could not be restored yet" : "Protagonist core stats restored to defaults");
+            });
+        },
+        "RESET"));
+
+    p.rows.push_back(make_section("HEALTH & ARMOR CORES"));
+
+    p.rows.push_back(make_int_slider(
+        "Max Health",
+        "Adjusts protagonist Max Health [100..2000] via PED::SET_PED_MAX_HEALTH (0xB0CBE62C0A09C873) and heals to match.",
+        stats::sanitize_max_health(cs.max_health),
+        stats::kMinMaxHealth, stats::kMaxMaxHealth, 50,
+        [this](int v) {
+            const int32_t clamped = stats::sanitize_max_health(v);
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.max_health = clamped;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, clamped]() {
+                const auto ped = get_player_ped();
+                stats::CoreStatsState updated{};
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    updated = core_stats_;
+                }
+                stats::apply_max_health(inv_, ped, updated, clamped, true);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    core_stats_.ped_edits = std::move(updated.ped_edits);
+                }
+                core_stats_poll_timer_sec_ = 0.0;
+            });
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Health Recharge Multiplier",
+        "Scales ped health regen rate [0.0x..10.0x] via PED::_SET_HEALTH_RECHARGE_MULTIPLIER (0x57C5EAAF21E4E6F8).",
+        stats::sanitize_health_recharge_mult(cs.health_recharge_mult),
+        stats::kMinHealthRechargeMult, stats::kMaxHealthRechargeMult, 0.5f, "%.1fx",
+        [this](float v) {
+            const float clamped = stats::sanitize_health_recharge_mult(v);
+            float pct = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.health_recharge_mult = clamped;
+                core_stats_.modified_any = true;
+                pct = core_stats_.max_health_recharge_pct;
+            }
+            enqueue([this, clamped, pct]() {
+                const auto ped = get_player_ped();
+                stats::apply_health_recharge_tuning(inv_, ped, clamped, pct);
+            });
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Max Health Recharge Cap",
+        "Fraction of max health auto-regen can reach [0.00..1.00] via PED::_SET_MAX_HEALTH_RECHARGE_PERCENT.",
+        stats::sanitize_health_recharge_pct(cs.max_health_recharge_pct),
+        stats::kMinHealthRechargePct, stats::kMaxHealthRechargePct, 0.1f, "%.1f",
+        [this](float v) {
+            const float clamped = stats::sanitize_health_recharge_pct(v);
+            float mult = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.max_health_recharge_pct = clamped;
+                core_stats_.modified_any = true;
+                mult = core_stats_.health_recharge_mult;
+            }
+            enqueue([this, mult, clamped]() {
+                const auto ped = get_player_ped();
+                stats::apply_health_recharge_tuning(inv_, ped, mult, clamped);
+            });
+        }));
+
+    p.rows.push_back(make_action(
+        "Refill 6-Zone Body Armor",
+        "Fills all 6 CPedECS_C4B body armor zones via _FORCE_SET_PED_ARMOUR_ON_BODY_PART.",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                const float total = stats::refill_armour_zones(inv_, ped);
+                core_stats_poll_timer_sec_ = 0.0;
+                char buf[64]{};
+                std::snprintf(buf, sizeof(buf), "Body Armor refilled (total %.0f)", static_cast<double>(total));
+                notify(buf);
+            });
+        },
+        snap.valid ? ("ARM " + std::to_string(static_cast<int>(snap.total_armour))) : "FILL"));
+
+    p.rows.push_back(make_section("STAMINA, FOCUS & BREATH CORES"));
+
+    {
+        char stam_badge[48]{};
+        if (snap.valid && snap.max_stamina > 0.0f) {
+            std::snprintf(stam_badge, sizeof(stam_badge), "%.0f/%.0f",
+                          static_cast<double>(snap.stamina), static_cast<double>(snap.max_stamina));
+        } else {
+            std::snprintf(stam_badge, sizeof(stam_badge), "FILL");
+        }
+        p.rows.push_back(make_action(
+            "Refill Stamina Now",
+            "Restores stamina to 100% via PED::_RESTORE_PED_STAMINA (0x76405DE098A97F2F).",
+            [this]() {
+                enqueue([this]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    inv_.call<void>(natives::hash::RESTORE_PED_STAMINA, ped, 1.0f);
+                    core_stats_poll_timer_sec_ = 0.0;
+                    notify("Stamina refilled");
+                });
+            },
+            stam_badge));
+    }
+
+    p.rows.push_back(make_float_slider(
+        "Stamina Depletion Multiplier",
+        "0.0x = no stamina drain, 1.0x = normal, 2.0x = double drain (_SET_STAMINA_DEPLETION_MULTIPLIER).",
+        stats::sanitize_stamina_depletion_mult(cs.stamina_depletion_mult),
+        stats::kMinStaminaDepletionMult, stats::kMaxStaminaDepletionMult, 0.25f, "%.2fx",
+        [this](float v) {
+            const float clamped = stats::sanitize_stamina_depletion_mult(v);
+            float rech = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.stamina_depletion_mult = clamped;
+                core_stats_.modified_any = true;
+                rech = core_stats_.stamina_recharge_mult;
+            }
+            enqueue([this, clamped, rech]() {
+                const auto ped = get_player_ped();
+                stats::apply_stamina_tuning(inv_, ped, clamped, rech);
+            });
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Stamina Recharge Multiplier",
+        "Scales stamina recovery speed [0.5x..10.0x] via _SET_STAMINA_RECHARGE_MULTIPLIER.",
+        stats::sanitize_stamina_recharge_mult(cs.stamina_recharge_mult),
+        stats::kMinStaminaRechargeMult, stats::kMaxStaminaRechargeMult, 0.5f, "%.1fx",
+        [this](float v) {
+            const float clamped = stats::sanitize_stamina_recharge_mult(v);
+            float dep = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.stamina_recharge_mult = clamped;
+                core_stats_.modified_any = true;
+                dep = core_stats_.stamina_depletion_mult;
+            }
+            enqueue([this, dep, clamped]() {
+                const auto ped = get_player_ped();
+                stats::apply_stamina_tuning(inv_, ped, dep, clamped);
+            });
+        }));
+
+    {
+        char focus_badge[48]{};
+        if (!snap.valid) {
+            std::snprintf(focus_badge, sizeof(focus_badge), "FILL");
+        } else if (!snap.focus_enabled) {
+            std::snprintf(focus_badge, sizeof(focus_badge), "LOCKED");
+        } else {
+            std::snprintf(focus_badge, sizeof(focus_badge), "%.1f", static_cast<double>(snap.focus_meter));
+        }
+        p.rows.push_back(make_action(
+            "Refill Focus / Special Ability",
+            "Refills the unlocked Focus meter. Focus duration and depletion controls are unverified in 1.0.2.1.",
+            [this]() {
+                enqueue([this]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    const bool ok = stats::refill_focus_meter(inv_, ped);
+                    core_stats_poll_timer_sec_ = 0.0;
+                    notify(ok ? "Focus meter refilled" : "Focus unavailable (locked for current character)");
+                });
+            },
+            focus_badge));
+    }
+
+    p.rows.push_back(make_toggle(
+        "Health Core Boost",
+        "Toggles protagonist Health Boost via PLAYER::_SET_PLAYER_HEALTH_BOOST_ACTIVE (0xB47AFE1F79A7F3AB).",
+        cs.health_boost_active,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.health_boost_active = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::SET_PLAYER_HEALTH_BOOST_ACTIVE, ped, v, false);
+                notify(v ? "Health Core Boost ON" : "Health Core Boost OFF");
+            });
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Stamina Core Boost",
+        "Toggles protagonist Stamina Boost via PLAYER::_SET_PLAYER_STAMINA_BOOST_ACTIVE (0x5C7300FDB87C96D6).",
+        cs.stamina_boost_active,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.stamina_boost_active = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::SET_PLAYER_STAMINA_BOOST_ACTIVE, ped, v, false);
+                notify(v ? "Stamina Core Boost ON" : "Stamina Core Boost OFF");
+            });
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Focus Core Boost",
+        "Toggles the verified Special Ability Boost flag. Focus duration and depletion controls are unverified in 1.0.2.1.",
+        cs.focus_boost_active,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.focus_boost_active = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                const auto ped = get_player_ped();
+                if (!ped.valid()) return;
+                inv_.call<void>(natives::hash::SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE, ped, v, false);
+                notify(v ? "Focus Core Boost ON" : "Focus Core Boost OFF");
+            });
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Infinite Underwater Breath (Engine Flag)",
+        "Writes CPlayerInfo+0x5F24 directly via PLAYER::_PLAYER_SET_INFINITE_BREATH (0xF646A4510EBC893F).",
+        cs.infinite_breath_flag,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                core_stats_.infinite_breath_flag = v;
+                core_stats_.modified_any = true;
+            }
+            enqueue([this, v]() {
+                inv_.call<void>(natives::hash::PLAYER_SET_INFINITE_BREATH, static_cast<int32_t>(0), v);
+                if (v) {
+                    inv_.call<void>(natives::hash::REFILL_BREATH, true, 100.0f);
+                }
+                notify(v ? "Infinite Breath Flag ON" : "Infinite Breath Flag OFF");
+            });
+        }));
+
+    p.rows.push_back(make_section("LIVE PROTAGONIST ATTRIBUTE RANKS"));
+    for (std::size_t i = 0u; i < stats::kCoreAttributes.size(); ++i) {
+        const auto& attr = stats::kCoreAttributes[i];
+        const auto& bounds = *attributes::find_attribute(attr.index);
+        p.rows.push_back(make_int_slider(
+            attr.name,
+            attr.description,
+            attributes::clamp_rank(attr.index, cs.attr_ranks[i]),
+            bounds.min_rank, bounds.max_rank, 10,
+            [this, i, attr](int v) {
+                enqueue([this, i, attr, v]() {
+                    const auto ped = get_player_ped();
+                    stats::CoreStatsState updated{};
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        updated = core_stats_;
+                    }
+                    if (stats::set_core_attribute_rank(inv_, ped, updated, attr.index, v)) {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        core_stats_.attr_ranks[i] = updated.attr_ranks[i];
+                        core_stats_.ped_edits = std::move(updated.ped_edits);
+                    }
+                    core_stats_poll_timer_sec_ = 0.0;
+                });
+            }));
+    }
+
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Mission Replay / Stage Launcher (World > Mission Replay / Stage Launcher)
+// ---------------------------------------------------------------------------
+
+void Trainer::request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready) {
+    if (mission_idx >= missions::kMissionCatalog.size()) {
+        return;
+    }
+    missions::StageSelectionMode mode = missions::StageSelectionMode::Stage1;
+    uint32_t custom_hash = 0u;
+    bool allow_risky = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        mode = mission_stage_mode_;
+        custom_hash = mission_custom_stage_hash_;
+        allow_risky = mission_allow_risky_;
+    }
+    const auto& entry = missions::kMissionCatalog[mission_idx];
+    const uint32_t stage_hash = missions::resolve_selected_stage_hash(entry, mode, custom_hash);
+
+    enqueue([this, mission_idx, mode, stage_hash, launch_when_ready, allow_risky]() {
+        const auto& m = missions::kMissionCatalog[mission_idx];
+        const uint32_t shash = m.script_hash();
+
+        if (launch_when_ready) {
+            bool mflag = false;
+            if (!missions::read_mission_flag_1021(mflag) || story_flow_pending() ||
+                save_protection_.disguised()) {
+                notify("Mission launch requires free roam as a story protagonist");
+                return;
+            }
+            const auto threads = missions::scan_active_mission_threads(inv_);
+            double cooldown_rem = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                mission_flag_live_ = mflag;
+                active_mission_threads_cache_ = threads;
+                cooldown_rem = mission_teardown_cooldown_sec_;
+            }
+            const bool exists = inv_.call<bool>(natives::hash::DOES_SCRIPT_WITH_NAME_HASH_EXIST, shash) ||
+                                inv_.call<bool>(natives::hash::HAS_SCRIPT_WITH_NAME_HASH_LOADED, shash);
+            missions::MissionGuardInput gin{};
+            gin.tier = m.tier;
+            gin.allow_risky_missions = allow_risky;
+            gin.mission_flag_active = mflag;
+            gin.active_mission_thread_present = !threads.empty();
+            gin.teardown_cooldown_remaining_sec = cooldown_rem;
+            gin.script_exists_in_store = exists;
+            gin.entry_arg_count = 0u; // Verified again once loaded before calling START_NEW_SCRIPT
+            const auto gres = missions::evaluate_mission_launch_guard(gin);
+            if (!gres.allowed()) {
+                notify(gres.message);
+                return;
+            }
+        }
+
+        const auto outcome = missions::begin_mission_script_stream(
+            mission_stream_,
+            mission_idx,
+            mode,
+            stage_hash,
+            launch_when_ready,
+            [this](uint32_t h) { return inv_.call<bool>(natives::hash::DOES_SCRIPT_WITH_NAME_HASH_EXIST, h); },
+            [this](uint32_t h) { return inv_.call<bool>(natives::hash::HAS_SCRIPT_WITH_NAME_HASH_LOADED, h); },
+            [this](uint32_t h) {
+                // Always pass scriptResourceId = 0 (NEVER -1!).
+                (void)inv_.call<uint64_t>(natives::hash::REQUEST_SCRIPT_WITH_NAME_HASH_ASYNC,
+                                          h, uint64_t{0}, static_cast<int32_t>(0));
+            },
+            [this](uint32_t h) {
+                inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, h);
+            });
+
+        if (outcome == missions::MissionStreamOutcome::NotFound) {
+            notify(std::string("Script not in 1.0.2.1 store: ") + m.script_name + " (" + format_hash32(shash) + ")");
+            return;
+        }
+        if (outcome == missions::MissionStreamOutcome::Ready) {
+            // Advance immediately on next line via the shared ready handler.
+            advance_mission_replay_tick(0.0);
+            return;
+        }
+        notify(std::string("Streaming script ") + m.script_name + " (" + format_hash32(shash) + ")...");
+    });
+}
+
+void Trainer::advance_mission_replay_tick(double dt) {
+    const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+
+    // Tick down 30-second streaming teardown cooldown.
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (mission_teardown_cooldown_sec_ > 0.0) {
+            mission_teardown_cooldown_sec_ = std::max(0.0, mission_teardown_cooldown_sec_ - safe_dt);
+        }
+    }
+
+    // Periodically sample live mission flag & active mission threads (1 Hz) only while
+    // viewing World / Mission Replay pages or streaming a mission launch.
+    const bool menu_open = menu_open_.load(std::memory_order_acquire);
+    std::string open_page;
+    if (menu_open) {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        open_page = open_menu_page_;
+    }
+    const bool poll_missions = should_poll_mission_replay_page(
+        menu_open, open_page, mission_stream_.phase != missions::MissionStreamPhase::Idle);
+    if (poll_missions) {
+        mission_poll_timer_sec_ -= safe_dt;
+        if (mission_poll_timer_sec_ <= 0.0) {
+            mission_poll_timer_sec_ = 1.0;
+            bool mflag = false;
+            const bool readable = missions::read_mission_flag_1021(mflag);
+            const auto active_threads = missions::scan_active_mission_threads(inv_);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mission_flag_readable_ = readable;
+            if (readable) {
+                mission_flag_live_ = mflag;
+            }
+            active_mission_threads_cache_ = active_threads;
+        }
+    } else {
+        mission_poll_timer_sec_ = 0.0;
+    }
+
+    // Advance single-script async streaming request.
+    if (mission_stream_.phase == missions::MissionStreamPhase::StreamingScript) {
+        const auto outcome = missions::advance_mission_stream_tick(
+            mission_stream_,
+            safe_dt,
+            [this](uint32_t h) { return inv_.call<bool>(natives::hash::HAS_SCRIPT_WITH_NAME_HASH_LOADED, h); },
+            [this](uint32_t h) {
+                inv_.call<void>(natives::hash::SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED, h);
+            });
+        if (outcome == missions::MissionStreamOutcome::TimedOut) {
+            notify("Timed out streaming mission script " + format_hash32(mission_stream_.script_hash));
+            mission_stream_.phase = missions::MissionStreamPhase::Idle;
+            return;
+        }
+        if (outcome != missions::MissionStreamOutcome::Ready) {
+            return;
+        }
+    }
+
+    if (mission_stream_.phase != missions::MissionStreamPhase::Ready) {
+        return;
+    }
+
+    const std::size_t idx = mission_stream_.mission_index;
+    const uint32_t shash = mission_stream_.script_hash;
+    const uint32_t stage_hash = mission_stream_.stage_hash;
+    const bool want_launch = mission_stream_.launch_when_ready;
+    mission_stream_.phase = missions::MissionStreamPhase::Idle;
+
+    if (idx >= missions::kMissionCatalog.size()) {
+        return;
+    }
+    const auto& entry = missions::kMissionCatalog[idx];
+
+    missions::ScriptProgramInfo pinfo{};
+    const bool inspected = missions::inspect_loaded_script_program_1021(shash, pinfo);
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        last_inspected_mission_prog_ = pinfo;
+    }
+
+    if (!want_launch) {
+        char buf[160]{};
+        if (inspected) {
+            std::snprintf(buf, sizeof(buf),
+                          "Loaded %s (%s): %u entries, argCount=%u",
+                          entry.mission_name, entry.script_name,
+                          static_cast<unsigned int>(pinfo.entry_count),
+                          static_cast<unsigned int>(pinfo.first_entry_arg_count));
+        } else {
+            std::snprintf(buf, sizeof(buf), "Loaded %s (%s)", entry.mission_name, entry.script_name);
+        }
+        notify(buf);
+        return;
+    }
+
+    // Re-evaluate all guards right before calling START_NEW_SCRIPT_WITH_NAME_HASH.
+    // On 1.0.2.1, calling START_NEW_SCRIPT with arg=0 on an entry that expects argCount >= 1
+    // causes an immediate null-deref crash in the script VM (see script-engine-and-mission-starts-1.0.2.1.md).
+    bool mflag = false;
+    if (!missions::read_mission_flag_1021(mflag) || story_flow_pending() ||
+        save_protection_.disguised()) {
+        notify("Mission launch requires free roam as a story protagonist");
+        return;
+    }
+    const auto active_threads = missions::scan_active_mission_threads(inv_);
+    bool allow_risky = false;
+    double cooldown_rem = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        allow_risky = mission_allow_risky_;
+        cooldown_rem = mission_teardown_cooldown_sec_;
+    }
+
+    missions::MissionGuardInput gin{};
+    gin.tier = entry.tier;
+    gin.allow_risky_missions = allow_risky;
+    gin.mission_flag_active = mflag;
+    gin.active_mission_thread_present = !active_threads.empty();
+    gin.teardown_cooldown_remaining_sec = cooldown_rem;
+    gin.script_exists_in_store = true;
+    // Conservative default: if inspection didn't confirm argCount == 0 on 1.0.2.1, assume 1-arg descriptor is required.
+    gin.entry_arg_count = inspected && pinfo.has_first_entry ? pinfo.first_entry_arg_count : 1u;
+    if (stage_hash != 0u)
+        gin.entry_arg_count = std::max(gin.entry_arg_count, 1u);
+    gin.has_managed_launch_descriptor = false;
+
+    const auto gres = missions::evaluate_mission_launch_guard(gin);
+    if (!gres.allowed()) {
+        notify(gres.message);
+        return;
+    }
+
+    // Safe 0-arg entry launch path: start thread, set program GUID, and unpause in the same tick.
+    const uint32_t tid = inv_.call<uint32_t>(
+        natives::hash::START_NEW_SCRIPT_WITH_NAME_HASH,
+        shash,
+        uint64_t{0},
+        pinfo.first_entry_hash);
+    if (tid == 0u) {
+        notify(std::string("Script start returned no thread for ") + entry.mission_name);
+        return;
+    }
+    inv_.call<void>(natives::hash::SET_PROGRAM_GUID_FOR_THREAD,
+                    static_cast<int32_t>(tid),
+                    vise::NativeHandle{static_cast<uint64_t>(shash), 0u},
+                    shash);
+    inv_.call<void>(natives::hash::SETUP_SCRIPT_THREAD_PAUSED, static_cast<int32_t>(tid), false);
+    mission_poll_timer_sec_ = 0.0;
+
+    char buf[160]{};
+    std::snprintf(buf, sizeof(buf), "Started %s (TID %u, stage %s)",
+                  entry.mission_name,
+                  static_cast<unsigned int>(tid),
+                  stage_hash != 0u ? format_hash32(stage_hash).c_str() : "Stage 0");
+    notify(buf);
+}
+
+MenuPage Trainer::build_world_missions_page() {
+    bool mflag = false;
+    bool mflag_ok = false;
+    bool allow_risky = false;
+    double cooldown = 0.0;
+    missions::StageSelectionMode stage_mode = missions::StageSelectionMode::Stage1;
+    uint32_t custom_stage = 0u;
+    std::vector<missions::ActiveMissionThread> active_threads;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        mflag = mission_flag_live_;
+        mflag_ok = mission_flag_readable_;
+        allow_risky = mission_allow_risky_;
+        cooldown = mission_teardown_cooldown_sec_;
+        stage_mode = mission_stage_mode_;
+        custom_stage = mission_custom_stage_hash_;
+        active_threads = active_mission_threads_cache_;
+    }
+
+    MenuPage p{};
+    p.id = "world_missions";
+    p.subtitle = "MISSION REPLAY / STAGE LAUNCHER";
+
+    p.rows.push_back(make_section("SAVE SAFETY & ACTIVE MISSION STATUS"));
+
+    {
+        std::string status_right = !mflag_ok ? "OFFLINE" : (mflag ? "MISSION ON" : "FREE ROAM");
+        if (cooldown > 0.01) {
+            status_right = "WAIT " + std::to_string(static_cast<int>(std::ceil(cooldown))) + "s";
+        }
+        p.rows.push_back(make_action(
+            "Mission Guard Status",
+            "Active missions block new launches to protect story saves. A 30s teardown cooldown runs after stopping a mission.",
+            [this]() {
+                enqueue([this]() {
+                    mission_poll_timer_sec_ = 0.0;
+                    notify("Refreshed live mission flag & active script threads");
+                });
+            },
+            status_right));
+    }
+
+    if (!active_threads.empty()) {
+        for (const auto& t : active_threads) {
+            const int32_t tid = t.thread_id;
+            const std::string mname = t.mission_name;
+            p.rows.push_back(make_action(
+                "Active: " + mname + " (TID " + std::to_string(tid) + ")",
+                "Press Enter to request graceful thread exit (_REQUEST_THREAD_EXIT) + clear mission flag (starts 30s teardown cooldown).",
+                [this, tid, mname]() {
+                    enqueue([this, tid, mname]() {
+                        inv_.call<void>(natives::hash::REQUEST_THREAD_EXIT, tid);
+                        inv_.call<void>(natives::hash::SET_MISSION_FLAG, false);
+                        {
+                            std::lock_guard<std::mutex> lk(state_mutex_);
+                            mission_teardown_cooldown_sec_ = missions::kMissionTeardownCooldownSec;
+                        }
+                        mission_poll_timer_sec_ = 0.0;
+                        notify("Requested graceful exit for " + mname + " (30s cooldown started)");
+                    });
+                },
+                "EXIT"));
+        }
+    } else if (mflag) {
+        p.rows.push_back(make_action(
+            "Clear Stuck Mission Flag (SET_MISSION_FLAG=false)",
+            "Manually clears g_missionFlag only if a mission ended abnormally with no active mission thread.",
+            [this]() {
+                enqueue([this]() {
+                    inv_.call<void>(natives::hash::SET_MISSION_FLAG, false);
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        mission_teardown_cooldown_sec_ = missions::kMissionTeardownCooldownSec;
+                    }
+                    mission_poll_timer_sec_ = 0.0;
+                    notify("Cleared mission flag (30s teardown cooldown started)");
+                });
+            },
+            "CLEAR"));
+    }
+
+    p.rows.push_back(make_section("STAGE PICKER & LAUNCH OPTIONS"));
+
+    p.rows.push_back(make_choice(
+        "Default Launch Stage",
+        "Stage jumps require a managed launch descriptor. Use Story Flow for a story-controlled start.",
+        {"Stage 1", "Stage 0 (Opening)", "Custom Stage Hash"},
+        static_cast<int>(stage_mode),
+        [this](int idx) {
+            const int clamped = std::clamp(idx, 0, 2);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mission_stage_mode_ = static_cast<missions::StageSelectionMode>(clamped);
+        }));
+
+    p.rows.push_back(make_text_input(
+        "Custom Stage Hash (0xHEX or Name)",
+        "Used when Default Launch Stage is set to 'Custom Stage Hash'. Accepts 0xHEX or stage string (joaat32).",
+        "Stage hash (0xHEX or name):",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!missions::parse_stage_hash_input(val, h)) {
+                notify("Invalid stage hash input");
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                mission_custom_stage_hash_ = h;
+                mission_custom_stage_label_ = val;
+                mission_stage_mode_ = missions::StageSelectionMode::CustomHash;
+            }
+            notify("Custom stage hash set: " + format_hash32(h));
+        },
+        custom_stage != 0u ? format_hash32(custom_stage) : "SET HASH"));
+
+    p.rows.push_back(make_toggle(
+        "Allow Known-Risk Missions",
+        "OFF (recommended) blocks Pipework, Coming Home, Clear Skies, and Just Moved In (known 1.0.2.1 crashes).",
+        allow_risky,
+        [this](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                mission_allow_risky_ = v;
+            }
+            notify(v ? "Warning: Known-risk missions unlocked" : "Known-risk missions protected");
+        }));
+
+    add_story_flow_catalog_rows(p);
+    p.rows.push_back(make_section("SCRIPT STAGE TABLES (1.0.2.1)"));
+
+    {
+        const std::size_t verified_cnt = missions::count_missions_by_tier(missions::MissionTestTier::VerifiedWorking);
+        MenuRow ver_row = make_submenu(
+            "Verified Working Missions (Tested on 1.0.2.1)",
+            "17 story missions verified in-game on 1.0.2.1 with Stage 1 hashes and trigger warps.",
+            "world_missions_verified");
+        ver_row.right_text = std::to_string(verified_cnt);
+        p.rows.push_back(std::move(ver_row));
+    }
+
+    {
+        MenuRow all_row = make_submenu(
+            "Script Stage Catalog (Search with /)",
+            "Browse the 105 documented mission scripts, Stage 1 hashes and available start warps.",
+            "world_missions_all");
+        all_row.right_text = std::to_string(missions::kMissionCatalog.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_world_missions_list_page(bool verified_only) {
+    MenuPage p{};
+    p.id = verified_only ? "world_missions_verified" : "world_missions_all";
+    p.subtitle = verified_only
+        ? "VERIFIED MISSIONS (1.0.2.1)  [/ SEARCH]"
+        : ("SCRIPT STAGES (" + std::to_string(missions::kMissionCatalog.size()) + ")  [/ SEARCH]");
+    p.searchable = true;
+
+    for (std::size_t i = 0u; i < missions::kMissionCatalog.size(); ++i) {
+        const auto& m = missions::kMissionCatalog[i];
+        if (verified_only && m.tier != missions::MissionTestTier::VerifiedWorking) {
+            continue;
+        }
+        char desc[224]{};
+        std::snprintf(desc, sizeof(desc),
+                      "Script: %s (%s) | Stage 1: %s%s",
+                      m.script_name,
+                      format_hash32(m.script_hash()).c_str(),
+                      m.has_stage1 ? format_hash32(m.stage1_hash).c_str() : "none",
+                      m.has_warp_coords ? " | Start Warp Available" : "");
+        MenuRow r = make_submenu(m.mission_name, desc, "mission_detail_" + std::to_string(i));
+        r.right_text = missions::mission_tier_badge(m.tier);
+        p.rows.push_back(std::move(r));
+    }
+    return p;
+}
+
+MenuPage Trainer::build_mission_detail_page(std::size_t mission_idx) {
+    MenuPage p{};
+    if (mission_idx >= missions::kMissionCatalog.size()) {
+        p.id = "world_missions";
+        p.subtitle = "MISSION NOT FOUND";
+        return p;
+    }
+    const auto& m = missions::kMissionCatalog[mission_idx];
+    const uint32_t shash = m.script_hash();
+
+    missions::StageSelectionMode stage_mode = missions::StageSelectionMode::Stage1;
+    uint32_t custom_stage = 0u;
+    missions::ScriptProgramInfo last_prog{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        stage_mode = mission_stage_mode_;
+        custom_stage = mission_custom_stage_hash_;
+        last_prog = last_inspected_mission_prog_;
+    }
+    const uint32_t resolved_stage = missions::resolve_selected_stage_hash(m, stage_mode, custom_stage);
+
+    p.id = "mission_detail_" + std::to_string(mission_idx);
+    p.subtitle = m.mission_name;
+
+    {
+        char info_desc[256]{};
+        std::snprintf(info_desc, sizeof(info_desc),
+                      "Bare script: %s (%s) | Tier: %s | Stage 1 hash: %s",
+                      m.script_name,
+                      format_hash32(shash).c_str(),
+                      missions::mission_tier_badge(m.tier),
+                      m.has_stage1 ? format_hash32(m.stage1_hash).c_str() : "none (stage 0 only)");
+        std::string badge = missions::mission_tier_badge(m.tier);
+        if (last_prog.loaded && last_prog.script_hash == shash) {
+            badge = "LOADED (" + std::to_string(last_prog.first_entry_arg_count) + " arg)";
+        }
+        p.rows.push_back(make_action("Script Metadata", info_desc, []() {}, badge));
+    }
+
+    p.rows.push_back(make_choice(
+        "Stage To Launch",
+        "Pick the opening or inspect a stage hash. Non-opening starts require a managed launch descriptor.",
+        {
+            m.has_stage1 ? ("Stage 1 (" + format_hash32(m.stage1_hash) + ")") : "Stage 1 (N/A)",
+            "Stage 0 (Opening)",
+            custom_stage != 0u ? ("Custom (" + format_hash32(custom_stage) + ")") : "Custom (unset)",
+        },
+        static_cast<int>(stage_mode),
+        [this](int idx) {
+            const int clamped = std::clamp(idx, 0, 2);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            mission_stage_mode_ = static_cast<missions::StageSelectionMode>(clamped);
+        }));
+
+    p.rows.push_back(make_action(
+        "Launch Mission at Selected Stage",
+        "Checks mission state and inspects the script. Only an argument-free opening can launch directly.",
+        [this, mission_idx]() { request_mission_stage_launch(mission_idx, true); },
+        resolved_stage != 0u ? format_hash32(resolved_stage) : "STAGE 0"));
+
+    p.rows.push_back(make_action(
+        "Preload & Inspect Script Program (Single Async)",
+        "Streams only this script via _REQUEST_SCRIPT_WITH_NAME_HASH_ASYNC and reads its live 1.0.2.1 entry table.",
+        [this, mission_idx]() { request_mission_stage_launch(mission_idx, false); },
+        "STREAM"));
+
+    if (m.has_warp_coords) {
+        char wdesc[192]{};
+        std::snprintf(wdesc, sizeof(wdesc),
+                      "Teleports near %s start trigger (%.1f, %.1f, %.1f) so open-world intro scenes & launchers stream in cleanly.",
+                      m.mission_name,
+                      static_cast<double>(m.warp_x),
+                      static_cast<double>(m.warp_y),
+                      static_cast<double>(m.warp_z));
+        p.rows.push_back(make_action(
+            "Warp to Mission Start Area",
+            wdesc,
+            [this, m]() {
+                enqueue([this, m]() {
+                    const auto ped = get_player_ped();
+                    if (!ped.valid()) return;
+                    begin_ground_sweep_teleport(ped, m.warp_x, m.warp_y, m.mission_name, m.warp_z + 1.5f, true);
+                });
+            },
+            "WARP"));
+    }
+
+    return p;
+}
+
+void Trainer::reset_vehicle_handling_to_stock() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        vehicle_.handling = VehicleHandlingTuning{};
+        vehicle_.top_speed_mult = 1.0f;
+        vehicle_.last_stance_result = StanceApplyResult::NoChange;
+    }
+    enqueue([this]() {
+        auto& ext = *runtime_ext_;
+        const auto veh = get_player_vehicle(get_player_ped());
+        const auto target = veh.valid() ? veh : ext.handling_veh;
+        if (target.valid() && inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target)) {
+            inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, target, false);
+            inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, target, 0.0f);
+            inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, target, 0.0f);
+            inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, target, 1.0f);
+            if (ext.handling_handbrake_pulsed) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_HANDBRAKE, target, false);
+            }
+        }
+        ext.handling_handbrake_pulsed = false;
+        ext.handling_veh = {};
+        ext.top_speed_veh = {};
+        ext.stance_apply_requested = false;
+        ext.handling_tracker.reset();
+        auto& stance = stance_controller_for(target, ext.stance_ctrl);
+        if (stance.has_binding()) {
+            const StanceApplyResult r = stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+            stance.clear_binding();
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.last_stance_result = r;
+        }
+        notify("Handling & stance reset to stock");
+    });
+}
+
+VehicleHandlingTuning Trainer::vehicle_handling_tuning() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return sanitize_vehicle_handling_tuning(vehicle_.handling);
+}
+
+MenuPage Trainer::build_vehicle_handling_page() {
+    VehicleHandlingTuning h{};
+    StanceApplyResult last_res = StanceApplyResult::NoChange;
+    float est_top_mps = -1.0f;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        h = sanitize_vehicle_handling_tuning(vehicle_.handling);
+        last_res = vehicle_.last_stance_result;
+        est_top_mps = vehicle_.last_estimated_top_speed_mps;
+    }
+
+    auto request_apply = [this]() {
+        enqueue([this]() {
+            auto& ext = *runtime_ext_;
+            const auto veh = get_player_vehicle(get_player_ped());
+            if (!veh.valid()) {
+                ext.stance_apply_requested = true;
+                return;
+            }
+            VehicleHandlingTuning cur{};
+            float cur_top_mult = 1.0f;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                cur = sanitize_vehicle_handling_tuning(vehicle_.handling);
+                cur_top_mult = vehicle_.top_speed_mult;
+            }
+            const EffectiveVehicleHandling eff =
+                compute_effective_vehicle_handling(cur, cur_top_mult);
+            auto& stance = stance_controller_for(veh, ext.stance_ctrl);
+            ext.stance_apply_requested = false;
+
+            if (eff.active) {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, eff.drift_mode);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, eff.top_speed_boost_pct);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, eff.power_mult);
+                ext.handling_tracker.record_base_applied(veh, eff);
+                ext.handling_veh = veh;
+                ext.top_speed_veh = veh;
+            } else {
+                inv_.call<void>(natives::hash::SET_VEHICLE_REDUCE_GRIP, veh, false);
+                inv_.call<void>(natives::hash::SET_VEHICLE_BRAKE, veh, 0.0f);
+                inv_.call<void>(natives::hash::MODIFY_VEHICLE_TOP_SPEED, veh, 0.0f);
+                inv_.call<void>(natives::hash::SET_VEHICLE_CHEAT_POWER_INCREASE, veh, 1.0f);
+                ext.handling_veh = {};
+                ext.top_speed_veh = {};
+                ext.handling_tracker.reset();
+            }
+
+            StanceApplyResult sres = StanceApplyResult::NoChange;
+            if (eff.has_stance) {
+                sres = stance.apply(veh, eff.tuning, scarlett::vehicle_stance_backend_ops());
+                ext.handling_tracker.record_stance_result(veh, eff.tuning, sres);
+            } else if (stance.has_binding()) {
+                sres = stance.restore_stock(scarlett::vehicle_stance_backend_ops());
+                ext.handling_tracker.clear_stance();
+            }
+            const float est_max = inv_.call<float>(natives::hash::GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.last_stance_result = sres;
+            vehicle_.last_estimated_top_speed_mps = (std::isfinite(est_max) && est_max > 0.0f) ? est_max : -1.0f;
+        });
+    };
+
+    MenuPage p{};
+    p.id = "veh_handling";
+    p.subtitle = "HANDLING & STANCE";
+
+    p.rows.push_back(make_section("RESET & DIAGNOSTICS"));
+
+    p.rows.push_back(make_action(
+        "Reset Handling & Stance to Stock",
+        "Cleanly restores factory grip, power, top speed, brakes, and captured stock wheel height/camber/track baselines.",
+        [this]() { reset_vehicle_handling_to_stock(); },
+        "RESET"));
+
+    {
+        const bool stance_ok = scarlett::vehicle_stance_supported();
+        std::string status_badge = stance_ok ? "Ready (1.0.2.1)" : "Offline / Non-1.0.2.1";
+        if (stance_ok && handling_tuning_has_stance(h)) {
+            status_badge = stance_apply_result_label(last_res);
+        }
+        p.rows.push_back(make_action(
+            "Stance Backend Status",
+            "Per-instance CVehicleECS_C32 / CWheel rig status (never mutates shared CHandlingData).",
+            request_apply,
+            status_badge));
+    }
+
+    if (est_top_mps > 0.0f) {
+        char spd_buf[40]{};
+        std::snprintf(spd_buf, sizeof(spd_buf), "%.0f km/h", static_cast<double>(est_top_mps * 3.6f));
+        p.rows.push_back(make_action(
+            "Estimated Top Speed",
+            "Live VEHICLE::GET_VEHICLE_ESTIMATED_MAX_SPEED readout for current vehicle.",
+            request_apply,
+            spd_buf));
+    }
+
+    p.rows.push_back(make_section("HANDLING & DRIFT"));
+
+    p.rows.push_back(make_toggle(
+        "Drift Mode (Low Grip)",
+        "Enables verified 1.0.2.1 SET_VEHICLE_REDUCE_GRIP low-grip physics for smooth tail-out drifting.",
+        h.drift_mode,
+        [this, request_apply](bool v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.drift_mode = v;
+            }
+            request_apply();
+            notify(v ? "Drift Mode ON" : "Drift Mode OFF");
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Power / Torque Multiplier",
+        "Scales engine drive torque via SET_VEHICLE_CHEAT_POWER_INCREASE (0.50x to 5.00x; 1.00x = Stock).",
+        h.power_mult, kMinPowerMult, kMaxPowerMult, 0.10f, "%.2fx",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.power_mult = std::clamp(v, kMinPowerMult, kMaxPowerMult);
+            }
+            request_apply();
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Top Speed Boost (%)",
+        "Adjusts vehicle top speed via MODIFY_VEHICLE_TOP_SPEED (-50% to +100%; 0% = Stock).",
+        h.top_speed_boost_pct, kMinTopSpeedBoostPct, kMaxTopSpeedBoostPct, 5.0f, "%+.0f%%",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.top_speed_boost_pct = std::clamp(v, kMinTopSpeedBoostPct, kMaxTopSpeedBoostPct);
+            }
+            request_apply();
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Brake Strength",
+        "Multiplies braking force while braking (0.50x to 3.00x; 1.00x = Stock).",
+        h.brake_strength, kMinBrakeStrength, kMaxBrakeStrength, 0.10f, "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.handling.brake_strength = std::clamp(v, kMinBrakeStrength, kMaxBrakeStrength);
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Brake Bias (Rear <-> Front)",
+        "Shifts braking feel between rear-biased drift entry (-1.0) and crisp front-biased stopping (+1.0).",
+        h.brake_bias, kMinBrakeBias, kMaxBrakeBias, 0.10f, "%+.2f",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            vehicle_.handling.brake_bias = std::clamp(v, kMinBrakeBias, kMaxBrakeBias);
+        }));
+
+    p.rows.push_back(make_section("STANCE & WHEELS (1.0.2.1)"));
+
+    const int avg_height_mm = (h.front_height_mm + h.rear_height_mm) / 2;
+    {
+        MenuRow all_h = make_int_slider(
+            "Suspension Height (All Wheels)",
+            "Raises or slams both front and rear axles together (-120 mm slammed to +120 mm lifted).",
+            avg_height_mm, kMinSuspensionMm, kMaxSuspensionMm, 5,
+            [this, request_apply](int v) {
+                const int clamped = std::clamp(v, kMinSuspensionMm, kMaxSuspensionMm);
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.front_height_mm = clamped;
+                    vehicle_.handling.rear_height_mm = clamped;
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", avg_height_mm);
+        all_h.right_text = buf;
+        p.rows.push_back(std::move(all_h));
+    }
+
+    {
+        MenuRow fh = make_int_slider(
+            "Front Suspension Height",
+            "Adjusts front axle ride height in millimetres (-120 mm slammed to +120 mm lifted).",
+            h.front_height_mm, kMinSuspensionMm, kMaxSuspensionMm, 5,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.front_height_mm = std::clamp(v, kMinSuspensionMm, kMaxSuspensionMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.front_height_mm);
+        fh.right_text = buf;
+        p.rows.push_back(std::move(fh));
+    }
+
+    {
+        MenuRow rh = make_int_slider(
+            "Rear Suspension Height",
+            "Adjusts rear axle ride height in millimetres (-120 mm slammed to +120 mm lifted).",
+            h.rear_height_mm, kMinSuspensionMm, kMaxSuspensionMm, 5,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.rear_height_mm = std::clamp(v, kMinSuspensionMm, kMaxSuspensionMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.rear_height_mm);
+        rh.right_text = buf;
+        p.rows.push_back(std::move(rh));
+    }
+
+    p.rows.push_back(make_float_slider(
+        "Front Wheel Camber",
+        "Tilts front wheel tops inward (negative degrees) or outward (positive) on the per-instance 1.0.2.1 wheel rig.",
+        h.front_camber_deg, kMinCamberDeg, kMaxCamberDeg, 0.5f, "%+.1f deg",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.front_camber_deg = std::clamp(v, kMinCamberDeg, kMaxCamberDeg);
+            }
+            request_apply();
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Rear Wheel Camber",
+        "Tilts rear wheel tops inward (negative degrees) or outward (positive) on the per-instance 1.0.2.1 wheel rig.",
+        h.rear_camber_deg, kMinCamberDeg, kMaxCamberDeg, 0.5f, "%+.1f deg",
+        [this, request_apply](float v) {
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                vehicle_.handling.rear_camber_deg = std::clamp(v, kMinCamberDeg, kMaxCamberDeg);
+            }
+            request_apply();
+        }));
+
+    {
+        MenuRow ft = make_int_slider(
+            "Front Track Width",
+            "Widens or narrows front axle track spacing in millimetres (-120 mm to +200 mm).",
+            h.front_track_mm, kMinTrackWidthMm, kMaxTrackWidthMm, 10,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.front_track_mm = std::clamp(v, kMinTrackWidthMm, kMaxTrackWidthMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.front_track_mm);
+        ft.right_text = buf;
+        p.rows.push_back(std::move(ft));
+    }
+
+    {
+        MenuRow rt = make_int_slider(
+            "Rear Track Width",
+            "Widens or narrows rear axle track spacing in millimetres (-120 mm to +200 mm).",
+            h.rear_track_mm, kMinTrackWidthMm, kMaxTrackWidthMm, 10,
+            [this, request_apply](int v) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling.rear_track_mm = std::clamp(v, kMinTrackWidthMm, kMaxTrackWidthMm);
+                }
+                request_apply();
+            });
+        char buf[24]{};
+        std::snprintf(buf, sizeof(buf), "%+d mm", h.rear_track_mm);
+        rt.right_text = buf;
+        p.rows.push_back(std::move(rt));
+    }
+
+    p.rows.push_back(make_section("HANDLING PRESETS"));
+
+    for (const auto& preset : kVehicleHandlingPresets) {
+        const std::string preset_name = preset.name;
+        const VehicleHandlingTuning preset_tuning = preset.tuning;
+        p.rows.push_back(make_action(
+            "Preset: " + preset_name,
+            preset.description,
+            [this, preset_name, preset_tuning, request_apply]() {
+                if (handling_tuning_is_stock(preset_tuning)) {
+                    reset_vehicle_handling_to_stock();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    vehicle_.handling = sanitize_vehicle_handling_tuning(preset_tuning);
+                }
+                request_apply();
+                notify("Applied handling preset: " + preset_name);
+            },
+            preset.badge));
     }
 
     return p;

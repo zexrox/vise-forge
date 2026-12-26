@@ -1,13 +1,16 @@
 #pragma once
 
 #include <vise.hpp>
+#include <vise_game.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
-#include <optional>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 
 namespace vise_menu::natives {
@@ -27,8 +30,23 @@ inline constexpr uint64_t GET_PLAYER_WANTED_LEVEL            = 0xF6740262543ACD0
 inline constexpr uint64_t SET_PLAYER_WANTED_LEVEL            = 0x88C97E5E37D82C5FULL; // (Ped, i32) -> void (3 -> 0, immediate, 0..6)
 inline constexpr uint64_t SET_POLICE_IGNORE_PLAYER           = 0x3CDC5451252F7504ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_EVERYONE_IGNORE_PLAYER         = 0x76DA47ADCB9CF589ULL; // (Ped, b) -> void (3 -> 0)
-inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL; // (i32, b) -> void (2 -> 0)
+inline constexpr uint64_t IS_PLAYER_FREE_AIMING              = 0xB41E31626C906982ULL; // (i32 player) -> bool
+// (i32 playerIdx, b) -> void (2 -> 0). NOT damage immunity.
+// Impl 0x045109E0 writes CPedPlayerControlComponent (CPedECS_C33+0x1078) byte +0x14C,
+// the action-mode latch beside SET_PED_USING_ACTION_MODE's duration dword at +0x148.
+// A true write forces the combat/action idle (#336). Real invincibility is SET_ENTITY_INVINCIBLE.
+inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL;
 inline constexpr uint64_t SET_WANTED_ACTION_IGNORED_FOR_PED  = 0xC6E004E4798B2EC7ULL; // (Ped, b) -> void (3 -> 0)
+// Criminal record & heat (LAW::, 1.0.2.1). Layouts from docs/re-shards rage.tools sweep;
+// only _GET_NUM_LAW_PURSUERS and _SUPPRESS_WITNESS_REPORTS_FOR_PED match an SDK vise::game::Law wrapper.
+inline constexpr uint64_t CLEAR_CRIME_RECORD_FOR_PED         = 0xDE5E897C76041647ULL; // (Ped, b) -> void (3 -> 0, unconfirmed)
+inline constexpr uint64_t ABSOLVE_PED_CRIMES                 = 0x86C2F731EA528E4DULL; // (Ped, i32, h) -> void (5 -> 0, unconfirmed)
+inline constexpr uint64_t ABSOLVE_PED_FROM_WITNESSES         = 0x18C604751D80CE34ULL; // (Ped, i32, b) -> void (4 -> 0, unconfirmed)
+inline constexpr uint64_t ABSOLVE_PED_RECOGNITION            = 0x765EEACC6CBCDD50ULL; // (Ped, u32, h) -> void (5 -> 0, unconfirmed)
+inline constexpr uint64_t SET_PED_TIMED_LAW_EXEMPTION        = 0x2353393EF86BDFC2ULL; // (Ped, u32, f32 sec) -> void (4 -> 0, unconfirmed)
+inline constexpr uint64_t REVOKE_PED_TIMED_LAW_EXEMPTION     = 0xA3DD97FFE6B3D281ULL; // (Ped, u32) -> void (3 -> 0, unconfirmed)
+inline constexpr uint64_t GET_NUM_LAW_PURSUERS               = 0x6CD3654A4EA32D06ULL; // (Ped) -> u32 (2 -> 1, CPed +0x5DD9 u8)
+inline constexpr uint64_t SUPPRESS_WITNESS_REPORTS_FOR_PED   = 0x69669A8B7D0EE1EDULL; // (Ped, b) -> void (3 -> 0, vise::game::Law)
 inline constexpr uint64_t SET_EXPLOSIVE_AMMO_CHEAT           = 0xFC2FB742A0E6A6F3ULL; // (i32, b) -> void (2 -> 0, persistent bit 0)
 inline constexpr uint64_t SET_FORCE_PLAYER_CHEAT_FLAG        = 0x080FFE81EDA3499EULL; // (i32, b) -> void (2 -> 0, persistent bit 1 Fire Ammo)
 inline constexpr uint64_t GET_PLAYERS_LAST_VEHICLE           = 0xF4F4E615D069188DULL; // () -> Vehicle (0 -> 2)
@@ -39,6 +57,16 @@ inline constexpr uint64_t GET_PARTNER_PED                    = 0xDA47D31E9BE2996
 inline constexpr uint64_t CHANGE_PLAYER_TO_PED               = 0x0AB768C90340657CULL; // (i32, Ped, b, b, b) -> b (6 -> 1)
 inline constexpr uint64_t GET_PLAYER_CHARACTER_SWAP_ACTIVE   = 0xDDDB538E4C474272ULL; // () -> b (0 -> 1)
 inline constexpr uint64_t IS_PROTAGONIST_PED_READY_FOR_SWITCH = 0x317FC19343F91A7BULL; // (Ped) -> b (2 -> 1)
+// Jason & Lucia relationship (layouts from docs/re-shards/sweep-ped-entity-player-1.0.2.1.md; unconfirmed in game)
+inline constexpr uint64_t GET_RELATIONSHIP_VALUE             = 0x90E741FD01D39097ULL; // () -> f32 (0 -> 1)
+inline constexpr uint64_t GET_RELATIONSHIP_TIER              = 0x1042FF45EADB37E1ULL; // () -> u32 (0 -> 1)
+inline constexpr uint64_t SET_RELATIONSHIP_VALUE             = 0xE511D254B392363DULL; // (i32, u32) -> void (2 -> 0)
+inline constexpr uint64_t SET_RELATIONSHIP_VALUE_LOWER_BOUND = 0x2A5FB5EBF1CD7145ULL; // (i32) -> void (1 -> 0)
+inline constexpr uint64_t SET_RELATIONSHIP_VALUE_UPPER_BOUND = 0xB73A05ABFF4ED420ULL; // (i32) -> void (1 -> 0)
+inline constexpr uint64_t CLEAR_RELATIONSHIP_VALUE_LOWER_BOUND = 0x415CCE4D7FD22084ULL; // () -> void (0 -> 0)
+inline constexpr uint64_t CLEAR_RELATIONSHIP_VALUE_UPPER_BOUND = 0x1801667A89FC9FD1ULL; // () -> void (0 -> 0)
+inline constexpr uint64_t LOCK_PROTAGONIST_RELATIONSHIP_LEVEL = 0x792FBBF0DA35D0F9ULL; // () -> void (0 -> 0, no unlock native)
+inline constexpr uint64_t IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED = 0x7FDE211BF54D8DD8ULL; // () -> b (0 -> 1)
 inline constexpr uint64_t QUERY_PERSCHAR_INDEX_FROM_HASH       = 0xCFF4391AEED220A9ULL; // (u32) -> PersChar (1 -> 2)
 inline constexpr uint64_t PERSCHAR_GET_INDEX_FROM_PED          = 0xC2AFEF69CD5E1C47ULL; // (Ped) -> PersChar (2 -> 2)
 inline constexpr uint64_t GET_PERSCHAR_PED_INDEX               = 0x9351E011CE38F58EULL; // (PersChar) -> Ped (2 -> 2)
@@ -52,6 +80,13 @@ inline constexpr uint64_t PERSCHAR_FORCE_SPAWN                 = 0x88668B8DF3523
 inline constexpr uint64_t PERSCHAR_GET_OUTFIT                  = 0x8213FCAC2369AA2BULL; // (u32 charHash) -> u32 (1 -> 1)
 inline constexpr uint64_t PERSCHAR_SET_OUTFIT                  = 0x12E2F421D207632DULL; // (u32 charHash, u32 outfitHash) -> void (2 -> 0)
 inline constexpr uint64_t IS_PED_READY_TO_RENDER               = 0x273014C35F437051ULL; // (Ped) -> b (2 -> 1)
+// Story Criminal Profile (temperament), keyed by joaat("jason") / joaat("lucia") (docs/re-shards/sweep-ped-entity-player-1.0.2.1.md)
+inline constexpr uint64_t GET_STORY_CHAR_TEMPERAMENT_VALUE     = 0xDBC5FD94E329B1B7ULL; // (i32 key) -> f32 (1 -> 1, -100..+10)
+inline constexpr uint64_t GET_STORY_CHAR_TEMPERAMENT_LEVEL     = 0x6FD083FFCF8D1155ULL; // (u32 key) -> i32 (1 -> 1, 7/5/4/2 tier)
+inline constexpr uint64_t GET_STORY_CHAR_TEMPERAMENT_CONDITION = 0x8E7E5529D775CC9FULL; // (u32 key) -> i32 (1 -> 1, 3 = Irredeemable)
+inline constexpr uint64_t SET_STORY_CHAR_TEMPERAMENT_CONDITION = 0xB99BA0E3611EFFBBULL; // (i32 key, i32 condition) -> void (2 -> 0)
+inline constexpr uint64_t SET_STORY_CHAR_TEMPERAMENT_VALUE     = 0x4FA3A918D3A62600ULL; // (u32 key, f32) -> void (2 -> 0)
+inline constexpr uint64_t ADD_STORY_CHAR_TEMPERAMENT_DELTA     = 0x4049F64BD9922282ULL; // (i32 key, i32 amount, f32 extra) -> void (3 -> 0, docs/ragetools-diff-report.md)
 
 // Entity
 inline constexpr uint64_t DOES_ENTITY_EXIST                  = 0xD1F0E9882BD42914ULL; // (Entity) -> b (2 -> 1)
@@ -88,6 +123,9 @@ inline constexpr uint64_t GET_ID_OF_THIS_THREAD              = 0x9410969FAAADA3C
 inline constexpr uint64_t SET_ENTITY_COLLISION               = 0xF6BAC47309907DF6ULL; // (Entity, b, b, b) -> void (5 -> 0)
 inline constexpr uint64_t SET_ENTITY_COMPLETELY_DISABLE_COL  = 0xB7EC78A51FA7F137ULL; // (Entity, b, b) -> void (4 -> 0)
 inline constexpr uint64_t FREEZE_ENTITY_POSITION             = 0x294E68AB82610485ULL; // (Entity, b) -> void (3 -> 0)
+// Fresh mid-air creates stay kinematic until this is cleared (docs/re-shards/streaming-physics-ai-1.0.2.1.md).
+inline constexpr uint64_t SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION = 0x09FD360B8BF34B0CULL; // (Entity, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_ENTITY_LOAD_COLLISION_FLAG     = 0x12B7F8D164611CE5ULL; // (Entity, b) -> void (3 -> 0)
 inline constexpr uint64_t GET_ENTITY_SPEED                   = 0x5ACC207E04945AEFULL; // (Entity) -> f32 (2 -> 1)
 inline constexpr uint64_t GET_ENTITY_SPEED_VECTOR            = 0x95BE623A0D24F67EULL; // (Entity, b) -> Vec3 (3 -> 2)
 inline constexpr uint64_t GET_ENTITY_FORWARD_VECTOR          = 0xA44F6468DBED263FULL; // (Entity) -> Vec3 (2 -> 2)
@@ -100,6 +138,10 @@ inline constexpr uint32_t kSetEntityHeadingArgCells          = 3u; // guid (2) +
 inline constexpr uint32_t kSetEntityHeadingRetCells          = 0u;
 inline constexpr uint64_t GET_ENTITY_VELOCITY                = 0x27306B56B7FA2D4EULL; // (Entity, i32) -> Vec3 (3 -> 2)
 inline constexpr uint64_t GET_ENTITY_MODEL                   = 0x6DEF2C9A2589560CULL; // (Entity) -> u64 (2 -> 1)
+inline constexpr uint64_t DOES_ENTITY_BELONG_TO_THIS_SCRIPT  = 0x341ECCCD9DD4E67FULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t GET_ENTITY_BONE_INDEX_BY_NAME      = 0x3893EDB145357016ULL; // (Entity, u32 boneName) -> i32 (3 -> 1)
+inline constexpr uint64_t GET_WORLD_POSITION_OF_ENTITY_BONE  = 0xCB97E35A7D305AF1ULL; // (Entity, i32 bone) -> Vec3 (3 -> 2)
+inline constexpr uint64_t GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS = 0xD3651963B68394E5ULL; // (Entity, Vec3) -> Vec3 (4 -> 2)
 inline constexpr uint64_t ATTACH_ENTITY_TO_ENTITY            = 0x54F86920946442C7ULL; // (Entity, Entity, i32 bone, Vec3 pos, Vec3 rotRad, b, b, b, b, i32 rotOrder) -> void (14 -> 0, RADIANS!)
 inline constexpr uint64_t DETACH_ENTITY                      = 0x4071352C9B321629ULL; // (Entity, b dynamic, b collision) -> void (4 -> 0)
 inline constexpr uint64_t SET_PLAYER_CONTROL                 = 0xD9EE36D7A7D55161ULL; // (i32 playerIndex, b bHasControl, i32 flags) -> void (3 -> 0)
@@ -139,6 +181,28 @@ inline constexpr uint64_t GET_PED_IN_VEHICLE_SEAT            = 0x8F49AC9944BF22D
 inline constexpr uint64_t SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE = 0xE4B883B7859ACA96ULL; // (Ped, i32) -> void (3 -> 0)
 inline constexpr uint64_t REMOVE_PED_ALL_WEAPONS             = 0x85733301156C236FULL; // (Ped, b, b) -> void (4 -> 0)
 inline constexpr uint64_t CLEAR_PED_TASKS_IMMEDIATELY        = 0x834CDF67555CB075ULL; // (Ped, b, b) -> void (4 -> 0)
+inline constexpr uint64_t TASK_START_SCENARIO_IN_PLACE_HASH  = 0xEDD6EAB0ADB4ABC9ULL; // (Ped, u32 scenHash, i32 ms, b enter, u32 condHash, f32 hdg, b p6) -> void (8 -> 0)
+inline constexpr uint64_t IS_PED_RUNNING                     = 0xE890D75D3AD79003ULL; // (Ped) -> b (2 -> 1, 0x044C1430)
+inline constexpr uint64_t IS_PED_SPRINTING                   = 0xD3F03E97A81BA832ULL; // (Ped) -> b (2 -> 1, 0x044C14B0)
+// Sprint indoors: interior id from the entity, then the move-blend cap. Layouts are the
+// published 1.0.2.1 ones (GET_INTERIOR_FROM_ENTITY h->i32, IS_VALID_INTERIOR i32->b,
+// SET_PED_MAX_MOVE_BLEND_RATIO h,f32->, _CLEAR_PED_MAX_MOVE_BLEND_RATIO h->).
+inline constexpr uint64_t GET_INTERIOR_FROM_ENTITY           = 0xA89B909E4BE89767ULL;
+inline constexpr uint64_t IS_VALID_INTERIOR                  = 0xA6086093FE83E4CEULL;
+inline constexpr uint64_t SET_PED_MAX_MOVE_BLEND_RATIO       = 0xBD882D146BFE0D2DULL;
+inline constexpr uint64_t CLEAR_PED_MAX_MOVE_BLEND_RATIO     = 0x213B0A1D34B279B2ULL;
+// PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES: no script cells (`->`).
+inline constexpr uint64_t REMOVE_ALL_AMBIENT_BLOCKING_SPHERES = 0xC450180DA3DD9F1FULL;
+// TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2: h,v3,f32,i32,i32,f32,f32-> (no skipped cell).
+inline constexpr uint64_t TASK_VEHICLE_DRIVE_TO_COORD_2      = 0x04EFA25D0FEF70FEULL;
+inline constexpr uint64_t IS_PED_RAGDOLL                     = 0xA7E3A4AAB81B1688ULL; // (Ped) -> b (2 -> 1, 0x04BD1410)
+inline constexpr uint64_t IS_PED_FALLING                     = 0x0E3B205C046D5EFDULL; // (Ped) -> b (2 -> 1, 0x04BD0500)
+inline constexpr uint64_t IS_PED_USING_ACTION_MODE           = 0x2F7A08BAFF18CB97ULL; // (Ped) -> bool
+inline constexpr uint64_t SET_PED_USING_ACTION_MODE          = 0x1F04AC9828A5330AULL; // (Ped, bool, i32 durationMs)
+inline constexpr uint64_t IS_PED_SWIMMING                    = 0xED6A4B3D621CD89CULL; // (Ped) -> b (2 -> 1, 0x04BD1AB0)
+inline constexpr uint64_t IS_PED_FLEEING                     = 0xC7E07B7D44331FF4ULL; // (Ped) -> b (2 -> 1, 0x04BD05E0)
+inline constexpr uint64_t SET_PED_FLEE_ATTRIBUTES            = 0x837128368F5D2EECULL; // (Ped, i32, b) -> void (4 -> 0, 0x04BD8D60)
+inline constexpr uint64_t SET_BLOCKING_OF_NON_TEMPORARY_EVENTS = 0x9268240B607556B2ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t IS_PED_SHOOTING                    = 0x32F80E5ECB9E97D7ULL; // (Ped) -> b (2 -> 1)
 // Outgoing damage modifiers (CPedDamageModifier+0xE0, damageType 0..18).
 // NEVER use PED::_SET_TOTAL_PED_DAMAGE_MODIFIER (0xF14EF1058EFF53D6) for outgoing damage — it scales INCOMING damage!
@@ -169,6 +233,7 @@ inline constexpr uint64_t SET_PED_CAN_TELEPORT_TO_LEADER     = 0x4C0DB9B8D1D0BDB
 inline constexpr uint64_t SET_PED_KEEP_TASK                  = 0xF043FD1068E2C789ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t GET_PED_RELATIONSHIP_GROUP_HASH    = 0x9D26A0FB82422FB7ULL; // (Ped) -> u32 (2 -> 1)
 inline constexpr uint64_t SET_PED_RELATIONSHIP_GROUP_HASH    = 0x7D62226D37F58B53ULL; // (Ped, u32) -> void (3 -> 0)
+inline constexpr uint64_t SET_PED_RELATIONSHIP_GROUP_DEFAULT = 0xAE786617524C0DF9ULL; // (Ped, u32) -> void (3 -> 0, 0x04BDA570)
 inline constexpr uint64_t SET_PED_COMBAT_ATTRIBUTES          = 0xF86A1FE660886B8CULL; // (Ped, i32 attr, b) -> void (4 -> 0)
 inline constexpr uint64_t SET_PED_COMBAT_ABILITY             = 0xC94D0257389DD3F2ULL; // (Ped, i32 0..3) -> void (3 -> 0)
 inline constexpr uint64_t SET_PED_ACCURACY                   = 0xE2B62149851047A3ULL; // (Ped, i32 0..100) -> void (3 -> 0)
@@ -225,12 +290,13 @@ inline constexpr uint64_t KNOCK_OFF_PED_PROP                 = 0xC99EA0B790287E9
 inline constexpr uint64_t RESET_ALL_PED_PROPS_VISIBILITY     = 0xCAFC7CEBDD4BECF4ULL; // (Ped) -> void (2 -> 0)
 
 // Binary-verified 1.0.2.1 Object Spawner (OBJECT::)
-// NOTE: CREATE_OBJECT (10 cells) & CREATE_OBJECT_NO_OFFSET (11 cells) have MANDATORY UNREAD padding at +0x28 (cell 5),
-//       require active scrThread TLS, require scriptResourceId = 0 (NEVER -1!), and return u64 async task handle!
+// NOTE: CREATE_OBJECT_NO_OFFSET (0xB5D931480F975EE7, 11 cells) has mandatory unread pad at cell 5 (+0x28),
+//       requires active scrThread TLS, takes the calling script program's task-type token in cell 10
+//       (hash 0x5A67CA801EB43EC7; passing 0 faults inside 0x0192D41A), and returns an async task pointer.
 // NOTE: GET_CLOSEST_OBJECT_OF_TYPE (6 cells) has MANDATORY UNREAD padding at +0x20 (cell 4)!
 // NOTE: DELETE_OBJECT zeroes 16 bytes via vmovups — always pass alignas(16) AlignedHandle*!
-inline constexpr uint64_t CREATE_OBJECT                      = 0x62D7F2A8EC299D67ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b forceObj, u32 flags, u64 cb0, i32 resId0) -> u64 (10 -> 1)
-inline constexpr uint64_t CREATE_OBJECT_NO_OFFSET            = 0xB5D931480F975EE7ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b dyn, b forceObj, u32 flags, u64 cb0, i32 resId0) -> u64 (11 -> 1)
+inline constexpr uint64_t CREATE_OBJECT                      = 0x62D7F2A8EC299D67ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b forceObj, u32 flags, u64 cb0, u32 taskTok) -> u64 (10 -> 1)
+inline constexpr uint64_t CREATE_OBJECT_NO_OFFSET            = 0xB5D931480F975EE7ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b dyn, b forceObj, u32 flags, u64 cb0, u32 taskTok) -> u64 (11 -> 1)
 inline constexpr uint64_t DELETE_OBJECT                      = 0x78DD3D9C6CE6EBD9ULL; // (AlignedHandle*) -> void (1 -> 0, zeroes 16B!)
 inline constexpr uint64_t PLACE_OBJECT_ON_GROUND_PROPERLY    = 0x11DF055CA757AF15ULL; // (Object, b p1, b p2) -> b (4 -> 1)
 inline constexpr uint64_t GET_CLOSEST_OBJECT_OF_TYPE         = 0xB6C9BC961EBC05DDULL; // (Vec3, f32 rad, u64 model64, u64 pad0, b mission) -> Object (6 -> 2)
@@ -264,9 +330,19 @@ inline constexpr uint64_t SET_VEHICLE_OUT_OF_CONTROL         = 0x6F3C6EA75E7D4D1
 inline constexpr uint64_t EXPLODE_VEHICLE                    = 0x13A896288A231261ULL; // (Vehicle, b unused, b useLastCulprit, Entity) -> void (6 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HOTWIRE_A              = 0xE0EF4FFB6A7C23C7ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HOTWIRE_B              = 0xEF7185CF3B34C7C6ULL; // (Vehicle, b) -> void (3 -> 0)
+// Ownership, stolen/wanted flags & alarm state (GlobalECS_G1E / CVehicleECS_C09, binary-verified 1.0.2.1)
+inline constexpr uint64_t SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER = 0x12C6863A44A5C057ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_IS_STOLEN                = 0x200DA36593CD037EULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_IS_WANTED                = 0x61DEA2C9752A9062ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_ALARM                    = 0xAF1B44ADE11A2AB3ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_ALARM_TIME               = 0x10F7701F2CDFDC59ULL; // (Vehicle, i32) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_GRAVITY                = 0x588ADBCC60B33179ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t MODIFY_VEHICLE_TOP_SPEED           = 0x8B353295CA526C73ULL; // (Vehicle, f32 pctDelta [-99..100]) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_CHEAT_POWER_INCREASE   = 0xAD41E5E73182066BULL; // (Vehicle, f32 powerMult) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_REDUCE_GRIP            = 0x119635536CC86D8EULL; // (Vehicle, b) -> void (3 -> 0; CVehicleECS_C0C+0xFC bit 5)
+inline constexpr uint64_t SET_VEHICLE_BRAKE                  = 0xA1F1DEE0AEDBD5CFULL; // (Vehicle, f32 brakeAmount) -> void (3 -> 0)
+inline constexpr uint64_t GET_VEHICLE_ESTIMATED_MAX_SPEED    = 0x6EAD60F401AD0CBBULL; // (Vehicle) -> f32 m/s (2 -> 1)
+inline constexpr uint64_t TRY_GET_VEHICLE_CONTROL_INPUT_VALUE = 0x2FB102F52A8CC950ULL; // (Vehicle, u64 key, f32* out) -> b (4 -> 1)
 inline constexpr uint64_t SET_VEHICLE_DOOR_OPEN              = 0x5B98DBEDAAF31C6DULL; // (Vehicle, i32 0..5, b, b) -> void (5 -> 0)
 inline constexpr uint64_t SET_VEHICLE_DOORS_SHUT             = 0xA4EE0DA55B00329BULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t GET_NUMBER_OF_VEHICLE_DOORS        = 0x187C68171888220CULL; // (Vehicle) -> i32 (2 -> 1)
@@ -299,6 +375,7 @@ inline constexpr uint64_t SET_VEHICLE_HAS_MUTED_SIRENS       = 0xA8F21F3C1960BF5
 inline constexpr uint64_t SET_VEHICLE_FULLBEAM               = 0x9408EC238C9C66B2ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_ALL_LIGHTS_ON          = 0x330984446DA4D737ULL; // (Vehicle, b) -> void (3 -> 0, HAZARD LIGHTS: toggles left 0xE91D4563 + right 0xF9C8D7FC indicators)
 inline constexpr uint64_t GET_LIGHTS_STATE                   = 0x67AB7A0838693A63ULL; // (Vehicle, u32 lightGroupHash) -> b (3 -> 1)
+inline constexpr uint64_t GET_LIGHTS_FLAG                    = 0x4D649D5A69C1BD17ULL; // (Vehicle, u32 lightGroupHash) -> b (3 -> 1)
 inline constexpr uint64_t SET_LIGHTS_STATE                   = 0x322DBCF7D628E999ULL; // (Vehicle, u32 lightGroupHash, b on, i32 mode 0..2, i32 p4) -> void (6 -> 0)
 inline constexpr uint64_t SET_LIGHTS_TO_CONTROL_INPUT_STATE  = 0xE4DD7ADCA161102BULL; // (Vehicle, u32 lightGroupHash, b on, i32 mode 0..2, i32 p4) -> void (6 -> 0, releases override)
 inline constexpr uint64_t SHIFT_VEHICLE_INTERIOR_LIGHT_INTENSITY = 0xAB0EAE71BC5183FCULL; // (Vehicle, f32) -> void (3 -> 0)
@@ -329,6 +406,7 @@ inline constexpr uint64_t LOWER_CONVERTIBLE_ROOF             = 0x2B04D92D74EB602
 inline constexpr uint64_t RAISE_CONVERTIBLE_ROOF             = 0x7B979FB614C5499EULL; // (Vehicle, b instantly) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS = 0xFD75FA0D36FC7AA1ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t DELETE_VEHICLE                     = 0x73B58F071DF56F62ULL; // (AlignedHandle*) -> void (1 -> 0, zeroes 16B!)
+inline constexpr uint64_t GET_CLOSEST_VEHICLE                = 0xC9BAE7E4AD0BA2FCULL; // (Vec3, f32 radius, u64 model, i32 flags) -> Vehicle (5 -> 2)
 
 // Weapons & Fire
 inline constexpr uint64_t IS_WEAPON_VALID                    = 0xA30CCB4C6C838EE9ULL; // (u32) -> b (1 -> 1)
@@ -340,12 +418,24 @@ inline constexpr uint64_t SET_PED_INFINITE_AMMO_ALL          = 0xB97496400434A90
 inline constexpr uint64_t SET_PED_INFINITE_AMMO_CLIP         = 0x494358BE0455E1F9ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t REMOVE_ALL_PED_WEAPONS_OF_CATEGORY = 0xB6BD7F776A5B4AECULL; // (Ped, i32 carryClass 1..3) -> void (3 -> 0)
 inline constexpr uint64_t REMOVE_PED_WEAPONS_OF_TYPE         = 0xEA2BB98924C11E6CULL; // (Ped, i32 carryClass 1..3, u64 unused0) -> void (4 -> 0)
+// Script GUIDs are four packed u32s (01079700 / 010FF7B0), passed by pointer.
+inline constexpr uint64_t GET_CURRENT_AMMO_TYPE_FROM_GUID      = 0xA9A929595062E985ULL; // (Ped, Guid*) -> u32 (3 -> 1)
+inline constexpr uint64_t GET_AMMO_IN_CLIP_BY_INVENTORY_UID   = 0x767F0AE99870FF7AULL; // (Ped, i32* outRounds, Guid*) -> b (4 -> 1)
 inline constexpr uint64_t GET_PED_AMMO_TYPE_FROM_WEAPON      = 0xCD94608B80152C74ULL; // (Ped, u32 weaponHash) -> u32 (3 -> 1)
+inline constexpr uint64_t GET_DEFAULT_AMMO_TYPE_FOR_WEAPON   = 0x70CEED7D1368EFE5ULL; // (u32 weaponHash) -> u32
+inline constexpr uint64_t GET_PED_AMMO_BY_TYPE               = 0xAA86B93EC62DDFCEULL; // (Ped, u32 ammoHash) -> i32
+inline constexpr uint64_t GET_MAX_AMMO_BY_TYPE               = 0x8CB2BC12796D1755ULL; // (Ped, i32* outMax, u32 ammoHash) -> b
+inline constexpr uint64_t GET_CURRENT_PED_WEAPON_GUID        = 0xC498B5E24B6DE1D7ULL; // (Ped, Guid* outGuid) -> b
+inline constexpr uint64_t GET_MAX_AMMO_IN_CLIP               = 0x15769D055C723003ULL; // (Ped, u32 weaponHash) -> i32
+inline constexpr uint64_t GET_MAX_AMMO_IN_CLIP_BY_GUID       = 0x8110F5FB7875F2D7ULL; // (i32 inventory, Guid*) -> i32
+inline constexpr uint64_t SET_AMMO_IN_CLIP                   = 0x29A34B68232D56CBULL; // (Ped, Guid*, i32 rounds) -> b
 inline constexpr uint64_t GET_MAX_AMMO                       = 0x85DF36CC23E9EDD3ULL; // (Ped, i32* outMax, u32 weaponHash) -> b (4 -> 1)
-inline constexpr uint64_t SET_PED_AMMO_BY_TYPE               = 0xEE189281A02E1E0FULL; // (Ped, u32 ammoHash, i32 amount, u32 reason0) -> void (5 -> 0)
-inline constexpr uint64_t REFILL_CURRENT_WEAPON_AMMO         = 0x543FAA0BF5D54848ULL; // (Ped) -> b (2 -> 1)
+inline constexpr uint64_t SET_PED_AMMO_BY_TYPE               = 0xEE189281A02E1E0FULL; // (Ped, u32 ammoHash, i32 amount, u32 addReason) -> void (5 -> 0)
+inline constexpr uint64_t REFILL_CURRENT_WEAPON_AMMO         = 0x543FAA0BF5D54848ULL; // (Ped) -> b (2 -> 1), reload only
 inline constexpr uint64_t ADD_EXPLOSION                      = 0x6256DACF8290A709ULL; // (Vec3, i32, f32, b, b, f32) -> void (7 -> 0)
 inline constexpr uint64_t STOP_FIRE_IN_RANGE                 = 0x42BDE8F724C70DB8ULL; // (Vec3, f32) -> void (3 -> 0)
+inline constexpr uint64_t WASH_DECALS_FROM_VEHICLE           = 0x4DBA312A4981EA48ULL; // (Vehicle, f32 amount) -> void (3 -> 0)
+inline constexpr uint64_t REMOVE_DECALS_FROM_VEHICLE         = 0x28D1EA2EEAD34512ULL; // (Vehicle) -> void (2 -> 0)
 inline constexpr uint64_t REMOVE_DECALS_IN_RANGE             = 0xFD6FD4BF7921A605ULL; // (Vec3, f32) -> void (3 -> 0)
 
 // Inventory (binary-verified 1.0.2.1 INVENTORY:: natives including Story Wardrobe tree)
@@ -359,10 +449,10 @@ inline constexpr uint64_t SET_LONGARM_CARRY_LIMIT                = 0x8534B36C684
 inline constexpr uint64_t RESET_LONGARM_CARRY_LIMIT              = 0xE099B0504524EC04ULL; // (i32 invId) -> b (1 -> 1)
 
 // Streaming & Models
-inline constexpr uint64_t REQUEST_MODEL                      = 0x9DB903CF05D701C5ULL; // (u64) -> void (1 -> 0)
-inline constexpr uint64_t HAS_MODEL_LOADED                   = 0x622A2E49ED7C4747ULL; // (u64) -> b (1 -> 1)
+inline constexpr uint64_t REQUEST_MODEL                      = 0x9DB903CF05D701C5ULL; // (u64, b p1=false) -> void (2 -> 0)
+inline constexpr uint64_t HAS_MODEL_LOADED                   = 0x622A2E49ED7C4747ULL; // (u64) -> b low byte (1 -> 1)
 inline constexpr uint64_t SET_MODEL_AS_NO_LONGER_NEEDED      = 0xD742B065B5269106ULL; // (u64) -> void (1 -> 0)
-inline constexpr uint64_t IS_MODEL_VALID                     = 0xF848F103C6D37271ULL; // (u64) -> b (1 -> 1)
+inline constexpr uint64_t IS_MODEL_VALID                     = 0xF848F103C6D37271ULL; // (u64) -> b low byte (1 -> 1)
 inline constexpr uint64_t IS_MODEL_A_PED                     = 0x292E82253C0F6216ULL; // (u64) -> b (1 -> 1)
 inline constexpr uint64_t IS_MODEL_A_VEHICLE                 = 0xD21824F5CAB09D98ULL; // (u64) -> b (1 -> 1)
 inline constexpr uint64_t IS_THIS_MODEL_AN_OBJECT            = 0xF3059961D8B11E46ULL; // (u64) -> b (1 -> 1)
@@ -406,6 +496,14 @@ inline constexpr uint64_t SET_CAM_ACTIVE                     = 0x9EC7FF3778D6A43
 inline constexpr uint64_t SET_CAM_COORD                      = 0x611B6219061182BEULL; // (i32, Vec3, b) -> void (4 -> 0, +0x18 dirty BOOL)
 inline constexpr uint64_t SET_CAM_ROT                        = 0xF52878E69C20597EULL; // (i32, Vec3, i32, b) -> void (5 -> 0, RADIANS, +0x20 dirty BOOL)
 inline constexpr uint64_t SET_CAM_FOV                        = 0x77262BD6D89991A6ULL; // (i32, f32) -> void (2 -> 0, DEGREES [1..130])
+inline constexpr uint64_t DISABLE_CONTROL_ACTION            = 0xF863094301664992ULL; // (i32, u32, bool) -> void
+inline constexpr uint64_t GET_CONTROL_NORMAL                = 0xACD84A9C13C36472ULL; // (i32, u32) -> f32
+inline constexpr uint64_t GET_CONTROL_UNBOUND_NORMAL        = 0x13ADF63AA47B2F63ULL; // (i32, u32) -> f32
+inline constexpr uint64_t IS_SPECIAL_ABILITY_ENABLED        = 0xA062B76B21937A68ULL; // (Ped, i32) -> bool
+inline constexpr uint64_t GET_PLAYER_SPECIAL_ABILITY_METER   = 0xCB46515410D66217ULL; // (Ped, i32) -> f32
+inline constexpr uint64_t CHANGE_PED_SPECIAL_ABILITY_METER  = 0x8C63A2329E25363CULL; // (Ped, i32, f32, bool, bool) -> void
+inline constexpr uint64_t VISE_ADD_CASH                      = 0x5649534543415331ULL; // (u32, i64) -> i64
+inline constexpr uint64_t GET_MOD_ITEMS_IN_VEHICLE_SLOT      = 0xE51D7285C47A12D1ULL; // (Vehicle, u32, scrArray**) -> void
 inline constexpr uint64_t SET_CAM_NEAR_CLIP                  = 0x8D59EC9B56DBFD7DULL; // (i32, f32) -> void (2 -> 0)
 inline constexpr uint64_t SET_CAM_MOTION_BLUR_STRENGTH       = 0x9BE7E061BA0276ECULL; // (i32, f32) -> void (2 -> 0)
 inline constexpr uint64_t RENDER_SCRIPT_CAMS                 = 0x1B6BD1B0CCD7EE98ULL; // (b, b, i32, b, b, i32) -> void (6 -> 0)
@@ -433,6 +531,8 @@ inline constexpr uint64_t SET_WETNESS_OVERRIDE               = 0xA0A82DD5D52BBF6
 inline constexpr uint64_t CLEAR_WETNESS_OVERRIDE             = 0xA117AF47CF2C2E11ULL; // () -> void (0 -> 0, writes -0.01f to clear override)
 inline constexpr uint64_t SET_WIND_SPEED                     = 0x23FB56602FF3D27DULL; // (f32) -> void (1 -> 0, min floor; < 0.0f clears)
 inline constexpr uint64_t SET_TIME_SCALE                     = 0xAF7AB7A9697D509FULL; // (f32) -> void (1 -> 0)
+inline constexpr uint64_t GET_FRAME_COUNT                    = 0x030EFF3E882056A7ULL; // () -> u32 (0 -> 1, MISC::GET_FRAME_COUNT)
+inline constexpr uint64_t GET_FRAME_TIME                     = 0xEB31C3C7A18DFDD6ULL; // () -> f32 (0 -> 1, seconds of the last rendered frame)
 inline constexpr uint64_t SET_GAME_PAUSED                    = 0xD74E21B50513F772ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t CLEAR_AREA                         = 0x15882A4EC477D569ULL; // (Vec3, f32, u64 clearFlagsMask) -> void (4 -> 0)
 inline constexpr uint64_t CLEAR_AREA_OF_PEDS                 = 0x13EF4B1E67AE2185ULL; // (Vec3, f32, b, b, i32) -> void (6 -> 0)
@@ -451,6 +551,7 @@ inline constexpr uint64_t ANIMPOSTFX_STOP_ALL                = 0xB39B02DE99A9F5F
 inline constexpr uint64_t ANIMPOSTFX_SUSPEND_UPDATES         = 0x36A2FD5E51462329ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_HUD_ENABLED                    = 0xE51744387071BD00ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_SHOW_MINIMAP_OVERRIDE          = 0xA1EA197B49682366ULL; // (b) -> void (1 -> 0)
+inline constexpr uint64_t SET_MINIMAP_HIDE_FOW               = 0x1B95E258670B3C14ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SKIP_RADIO_FORWARD                 = 0x71D163DA92244226ULL; // () -> void (0 -> 0)
 inline constexpr uint64_t CHANGE_ENTITY_RADIO_STATION        = 0xBB4785FF35F169D8ULL; // (Entity, u32, b, b) -> b (5 -> 1)
 inline constexpr uint64_t GET_PLAYER_RADIO_STATION_HASH      = 0x0329D4DB2FC4C2D5ULL; // () -> u32 (0 -> 1)
@@ -480,6 +581,23 @@ inline constexpr uint64_t INSTANTLY_FILL_PED_POPULATION      = 0xF06B837EB8A6338
 inline constexpr uint64_t SET_RANDOM_BOATS                   = 0xB1C924780BB2BB92ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_RANDOM_TRAINS                  = 0x817D5675EEA93911ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t SET_CREATE_RANDOM_COPS             = 0xFDB2AC92EFD1974DULL; // (b) -> void (1 -> 0)
+
+// World chaos traffic + law response. Verified 1.0.2.1 hashes (handlers + catalog).
+// Incident setters take the id from GET_WANTED_INCIDENT_FOR_PED, never a guessed type index.
+// SET_DRIVE_TASK_MAX_CRUISE_SPEED is a no-op and is intentionally absent.
+// SET_WANTED_LEVEL_DIFFICULTY_FOR_PED clamps to [0, 1]. The default -1 lives behind RESET.
+inline constexpr uint64_t SET_DRIVER_ABILITY                 = 0xFBD03A3C4E6A0057ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVER_AGGRESSIVENESS          = 0x35EFB1C358CE09F7ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVE_TASK_CRUISE_SPEED        = 0x82CE26F7A3647B42ULL; // (Ped, f32) -> void (3 -> 0)
+inline constexpr uint64_t SET_DRIVE_TASK_DRIVING_STYLE       = 0x827750982531E41CULL; // (Ped, u32) -> void (3 -> 0)
+inline constexpr uint64_t GET_WANTED_INCIDENT_FOR_PED        = 0xC6083B9EAAA46238ULL; // (Ped, i32 slot, b incInactive) -> i32 (4 -> 1, -1 none)
+inline constexpr uint64_t SET_INCIDENT_DISPATCH_ENABLED      = 0x37C62CA51CFFFBFFULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_USE_DISPATCH_RESPONSE          = 0x83959D5574D7F0BEULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_CHASE_ENABLED           = 0x21BDB85D84375015ULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_DISPATCH_RESPONSE_FLAG  = 0xDE3A98CC00C0AD3DULL; // (i32 incident, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_WANTED_FORCE_MAX_RESPONSE      = 0xD83248EA117A958CULL; // (i32 incident) -> void (1 -> 0)
+inline constexpr uint64_t SET_WANTED_LEVEL_DIFFICULTY_FOR_PED = 0x6A7ECA88BD1256CEULL; // (Ped, f32 [0, 1]) -> void (3 -> 0)
+inline constexpr uint64_t RESET_WANTED_LEVEL_DIFFICULTY      = 0x7174F351F9D2EB0EULL; // (Ped) -> void (2 -> 0, restores -1)
 
 // Water (13/13 binary-verified WATER:: natives)
 inline constexpr uint64_t OVERRIDE_OCEAN_BEAUFORT_SCALE      = 0x077EC09603F21411ULL; // (i32, b) -> void (2 -> 0)
@@ -516,13 +634,122 @@ inline constexpr uint64_t PATH_IS_VEHICLE_NODE_ID_VALID      = 0x0B0F4C34A7D65FD
 inline constexpr uint64_t PATH_GET_ROAD_NODE_SPEED_LIMIT     = 0x59394921903842F9ULL; // (i32 nodeId, b inMph) -> f32 (2 -> 1; -1.0f invalid)
 inline constexpr uint64_t PATH_GET_APPROX_HEIGHT_FOR_POINT   = 0x12754704D63DB404ULL; // (f32 x, f32 y) -> f32 (2 -> 1, UNPACKED floats!)
 
+// Binary-verified 1.0.2.1 Animation Dicts & Scripted Anim Playback (all dict/clip args are JOAAT32 u32 hashes!)
+// NOTE: TASK::TASK_PLAY_ANIM & TASK_PLAY_ANIM_ADVANCED are REMOVED in 1.0.2.1; use PLAY_ENTITY_SCRIPTED_ANIM.
+// NOTE: TASK::STOP_ANIM_PLAYBACK skips cell +0x10 (pass 0); ENTITY::IS_ENTITY_PLAYING_ANIM requires taskFlag bit 0 set.
+inline constexpr uint64_t REQUEST_ANIM_DICT                  = 0xCDE06B4B579D5D52ULL; // (u32 dictHash) -> void (1 -> 0)
+inline constexpr uint64_t HAS_ANIM_DICT_LOADED               = 0xFF64BF35D8009017ULL; // (u32 dictHash) -> b (1 -> 1)
+inline constexpr uint64_t REMOVE_ANIM_DICT                   = 0xAC5CC2B9B89CEBAFULL; // (u32 dictHash) -> void (1 -> 0)
+inline constexpr uint64_t DOES_ANIM_DICT_EXIST               = 0xF280EAF2AC80BB34ULL; // (u32 dictHash) -> b (1 -> 1)
+inline constexpr uint64_t PLAY_ENTITY_SCRIPTED_ANIM          = 0xB818030E885E113AULL; // (Entity, const ScriptedAnimParams*) -> void (3 -> 0)
+inline constexpr uint64_t STOP_ANIM_TASK                     = 0x2BF15FF56800C95EULL; // (Ped, u32 dictHash, u32 clipHash, f32 blendOut) -> void (5 -> 0)
+inline constexpr uint64_t STOP_ANIM_PLAYBACK                 = 0x2DC73A2E11F7366DULL; // (Ped, u64 pad0_unused, b secondary) -> void (4 -> 0)
+inline constexpr uint64_t IS_ENTITY_PLAYING_ANIM             = 0x593B6EB7211B62A3ULL; // (Entity, u32 dictHash, u32 clipHash, i32 taskFlag) -> b (5 -> 1)
+inline constexpr uint64_t STOP_ENTITY_ANIM                   = 0x79216EA6879A6E26ULL; // (Entity, u32 dictHash, u32 clipHash, f32 blendOut) -> void (5 -> 0)
+inline constexpr uint64_t TASK_START_SCENARIO_AT_POSITION    = 0xCB50C32EB2E09E03ULL; // (Ped, u32 scenHash, Vec3, f32 hdgRad, i32 ms, b sit, b tp, u32 cond, f32 p7, b p8) -> void (12 -> 0)
+
+// Binary-verified 1.0.2.1 Protagonist Core Stats, Boosts & Attributes
+inline constexpr uint64_t SET_PED_MAX_HEALTH                      = 0xB0CBE62C0A09C873ULL; // (Ped, i32 maxHealth) -> void (3 -> 0)
+inline constexpr uint64_t GET_ENTITY_MAX_HEALTH                   = 0x92E8F3C3EA28A89FULL; // (Entity, b unused) -> i32 (3 -> 1)
+inline constexpr uint64_t SET_ENTITY_MAX_HEALTH                   = 0x7A68274AE9918309ULL; // (Entity, i32 maxHealth) -> void (3 -> 0)
+inline constexpr uint64_t GET_PED_STAMINA                         = 0x76C5574A88A5E358ULL; // (Ped) -> f32 (2 -> 1)
+inline constexpr uint64_t GET_PED_MAX_STAMINA                     = 0x49EC11AA34BD501DULL; // (Ped) -> f32 (2 -> 1)
+inline constexpr uint64_t CHANGE_PED_STAMINA                      = 0x3F1794613C2B48ABULL; // (Ped, f32 delta) -> b (3 -> 1)
+inline constexpr uint64_t RESET_PED_STAMINA                       = 0x38FC39F2C9AEC500ULL; // (Ped) -> void (2 -> 0)
+inline constexpr uint64_t SET_HEALTH_RECHARGE_MULTIPLIER          = 0x57C5EAAF21E4E6F8ULL; // (Ped, f32 mult) -> void (3 -> 0)
+inline constexpr uint64_t SET_MAX_HEALTH_RECHARGE_PERCENT         = 0xDAF07979EB8FCFB3ULL; // (Ped, f32 pct [0..1]) -> void (3 -> 0)
+inline constexpr uint64_t RESET_HEALTH_RECHARGE_FOR_PED           = 0x17E214FB5D7EA2ADULL; // (Ped) -> void (2 -> 0)
+inline constexpr uint64_t RESET_BODY_PART_ARMOUR_FOR_PED          = 0x45B71D2E50847A12ULL; // (Ped) -> void (2 -> 0)
+inline constexpr uint64_t GET_PED_UNDERWATER_BREATH_REMAINING     = 0x25E96F6F9C85BA19ULL; // (Ped) -> f32 (2 -> 1)
+inline constexpr uint64_t PLAYER_SET_INFINITE_BREATH              = 0xF646A4510EBC893FULL; // (i32 playerIdx, b) -> void (2 -> 0)
+inline constexpr uint64_t SET_PLAYER_HEALTH_BOOST_ACTIVE          = 0xB47AFE1F79A7F3ABULL; // (Ped, b active, b showFx) -> void (4 -> 0)
+inline constexpr uint64_t SET_PLAYER_STAMINA_BOOST_ACTIVE         = 0x5C7300FDB87C96D6ULL; // (Ped, b active, b showFx) -> void (4 -> 0)
+inline constexpr uint64_t SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE = 0x21568C7116B0B85BULL; // (Ped, b active, b showFx) -> void (4 -> 0)
+inline constexpr uint64_t IS_SPECIAL_ABILITY_ACTIVE               = 0x82569A0F4E9DDC34ULL; // (Ped, i32 slot) -> b (3 -> 1)
+inline constexpr uint64_t SET_PLAYER_SPECIAL_ABILITY_METER        = 0x74C5D2DAF356C98EULL; // (Ped, i32 slot, f32 val) -> void (4 -> 0)
+inline constexpr uint64_t SPECIAL_ABILITY_ACTIVATE                = 0xD4EA5753445EBFF9ULL; // (Ped, i32 slot) -> void (3 -> 0)
+inline constexpr uint64_t SPECIAL_ABILITY_DEACTIVATE              = 0x10FE878A519C8447ULL; // (Ped, i32 slot, b p2) -> void (4 -> 0)
+inline constexpr uint64_t GET_ATTRIBUTE_RANK                      = 0xD6FBF21F5B371DC1ULL; // (Ped, i32 attrIdx) -> i32 (3 -> 1)
+inline constexpr uint64_t SET_ATTRIBUTE_BASE_RANK                 = 0xA2B82B1AA25ED1FDULL; // (Ped, i32 attrIdx, i32 rank) -> void (4 -> 0)
+inline constexpr uint64_t SET_ATTRIBUTE_BASE_RANK_TO_DEFAULT      = 0x89BDC75BE9528797ULL; // (Ped, i32 attrIdx) -> void (3 -> 0)
+
+// Binary-verified 1.0.2.1 Story Character Attributes & Stats (Training Levels & Fitness)
+// Attribution (MIT License): ACDevkit/Kerosene (src/training_data.cpp).
+inline constexpr uint64_t GET_PLAYER_ID_FROM_PLAYER_CHARACTER_HASH = 0x0CDE8ACB5D22736DULL; // (u32 charHash) -> i32 charId (1 -> 1)
+inline constexpr uint64_t GET_CHARACTER_STAT_VALUE                 = 0x5BEA2E0B99571F5AULL; // (i32 charId, i32 attrIdx) -> i32 (2 -> 1)
+inline constexpr uint64_t SET_CHARACTER_STAT_VALUE                 = 0xC9441974E6FA0BD7ULL; // (i32 charId, i32 attrIdx, i32 rank) -> void (3 -> 0)
+inline constexpr uint64_t STAT_ID_IS_VALID                         = 0xE368BC003B701E68ULL; // (const void* statId) -> b (1 -> 1)
+inline constexpr uint64_t STAT_ID_GET_INT                          = 0x37FD10C1898043D5ULL; // (const void* statId, int64_t* out) -> b (2 -> 1)
+inline constexpr uint64_t STAT_ID_SET_INT                          = 0x6A19A1115B220A20ULL; // (const void* statId, i32 val) -> void (2 -> 0)
+
+// Binary-verified 1.0.2.1 Physics, Melee, Fire, Camera Shake & Looped Particle FX (Sandbox Toys)
+// Attribution (MIT License): ACDevkit/Kerosene (src/sandbox.cpp).
+inline constexpr uint64_t APPLY_FORCE_TO_ENTITY                    = 0xCCC0F63B0EA170A2ULL; // (Entity, i32, Vec3, Vec3, i32, 5x b) -> void (13 -> 0)
+inline constexpr uint64_t IS_ENTITY_AN_OBJECT                      = 0x5C8A0210F5D85AB9ULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t IS_ENTITY_A_MISSION_ENTITY               = 0xB24B442EEC7E6F09ULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t IS_ENTITY_IN_AIR                         = 0xB68DFF497791C813ULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t IS_ENTITY_TOUCHING_ENTITY                = 0xB3C37BDC65DCFB59ULL; // (Entity, Entity) -> b (4 -> 1)
+inline constexpr uint64_t SET_ENTITY_NO_COLLISION_ENTITY           = 0x7DDC3C721FC840F9ULL; // (Entity, Entity, b) -> void (5 -> 0)
+inline constexpr uint64_t HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY        = 0xEEBC537984918413ULL; // (Entity, Entity, b, b) -> b (6 -> 1)
+inline constexpr uint64_t CLEAR_ENTITY_LAST_DAMAGE_ENTITY          = 0xB23102F044E65382ULL; // (Entity) -> void (2 -> 0)
+inline constexpr uint64_t GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS   = 0x4F1ED7B7E7660CD7ULL; // (Entity, Vec3) -> Vec3 (4 -> 2)
+inline constexpr uint64_t IS_PED_IN_MELEE_COMBAT                   = 0xE152AEA6B1DF64D3ULL; // (Ped) -> b (2 -> 1)
+inline constexpr uint64_t GET_MELEE_TARGET_FOR_PED                 = 0xED6802C6E75C1611ULL; // (Ped) -> Entity (2 -> 2)
+inline constexpr uint64_t IS_PED_JUMPING                           = 0xFF5F4068312543A6ULL; // (Ped) -> b (2 -> 1)
+inline constexpr uint64_t IS_ENTITY_IN_WATER                       = 0x53BB98DC221A3EDAULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t SET_PED_DESIRED_HEADING                  = 0xD557018F55A58131ULL; // (Ped, f32 radians) -> void (3 -> 0)
+inline constexpr uint64_t APPLY_DAMAGE_TO_PED                      = 0x29C0E72B968EA831ULL; // (Ped, i32 dmg, i32 flags, Entity instigator, b, u32 weapon) -> void
+inline constexpr uint64_t GET_PLAYER_TARGET_ENTITY                 = 0x6637598F5199C222ULL; // (i32 player, AlignedHandle* out) -> b (2 -> 1)
+inline constexpr uint64_t CLEAR_PED_TASKS                          = 0xE9500D321E10C3EDULL; // (Ped, b, b) -> void (4 -> 0, second bool unread)
+inline constexpr uint64_t TASK_FLY_TO_COORD                        = 0x6258DFBD29303D2AULL; // (Ped, f32, Vec3, b, b) -> void (7 -> 0)
+inline constexpr uint64_t TASK_COMBAT_ANIMAL_CHARGE_PED            = 0x30660C9711C55BEBULL; // (Ped, Ped) -> void (4 -> 0)
+inline constexpr uint64_t IS_PED_IN_ANY_VEHICLE                    = 0xE2DA35F466854298ULL; // (Ped, b, b, b) -> b (5 -> 1)
+inline constexpr uint64_t IS_SCREEN_FADED_OUT                      = 0x20D007B80AB8D37FULL; // () -> b (0 -> 1)
+inline constexpr uint64_t SHAKE_GAMEPLAY_CAM                       = 0xAFADFAD6264CE4B9ULL; // (u32 shakeHash, f32 amp) -> void (2 -> 0)
+inline constexpr uint64_t START_SCRIPT_FIRE                        = 0xFBAFC777947C9E81ULL; // (Vec3, f32, u64, f32, i32) -> i32 (6 -> 1)
+inline constexpr uint64_t START_ENTITY_FIRE                        = 0x5BB297DD3B238BE7ULL; // (Entity, f32, i32, i32) -> void (5 -> 0)
+inline constexpr uint64_t STOP_ENTITY_FIRE                         = 0x3BF3E1677C6F8AE2ULL; // (Entity, b, b) -> void (4 -> 0)
+inline constexpr uint64_t IS_ENTITY_ON_FIRE                        = 0x31DA83C1E4283C8EULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t HAS_NAMED_PTFX_ASSET_LOADED              = 0x6EC70A299A448D0DULL; // (u32 assetHash) -> b (1 -> 1)
+inline constexpr uint64_t REQUEST_NAMED_PTFX_ASSET                 = 0x43F2B1700D4DCAC4ULL; // (u32 assetHash) -> void (1 -> 0)
+inline constexpr uint64_t USE_PARTICLE_FX_ASSET                    = 0x3DCB22ED5EF24F80ULL; // (u32 assetHash) -> void (1 -> 0)
+inline constexpr uint64_t START_PTFX_LOOPED_AT_COORD               = 0x98DF1D7AC33CD18CULL; // (u32 fx, Vec3 pos, Vec3 rot, f32 scale, 4x b, i32) -> i32 (11 -> 1)
+inline constexpr uint64_t START_PTFX_LOOPED_ON_ENTITY              = 0x5841BD5608DDAE5FULL; // (u32 fx, Entity, Vec3 off, Vec3 rot, f32 scale, 4x b, i32) -> i32 (13 -> 1)
+inline constexpr uint64_t SET_PARTICLE_FX_LOOPED_OFFSETS           = 0x36B017C42C5B56A0ULL; // (i32 handle, Vec3 pos, Vec3 rot) -> void (5 -> 0)
+inline constexpr uint64_t DOES_PARTICLE_FX_LOOPED_EXIST            = 0x9E1770D5622A500AULL; // (i32 handle) -> b (1 -> 1)
+inline constexpr uint64_t STOP_PARTICLE_FX_LOOPED                  = 0xF774ECC4DD68F0C5ULL; // (i32 handle, b) -> void (2 -> 0)
+inline constexpr uint64_t REMOVE_PARTICLE_FX                       = 0x863676D6BA6A670AULL; // (i32 handle, b) -> void (2 -> 0)
+inline constexpr uint64_t DRAW_LIGHT_WITH_RANGE                    = 0xF206D80B2D261FB3ULL; // (Vec3, i32 r, i32 g, i32 b, f32 range, f32 intensity) -> void (7 -> 0)
+
+// Binary-verified 1.0.2.1 Script Engine & Mission Launch / Thread Management
+inline constexpr uint64_t SET_MISSION_FLAG                                = 0x37A6A63FE57FA549ULL; // (b) -> void (1 -> 0, RVA 0x03E90DF0)
+inline constexpr uint64_t START_NEW_SCRIPT_WITH_NAME_HASH                 = 0x5ACCC56D14E3983CULL; // (u32 scriptHash, u64 managedArgsObj, u32 entryHash) -> u32 (3 -> 1)
+inline constexpr uint64_t SET_PROGRAM_GUID_FOR_THREAD                     = 0x2387008DF9672C78ULL; // (i32 tid, NativeHandle guidLoHi, u32 missionId) -> void (4 -> 0)
+inline constexpr uint64_t SETUP_SCRIPT_THREAD_PAUSED                      = 0x16D61BD21189FA24ULL; // (i32 tid, b paused) -> void (2 -> 0)
+inline constexpr uint64_t DOES_SCRIPT_EXIST                               = 0xA30F4C78C1697E9DULL; // (u32 scriptHash) -> b (1 -> 1)
+inline constexpr uint64_t DOES_SCRIPT_WITH_NAME_HASH_EXIST                = 0x609D7D7B5CB1768BULL; // (u32 scriptHash) -> b (1 -> 1)
+inline constexpr uint64_t HAS_SCRIPT_WITH_NAME_HASH_LOADED                = 0xBB37C9E0E033A2A5ULL; // (u32 scriptHash) -> b (1 -> 1)
+inline constexpr uint64_t REQUEST_SCRIPT_WITH_NAME_HASH_ASYNC             = 0xC1D326E309B1F532ULL; // (u32 scriptHash, u64 cb0, i32 resId0) -> u64 (3 -> 1)
+inline constexpr uint64_t SET_SCRIPT_WITH_NAME_HASH_AS_NO_LONGER_NEEDED   = 0x9837C9E1AF8DC5EAULL; // (u32 scriptHash) -> void (1 -> 0)
+inline constexpr uint64_t IS_THREAD_ACTIVE                                = 0x27059BE8B91651C9ULL; // (i32 tid, b includeExiting) -> b (2 -> 1)
+inline constexpr uint64_t REQUEST_THREAD_EXIT                             = 0xA8529B93821B9BCEULL; // (i32 tid) -> void (1 -> 0)
+inline constexpr uint64_t TERMINATE_THREAD                                = 0xBF15E5AD7812AD51ULL; // (i32 tid) -> void (1 -> 0)
+inline constexpr uint64_t GET_NAME_OF_SCRIPT_WITH_THIS_ID                 = 0xCA4D7C2F8DB34762ULL; // (i32 tid) -> u32 scriptHash (1 -> 1)
+inline constexpr uint64_t SCRIPT_THREAD_ITERATOR_RESET                    = 0x232797B2C6C7D147ULL; // () -> void (0 -> 0)
+inline constexpr uint64_t SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID       = 0x817C8283C31C04E9ULL; // () -> i32 (0 -> 1)
+
 } // namespace hash
 
 // Binary-verified GTA VI Xbox Series 1.0.2.1 ePedScriptConfigFlags (0..1115, .data:0x06DD5BB0).
 // NEVER pass GTA V ped config flag IDs — flag IDs were renumbered (and some inverted) in 1.0.2.1.
 namespace ped_config_flag {
 inline constexpr int32_t DISABLE_EXIT_THROUGH_WINDSCREEN       = 6;   // PCF_DisableExitThroughWindscreen (0xC65DF32A): true = seatbelt ON (inverted vs GTA V 32)
+inline constexpr int32_t DONT_INFLUENCE_WANTED_LEVEL           = 7;   // PCF_DontInfluenceWantedLevel (0xB2080C90, stops cop/SWAT bodyguards reporting player)
 inline constexpr int32_t KEEP_RELATIONSHIP_GROUP_AFTER_CLEANUP = 31;  // PCF_KeepRelationshipGroupAfterCleanUp (bodyguards)
+inline constexpr int32_t CAN_ATTACK_FRIENDLY                   = 33;  // PCF_CanAttackFriendly (0x20C49C00, false = never attack player)
+inline constexpr int32_t DONT_ENTER_VEHICLES_IN_PLAYERS_GROUP  = 41;  // PCF_DontEnterVehiclesInPlayersGroup (0x65D96BEC, false = ride with player)
+inline constexpr int32_t LAW_WILL_ONLY_ATTACK_IF_WANTED        = 50;  // PCF_LawWillOnlyAttackIfPlayerIsWanted (0x886B5D90)
+inline constexpr int32_t DISABLE_EXPLOSION_REACTIONS           = 59;  // PCF_DisableExplosionReactions (0x88B9AC1C)
 inline constexpr int32_t PREVENT_AUTO_SHUFFLE_TO_DRIVERS_SEAT  = 51;  // PCF_PreventAutoShuffleToDriversSeat (0xB4330555, was 184 in GTA V)
 inline constexpr int32_t NO_CRITICAL_HITS                      = 209; // PCF_NoCriticalHits (0xC897B948, replaces removed SET_PED_SUFFERS_CRITICAL_HITS)
 inline constexpr int32_t DROWNS_IN_WATER                       = 211; // PCF_DrownsInWater (0xBFDE5149, false = never drown, true = default)
@@ -557,80 +784,11 @@ inline constexpr uint32_t COLOR_RED        = 0x333FC632u; // COLOR_RED (.rdata:0
 
 // Case-insensitive 64-bit MurmurHash3_x64_128 (seed 0, low 64 bits) used by
 // GTA VI 1.0.2.1 CModelInfo::GetBaseModelInfoFromHashKey for vehicles/peds/objects.
+// The SDK's copy, so the menu folds names like the game does (A-Z to a-z and '\\' to '/').
+// Not constexpr, like the menu's old copy: tests compare it in plain ifs, which MSVC would
+// flag as constant conditions (C4127).
 [[nodiscard]] inline uint64_t model_hash64(std::string_view text) noexcept {
-    constexpr uint64_t c1 = 0x87c37b91114253d5ULL;
-    constexpr uint64_t c2 = 0x4cf5ad432745937fULL;
-
-    auto rotl64 = [](uint64_t x, int8_t r) noexcept -> uint64_t {
-        return (x << r) | (x >> (64 - r));
-    };
-    auto fmix64 = [](uint64_t k) noexcept -> uint64_t {
-        k ^= k >> 33;
-        k *= 0xff51afd7ed558ccdULL;
-        k ^= k >> 33;
-        k *= 0xc4ceb9fe1a85ec53ULL;
-        k ^= k >> 33;
-        return k;
-    };
-    auto lower_byte = [&](size_t idx) noexcept -> uint8_t {
-        unsigned char c = static_cast<unsigned char>(text[idx]);
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<unsigned char>(c + ('a' - 'A'));
-        }
-        return static_cast<uint8_t>(c);
-    };
-
-    const size_t len = text.size();
-    const size_t nblocks = len / 16u;
-    uint64_t h1 = 0u;
-    uint64_t h2 = 0u;
-
-    for (size_t i = 0u; i < nblocks; ++i) {
-        uint64_t k1 = 0u;
-        uint64_t k2 = 0u;
-        for (size_t b = 0u; b < 8u; ++b) {
-            k1 |= static_cast<uint64_t>(lower_byte(i * 16u + b)) << (b * 8u);
-            k2 |= static_cast<uint64_t>(lower_byte(i * 16u + 8u + b)) << (b * 8u);
-        }
-        k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
-        h1 = rotl64(h1, 27); h1 += h2; h1 = h1 * 5u + 0x52dce729u;
-        k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
-        h2 = rotl64(h2, 31); h2 += h1; h2 = h2 * 5u + 0x38495ab5u;
-    }
-
-    const size_t tail = nblocks * 16u;
-    uint64_t k1 = 0u;
-    uint64_t k2 = 0u;
-    switch (len & 15u) {
-        case 15: k2 ^= static_cast<uint64_t>(lower_byte(tail + 14)) << 48; [[fallthrough]];
-        case 14: k2 ^= static_cast<uint64_t>(lower_byte(tail + 13)) << 40; [[fallthrough]];
-        case 13: k2 ^= static_cast<uint64_t>(lower_byte(tail + 12)) << 32; [[fallthrough]];
-        case 12: k2 ^= static_cast<uint64_t>(lower_byte(tail + 11)) << 24; [[fallthrough]];
-        case 11: k2 ^= static_cast<uint64_t>(lower_byte(tail + 10)) << 16; [[fallthrough]];
-        case 10: k2 ^= static_cast<uint64_t>(lower_byte(tail + 9))  << 8;  [[fallthrough]];
-        case 9:  k2 ^= static_cast<uint64_t>(lower_byte(tail + 8))  << 0;
-                 k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;        [[fallthrough]];
-        case 8:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 7))  << 56; [[fallthrough]];
-        case 7:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 6))  << 48; [[fallthrough]];
-        case 6:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 5))  << 40; [[fallthrough]];
-        case 5:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 4))  << 32; [[fallthrough]];
-        case 4:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 3))  << 24; [[fallthrough]];
-        case 3:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 2))  << 16; [[fallthrough]];
-        case 2:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 1))  << 8;  [[fallthrough]];
-        case 1:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 0))  << 0;
-                 k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
-                 break;
-        default: break;
-    }
-
-    h1 ^= static_cast<uint64_t>(len);
-    h2 ^= static_cast<uint64_t>(len);
-    h1 += h2;
-    h2 += h1;
-    h1 = fmix64(h1);
-    h2 = fmix64(h2);
-    h1 += h2;
-    return h1;
+    return vise::game::model_hash64(text);
 }
 
 // 16-byte aligned vector buffer required by native out-pointers that store via vmovaps
@@ -663,6 +821,38 @@ class Invoker {
 public:
     void bind(const vise_host_api_v1* host) noexcept {
         host_ = host;
+        end_frame();
+    }
+
+    // One script tick's memo of a few pure reads (see memo_read()): the tick
+    // asks for the player ped, its vehicle and whether they exist many times
+    // over, and the world does not move during a tick. Only between
+    // begin_frame() and end_frame(), and only on the thread that began it;
+    // every other native through this invoker empties it, since that call may
+    // have changed what the reads return. Outside a frame nothing is kept.
+    void begin_frame() noexcept {
+        memo_on_.store(false, std::memory_order_relaxed);
+        memo_used_ = 0u;
+        memo_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+        memo_on_.store(true, std::memory_order_release);
+    }
+    void end_frame() noexcept {
+        memo_on_.store(false, std::memory_order_release);
+    }
+    [[nodiscard]] uint32_t memo_hits() const noexcept { return memo_hits_; }
+
+    // Reads the tick makes every frame between the memo's reads. Reading
+    // changes nothing, so they leave the memo as it is (they are not kept).
+    [[nodiscard]] static constexpr bool keeps_memo(uint64_t native_hash) noexcept {
+        return native_hash == hash::GET_ENTITY_COORDS || native_hash == hash::GET_ENTITY_HEADING ||
+               native_hash == hash::GET_ENTITY_SPEED || native_hash == hash::GET_VEHICLE_ENVEFF_SCALE ||
+               native_hash == hash::IS_PED_SHOOTING || native_hash == hash::GET_ENTITY_MODEL ||
+               native_hash == hash::GET_FRAME_TIME || native_hash == hash::GET_FRAME_COUNT;
+    }
+
+    [[nodiscard]] static constexpr bool memo_read(uint64_t native_hash) noexcept {
+        return native_hash == hash::GET_PLAYER_PED || native_hash == hash::PLAYER_PED_ID ||
+               native_hash == hash::DOES_ENTITY_EXIST || native_hash == hash::GET_VEHICLE_PED_IS_USING;
     }
 
     [[nodiscard]] bool ready() const noexcept {
@@ -704,7 +894,7 @@ public:
         }
         vise::NativeCall nc{};
         (push_arg(nc, args), ...);
-        if (vise::Host(host_).invoke_native(native_hash, nc) != VISE_OK) {
+        if (!invoke_memo(native_hash, nc)) {
             if constexpr (!std::is_void_v<Ret>) {
                 return Ret{};
             } else {
@@ -738,11 +928,63 @@ public:
         if (!ready()) {
             return false;
         }
-        return vise::Host(host_).invoke_native(native_hash, nc) == VISE_OK;
+        return invoke_memo(native_hash, nc);
     }
 
 private:
+    static constexpr uint32_t kMemoSlots = 16u;
+    static constexpr uint32_t kMemoMaxCells = 4u;
+
+    struct MemoEntry {
+        uint64_t hash = 0u;
+        uint32_t arg_count = 0u;
+        uint32_t return_count = 0u;
+        std::array<uint64_t, kMemoMaxCells> args{};
+        std::array<uint64_t, VISE_NATIVE_MAX_RETURNS> returns{};
+    };
+
+    bool invoke_memo(uint64_t native_hash, vise::NativeCall& nc) const noexcept {
+        // Another thread (or no frame) never reads or touches the memo.
+        if (!memo_on_.load(std::memory_order_acquire) ||
+            memo_thread_.load(std::memory_order_relaxed) != std::this_thread::get_id()) {
+            return vise::Host(host_).invoke_native(native_hash, nc) == VISE_OK;
+        }
+        auto& ctx = nc.ctx;
+        if (memo_read(native_hash) && ctx.arg_count <= kMemoMaxCells) {
+            for (uint32_t i = 0u; i < memo_used_; ++i) {
+                const MemoEntry& e = memo_[i];
+                if (e.hash == native_hash && e.arg_count == ctx.arg_count &&
+                    std::equal(e.args.begin(), e.args.begin() + e.arg_count, ctx.args)) {
+                    ctx.return_count = e.return_count;
+                    std::copy(e.returns.begin(), e.returns.end(), ctx.returns);
+                    ++memo_hits_;
+                    return true;
+                }
+            }
+            if (vise::Host(host_).invoke_native(native_hash, nc) != VISE_OK)
+                return false;
+            if (memo_used_ < kMemoSlots && ctx.return_count <= VISE_NATIVE_MAX_RETURNS) {
+                MemoEntry& e = memo_[memo_used_++];
+                e.hash = native_hash;
+                e.arg_count = ctx.arg_count;
+                e.return_count = ctx.return_count;
+                std::copy(ctx.args, ctx.args + ctx.arg_count, e.args.begin());
+                std::copy(ctx.returns, ctx.returns + VISE_NATIVE_MAX_RETURNS, e.returns.begin());
+            }
+            return true;
+        }
+        // Anything else may change the world the memo describes.
+        if (!keeps_memo(native_hash))
+            memo_used_ = 0u;
+        return vise::Host(host_).invoke_native(native_hash, nc) == VISE_OK;
+    }
+
     const vise_host_api_v1* host_ = nullptr;
+    std::atomic<bool> memo_on_{false};
+    std::atomic<std::thread::id> memo_thread_{};
+    mutable uint32_t memo_used_ = 0u;
+    mutable uint32_t memo_hits_ = 0u;
+    mutable std::array<MemoEntry, kMemoSlots> memo_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -842,25 +1084,13 @@ inline void delete_vehicle_safe(const Invoker& inv, vise::NativeHandle vehicle_h
     inv.call<void>(hash::DELETE_VEHICLE, &aligned);
 }
 
-// Invoker::call<bool> also returns false on failure. Only a successful lookup
-// with an explicit false result can confirm that a vehicle has disappeared.
-inline std::optional<bool> query_entity_bool(const Invoker& inv, uint64_t hash,
-                                             vise::NativeHandle handle) noexcept {
-    vise::NativeCall call{};
-    call.push_handle(handle);
-    if (!inv.call_raw(hash, call) || !call.ctx.return_count) return std::nullopt;
-    return call.return_bool();
-}
-
 // ENTITY::DELETE_ENTITY (1 cell, zeroes 16 bytes via vmovups — always pass alignas(16) AlignedHandle*).
-inline bool delete_entity_safe(const Invoker& inv, vise::NativeHandle entity_handle) noexcept {
+inline void delete_entity_safe(const Invoker& inv, vise::NativeHandle entity_handle) noexcept {
     if (!entity_handle.valid()) {
-        return false;
+        return;
     }
     AlignedHandle aligned(entity_handle);
-    vise::NativeCall call{};
-    Invoker::push_arg(call, &aligned);
-    return inv.call_raw(hash::DELETE_ENTITY, call); // Dispatch only. Destruction may be deferred.
+    inv.call<void>(hash::DELETE_ENTITY, &aligned);
 }
 
 // ENTITY::ATTACH_ENTITY_TO_ENTITY (14 cells, 0 padding, rot_offset_rad in RADIANS!).

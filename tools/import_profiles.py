@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-REV = "764aecefc931fa30550fa62450709a759dd66bb7"
+REV = "331c34c436040ece900668ce9da5e3d89cd6210f"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

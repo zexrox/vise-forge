@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -35,7 +36,12 @@ struct FiberSchedulerBridge {
     static VOID WINAPI trampoline(LPVOID param)
     {
         auto* const slot = static_cast<FiberScheduler::Slot*>(param);
-        slot->entry(slot->user);
+        try {
+            slot->entry(slot->user);
+        } catch (...) {
+            // Isolate faulting fiber exceptions so they cannot unwind across the
+            // Win32 fiber boundary and terminate the host process.
+        }
         slot->state = FiberScheduler::SlotState::finished;
 
         // Returning from a Win32 fiber exits the thread; always switch back to
@@ -107,7 +113,12 @@ struct FiberSchedulerBridge {
         // Active slot is set by tick() before the initial swapcontext(), avoiding
         // 64-bit pointer truncation through makecontext() int varargs.
         auto* const slot = active_slot;
-        slot->entry(slot->user);
+        try {
+            slot->entry(slot->user);
+        } catch (...) {
+            // Isolate faulting fiber exceptions so they cannot unwind across the
+            // ucontext/makecontext boundary and terminate the host process.
+        }
         slot->state = FiberScheduler::SlotState::finished;
 
         for (;;) {
@@ -280,7 +291,7 @@ vise_status_t FiberScheduler::cancel(vise_handle_t handle) noexcept
     if (slot == nullptr || slot->state == SlotState::cancel_requested)
         return VISE_ERR_NOT_FOUND;
 
-    if (slot == FiberSchedulerBridge::active_slot) {
+    if (slot == FiberSchedulerBridge::active_slot || slot->state == SlotState::running) {
         slot->state = SlotState::cancel_requested;
         return VISE_OK;
     }
@@ -303,8 +314,12 @@ vise_status_t FiberScheduler::tick(double dt_seconds) noexcept
 
     ticking_ = true;
 
-    const auto pending = order_;
+    // destroy_slot() compacts order_ while this tick walks it, so keep a
+    // copy of the live prefix only (0 .. count_).
     const std::size_t pending_count = count_;
+    std::array<vise_handle_t, max_fibers> pending{};
+    for (std::size_t i = 0; i < pending_count; ++i)
+        pending[i] = order_[i];
     const double dt_ms = dt_seconds * 1000.0;
 
     for (std::size_t i = 0; i < pending_count; ++i) {
@@ -366,7 +381,7 @@ void FiberScheduler::clear() noexcept
     for (auto& slot : slots_) {
         if (slot.state == SlotState::empty)
             continue;
-        if (&slot == FiberSchedulerBridge::active_slot) {
+        if (&slot == FiberSchedulerBridge::active_slot || slot.state == SlotState::running) {
             slot.state = SlotState::cancel_requested;
             continue;
         }

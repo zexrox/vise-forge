@@ -10,7 +10,7 @@ if(PROJECT_IS_TOP_LEVEL)
     target_include_directories(vise_startup_dispatcher_tests PRIVATE ../../sdk/include)
 else()
     target_link_libraries(vise_startup_dispatcher_tests PRIVATE vise::sdk)
-    vise_offline_warnings(vise_startup_dispatcher_tests)
+    target_compile_options(vise_startup_dispatcher_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 endif()
 
 add_test(NAME vise.offline.startup_dispatcher COMMAND vise_startup_dispatcher_tests)

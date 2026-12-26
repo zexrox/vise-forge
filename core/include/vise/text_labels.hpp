@@ -27,10 +27,19 @@
 //     replaces the words.
 //   vise.native.call("VISE::_CLEAR_TEXT_LABEL", "u32->b", label)
 //     puts the game's own words back; true when the label had words set.
+//   vise.native.call("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", label, out, size)
+//     writes the game's own words of the label (in the language the game
+//     shows, words set by a mod left out) into `out` with a NUL, and returns
+//     their length in bytes; 0 when the label is not loaded, is no plain text
+//     entry, or its words do not fit `size` (at most text_label_max bytes);
+//     a size below 1 is refused with VISE_ERR_INVALID_ARG. Luau also rejects
+//     a size above the buffer's length. Native plugins must supply a writable
+//     buffer of at least `size` bytes.
 // Words stay until a script clears them or the game exits, whichever script
 // set them: a script clears its own.
 
 #include <vise.h>
+#include <vise/core_config.hpp>
 #include <vise/fault_guard.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/profile.hpp>
@@ -41,19 +50,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <string_view>
 
 namespace vise::core {
 
 inline constexpr uint64_t text_label_set_native_hash = 0x5649534554584C31ull;   // "VISETXL1"
 inline constexpr uint64_t text_label_clear_native_hash = 0x5649534554584C30ull; // "VISETXL0"
+inline constexpr uint64_t text_label_get_native_hash = 0x5649534554584C47ull;   // "VISETXLG"
 inline constexpr const char* text_label_set_native_name = "VISE::_SET_TEXT_LABEL";
 inline constexpr const char* text_label_clear_native_name = "VISE::_CLEAR_TEXT_LABEL";
+inline constexpr const char* text_label_get_native_name = "VISE::_GET_TEXT_LABEL";
 inline constexpr uint32_t text_label_set_native_args = 2u;
 inline constexpr uint32_t text_label_clear_native_args = 1u;
-inline constexpr std::size_t text_label_max = 255u;              // bytes, without the NUL
-inline constexpr std::size_t text_label_store_cap = 64u * 1024u; // bytes of words ever kept
-inline constexpr std::size_t text_label_max_overrides = 64u;     // labels with words set at once
+inline constexpr uint32_t text_label_get_native_args = 3u;
+inline constexpr std::size_t text_label_max = 511u;              // bytes, without the NUL
+inline constexpr std::size_t text_label_max_overrides = text_label_default_overrides;
+inline constexpr std::size_t text_label_store_cap = text_label_default_store_kib * 1024u;
 inline constexpr std::chrono::milliseconds text_label_keep_every{1000};
 // The lookup's table selector for "any loaded table".
 inline constexpr uint64_t text_label_any_table = 0xFFFFFFFF00000000ull;
@@ -95,24 +108,37 @@ bool resolve_text_labels(const TextLabelsHook& hook, uint64_t image_base, uint32
 // script that sets the same words over and over uses no more room.
 class TextLabelWords {
 public:
-    TextLabelWords() noexcept = default;
+    explicit TextLabelWords(uint32_t store_kib = text_label_default_store_kib) noexcept;
     ~TextLabelWords() noexcept;
     TextLabelWords(const TextLabelWords&) = delete;
     TextLabelWords& operator=(const TextLabelWords&) = delete;
 
-    // A copy of `words`; nullptr once text_label_store_cap bytes would be
+    // A copy of `words`; nullptr once the configured byte capacity would be
     // exceeded, `words` contains an embedded NUL, or the room could not be had.
     const char* keep(std::string_view words) noexcept;
     // Bytes used, NULs included.
     std::size_t used() const noexcept { return used_; }
+    std::size_t capacity() const noexcept { return capacity_; }
+    // Reclaims newly appended bytes when a set fails before publishing to the game.
+    void rewind(std::size_t to) noexcept
+    {
+        if (to < used_)
+            used_ = to;
+    }
 
 private:
-    char* store_ = nullptr; // text_label_store_cap bytes; retained on Windows for DLL-unload safety
+    const std::size_t capacity_;
+    char* store_ = nullptr; // Retained on Windows for DLL-unload safety.
     std::size_t used_ = 0u;
 };
 
+using TextLabelsLog = void (*)(bool warn, const char* line);
+
 // What the natives need at run time; `user` of both natives.
 struct TextLabelsNative {
+    explicit TextLabelsNative(uint32_t max_overrides = text_label_default_overrides,
+                              uint32_t store_kib = text_label_default_store_kib) noexcept;
+
     TextLabelsGame game{};
     // True on a thread where the game's functions may be called (the game
     // script thread). Required.
@@ -121,6 +147,8 @@ struct TextLabelsNative {
     // Optional.
     void (*on_fault)(const char* step, const void* target, const FaultReport& report) noexcept =
         nullptr;
+    // Told once per run when the override pool or word store stays full. Optional.
+    TextLabelsLog log = nullptr;
     // Set after any fault: the natives then refuse every call.
     std::atomic<bool> disabled{false};
 
@@ -131,14 +159,22 @@ struct TextLabelsNative {
         bool used = false;
     };
     std::mutex mutex; // guards everything below
-    std::array<Override, text_label_max_overrides> overrides{};
     TextLabelWords words;
     std::chrono::steady_clock::time_point last_keep{};
     bool kept_once = false;
+    bool logged_overrides_full = false;
+    bool logged_store_full = false;
+
+    std::span<Override> overrides() noexcept { return {slots_.data(), max_overrides_}; }
+
+private:
+    const uint32_t max_overrides_;
+    std::array<Override, text_label_max_overrides_upper> slots_{};
 };
 
 vise_status_t text_label_set_native(void* user, NativeCallContext& ctx) noexcept;
 vise_status_t text_label_clear_native(void* user, NativeCallContext& ctx) noexcept;
+vise_status_t text_label_get_native(void* user, NativeCallContext& ctx) noexcept;
 
 // Points labels back at their words after the game reloads its tables, and
 // drops labels that are gone. Does nothing until text_label_keep_every has

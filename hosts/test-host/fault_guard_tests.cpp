@@ -1,5 +1,18 @@
 #include <vise/fault_guard.hpp>
 
+#if defined(_WIN32) && defined(_MSC_VER)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  ifdef exception_code
+#    undef exception_code
+#  endif
+#endif
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,10 +23,13 @@
 
 #if defined(_MSC_VER)
 #  define VISE_TEST_NOINLINE __declspec(noinline)
+#  define VISE_TEST_NO_UBSAN
 #elif defined(__GNUC__) && !defined(__clang__)
 #  define VISE_TEST_NOINLINE __attribute__((noinline, noipa))
+#  define VISE_TEST_NO_UBSAN __attribute__((no_sanitize("undefined")))
 #else
 #  define VISE_TEST_NOINLINE __attribute__((noinline))
+#  define VISE_TEST_NO_UBSAN __attribute__((no_sanitize("undefined")))
 #endif
 
 namespace {
@@ -171,7 +187,7 @@ struct BadReadArgs {
     volatile int sink = 0;
 };
 
-VISE_TEST_NOINLINE void trigger_bad_pointer_read(void* user)
+VISE_TEST_NOINLINE VISE_TEST_NO_UBSAN void trigger_bad_pointer_read(void* user)
 {
     auto* args = static_cast<BadReadArgs*>(user);
     const volatile std::uintptr_t addr = args ? args->target_addr : 0u;
@@ -186,12 +202,68 @@ struct BadWriteArgs {
     int value = 0x5A5A;
 };
 
-VISE_TEST_NOINLINE void trigger_bad_pointer_write(void* user)
+VISE_TEST_NOINLINE VISE_TEST_NO_UBSAN void trigger_bad_pointer_write(void* user)
 {
     auto* args = static_cast<BadWriteArgs*>(user);
     const volatile std::uintptr_t addr = args ? args->target_addr : 0u;
     auto* bad_ptr = reinterpret_cast<volatile int*>(addr);
     *bad_ptr = args ? args->value : 0;
+}
+
+volatile bool g_keep_recursing = true; // read each call, so no compiler sees endless recursion
+
+VISE_TEST_NOINLINE VISE_TEST_NO_UBSAN void overflow_the_stack(void* user)
+{
+    volatile char frame[4096];
+    frame[0] = 1;
+    if (g_keep_recursing)
+        overflow_the_stack(user);
+    frame[1] = frame[0];
+}
+
+#if defined(_WIN32) && defined(_MSC_VER)
+// Small frame (below MSVC's 4 KiB __chkstk threshold) so RSP itself hits the
+// guard band rather than a 4 KiB lookahead probe, leaving less margin if
+// SetThreadStackGuarantee is missing.
+VISE_TEST_NOINLINE void overflow_the_stack_small(void* user)
+{
+    volatile char frame[64];
+    frame[0] = 1;
+    if (g_keep_recursing)
+        overflow_the_stack_small(user);
+    frame[1] = frame[0];
+}
+#endif
+
+// The handler needs a stack of its own to run on once the thread's is used up.
+// Twice, so whatever catching the first one changed is shown to hold.
+bool test_stack_overflow_is_contained()
+{
+    for (int round = 0; round < 2; ++round) {
+        const FaultReport report = invoke_guarded(overflow_the_stack, nullptr);
+        CHECK(report.faulted);
+#if defined(_WIN32) && defined(_MSC_VER)
+        CHECK(report.exception_code == 0xC00000FDu);
+#endif
+    }
+
+#if defined(_WIN32) && defined(_MSC_VER)
+    ULONG guarantee = 0u;
+    CHECK(SetThreadStackGuarantee(&guarantee) != 0);
+    CHECK(guarantee >= 64u * 1024u);
+
+    for (int round = 0; round < 2; ++round) {
+        const FaultReport report = invoke_guarded(overflow_the_stack_small, nullptr);
+        CHECK(report.faulted);
+        CHECK(report.exception_code == 0xC00000FDu);
+    }
+#endif
+
+    NormalState post_overflow{7, 35};
+    const FaultReport ok_report = invoke_guarded(normal_callback, &post_overflow);
+    CHECK(!ok_report.faulted);
+    CHECK(post_overflow.counter == 42);
+    return true;
 }
 
 struct DivideArgs {
@@ -200,7 +272,7 @@ struct DivideArgs {
     volatile int result = 0;
 };
 
-VISE_TEST_NOINLINE void trigger_int_divide_by_zero(void* user)
+VISE_TEST_NOINLINE VISE_TEST_NO_UBSAN void trigger_int_divide_by_zero(void* user)
 {
     auto* args = static_cast<DivideArgs*>(user);
     const int lhs = args->numerator;
@@ -319,6 +391,8 @@ int main()
         return 1;
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
     if (!test_platform_hardware_fault_isolation())
+        return 1;
+    if (!test_stack_overflow_is_contained())
         return 1;
 #endif
 

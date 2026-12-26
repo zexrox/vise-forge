@@ -124,10 +124,20 @@ public:
             clean_zone = "Leonida";
         }
 
+        constexpr std::size_t kMaxNameLen = 80u;
         std::size_t slot = 1u;
         std::string candidate;
         for (;;) {
-            candidate = clean_zone + " #" + std::to_string(slot);
+            const std::string suffix = " #" + std::to_string(slot);
+            const std::size_t max_prefix = (suffix.size() < kMaxNameLen) ? (kMaxNameLen - suffix.size()) : 0u;
+            std::string prefix = clean_zone.substr(0u, std::min(clean_zone.size(), max_prefix));
+            while (!prefix.empty() && std::isspace(static_cast<unsigned char>(prefix.back()))) {
+                prefix.pop_back();
+            }
+            if (prefix.empty()) {
+                prefix = "Leonida";
+            }
+            candidate = prefix + suffix;
             const std::string cand_lower = saved_loc_detail::to_lower_ascii(candidate);
             const bool exists = std::any_of(
                 locations_.begin(), locations_.end(),
@@ -250,19 +260,19 @@ public:
             double dx = 0.0;
             double dy = 0.0;
             double dz = 0.0;
+            SavedLocation loc{};
             if (!menu_settings_detail::find_json_number(obj, "x", dx) ||
                 !menu_settings_detail::find_json_number(obj, "y", dy) ||
-                !menu_settings_detail::find_json_number(obj, "z", dz)) {
+                !menu_settings_detail::find_json_number(obj, "z", dz) ||
+                !menu_settings_detail::try_double_to_float(dx, loc.x) ||
+                !menu_settings_detail::try_double_to_float(dy, loc.y) ||
+                !menu_settings_detail::try_double_to_float(dz, loc.z)) {
                 continue;
             }
-            SavedLocation loc{};
-            loc.x = static_cast<float>(dx);
-            loc.y = static_cast<float>(dy);
-            loc.z = static_cast<float>(dz);
 
             double dhdg = 0.0;
             if (menu_settings_detail::find_json_number(obj, "heading_deg", dhdg)) {
-                loc.heading_deg = static_cast<float>(dhdg);
+                (void)menu_settings_detail::try_double_to_float(dhdg, loc.heading_deg);
             }
             (void)menu_settings_detail::find_json_string(obj, "name", loc.name);
             (void)menu_settings_detail::find_json_string(obj, "zone_name", loc.zone_name);

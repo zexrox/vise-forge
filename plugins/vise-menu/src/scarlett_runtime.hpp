@@ -3,6 +3,7 @@
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -10,12 +11,15 @@
 #include <vector>
 
 namespace vise_menu::scarlett {
-void suppress_addon_coronas(const std::vector<uint64_t>& models) noexcept;
 
-// Locates the mapped GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) image
-// in the current process address space by validating its PE64 signature, image
-// size (0x0B06D000), and COFF timestamp (0x6AF783D4). Returns 0 if not loaded.
+// Prefer Core's matched 1.0.2.1 image. Without a host base, search once per
+// session for an executable PE64 mapping with the expected timestamp and RVAs.
 [[nodiscard]] uintptr_t game_image_base() noexcept;
+
+// Seeds or clears the cached 1.0.2.1 image base from the ABI 1.2 host target_image
+// descriptor so runtime helpers never need to walk the process VAD tree repeatedly.
+void set_host_target_image(uintptr_t base, uint64_t image_size, uint32_t coff_timestamp) noexcept;
+void clear_host_target_image() noexcept;
 
 // Checks whether (game_image_base() + rva) lies in committed executable memory
 // belonging to the mapped game image.
@@ -35,6 +39,30 @@ enum class CashBucket : int {
     Stash  = 2,
     Count  = 3,
 };
+
+// Keep wallet totals well below BuckMe's overcap behavior. Bank and stash use the inventory ceiling.
+inline constexpr int64_t kSafeWalletBalance = 1'000'000;
+inline constexpr int64_t kMaxCashBalance = 999'999'999;
+
+struct CashAdjustment {
+    int64_t target;
+    int64_t native_delta;
+    bool limited;
+};
+
+[[nodiscard]] constexpr CashAdjustment plan_cash_adjustment(
+    CashBucket bucket, int64_t balance, int64_t amount, bool set_balance) noexcept {
+    const int64_t ceiling = bucket == CashBucket::Wallet ? kSafeWalletBalance : kMaxCashBalance;
+    const int64_t native_balance = std::clamp(balance, int64_t{0}, kMaxCashBalance);
+    if (set_balance) {
+        const int64_t target = std::clamp(amount, int64_t{0}, ceiling);
+        return {target, target - native_balance, target != amount};
+    }
+    const int64_t safe_balance = std::min(native_balance, ceiling);
+    const int64_t delta = std::clamp(amount, -safe_balance, ceiling - safe_balance);
+    const int64_t target = safe_balance + delta;
+    return {target, target - native_balance, delta != amount || safe_balance != balance};
+}
 
 [[nodiscard]] constexpr uint32_t cash_bucket_pathset_hash(CashBucket bucket) noexcept {
     switch (bucket) {
@@ -66,6 +94,36 @@ enum class CashBucket : int {
 [[nodiscard]] bool set_wallet_cash(int64_t new_amount, int64_t& out_actual) noexcept;
 [[nodiscard]] bool add_wallet_cash(int64_t delta, int64_t& out_actual) noexcept;
 
+// Spendable BuckMe bank deposit transaction (1.0.2.1 inventory transaction pipeline).
+// Mutating PATHSET_PLAYER_CURRENCY_BANK's item quantity directly desynchronizes the
+// BuckMe ledger and causes the game to refuse bank transactions until reload; booking
+// deposits through the game's slot-search + transaction commit keeps funds spendable,
+// withdrawable, and transferable to family savings.
+enum class BankCreditStatus : int {
+    Submitted = 0,
+    Unsupported,
+    NotReady,
+    InvalidAmount,
+    AccountFull,
+    Refused,
+    Faulted,
+};
+
+[[nodiscard]] constexpr const char* bank_credit_status_text(BankCreditStatus st) noexcept {
+    switch (st) {
+        case BankCreditStatus::Submitted:     return "BuckMe deposit submitted";
+        case BankCreditStatus::Unsupported:   return "BuckMe transaction unavailable on this build";
+        case BankCreditStatus::NotReady:      return "Bank inventory not ready";
+        case BankCreditStatus::InvalidAmount: return "Invalid BuckMe deposit amount";
+        case BankCreditStatus::AccountFull:   return "BuckMe account is full (limit grows with story)";
+        case BankCreditStatus::Refused:       return "Game refused BuckMe deposit";
+        case BankCreditStatus::Faulted:       return "BuckMe transaction faulted (disabled for session)";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] BankCreditStatus credit_bank_transaction(int64_t amount, int64_t& out_fits) noexcept;
+
 // ---------------------------------------------------------------------------
 // Vehicle Spawner & Pool Inspection (GTA VI 1.0.2.1 async Scarlett spawner)
 // ---------------------------------------------------------------------------
@@ -77,6 +135,17 @@ struct VehiclePoolSnapshot {
     uint32_t mask = 0;
     std::vector<uint32_t> states;
 };
+
+// Counts raw vehicle-pool walks (snapshot, spawned-vehicle diff, nearby scan).
+// Vehicle Cannon must not touch this. Tests reset it to catch a regression.
+[[nodiscard]] inline std::uint64_t& vehicle_pool_scan_count() noexcept {
+    static std::uint64_t count = 0u;
+    return count;
+}
+
+inline void note_vehicle_pool_scan() noexcept {
+    ++vehicle_pool_scan_count();
+}
 
 [[nodiscard]] bool vehicle_spawner_ready() noexcept;
 [[nodiscard]] bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept;
@@ -98,11 +167,15 @@ struct VehiclePoolSnapshot {
                                        vise::NativeHandle& out_vehicle) noexcept;
 
 // Finds the closest empty vehicle within max_distance meters of player_pos.
+// The raw pool can omit a Vehicle Forge add-on, so `tracked` (the last add-on
+// spawn, model `tracked_model`) is considered before the pool walk. Pass a
+// default handle and 0 to ignore it. The pool walk itself is unchanged.
 [[nodiscard]] bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                               vise::Vec3 player_pos,
                                               float max_distance,
                                               vise::NativeHandle& out_vehicle,
-                                vise::NativeHandle tracked, uint64_t tracked_model) noexcept;
+                                              vise::NativeHandle tracked = {},
+                                              uint64_t tracked_model = 0u) noexcept;
 
 // SEH-guarded walk of g_RawVehiclePool (0x0ABBE8C8) returning vehicles within max_distance
 // meters of center (excluding exclude_vehicle). Offline-safe (returns empty when image not mapped).
@@ -122,6 +195,19 @@ struct VehiclePoolSnapshot {
 // Unlocks doors (lock state = 1) and clears hotwire state flags on a vehicle.
 void unlock_and_clear_hotwire(const natives::Invoker& inv,
                               vise::NativeHandle vehicle) noexcept;
+
+// Probes TRACKER slot (native + CVehicleModComponent) and installed mod list, then strips
+// any detected tracker items, all 5 verified tracker tier hashes, and the TRACKER slot hash
+// via VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE (0xBAF45734DD937C4E).
+// Returns the count of distinct tracker hashes detected before removal (0 if none detected).
+int remove_vehicle_trackers(const natives::Invoker& inv,
+                            vise::NativeHandle vehicle,
+                            uint32_t* out_detected_hash = nullptr) noexcept;
+
+// Clears vehicle theft/wanted/alarm flags and marks the vehicle as player-owned using the
+// gentle 1.0.2.1 ownership & alarm natives (without disabling global law/crime response).
+void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
+                                         vise::NativeHandle vehicle) noexcept;
 
 // ---------------------------------------------------------------------------
 // Single-Weapon Inventory Acquisition (GTA VI 1.0.2.1 inventory transaction)
@@ -177,6 +263,30 @@ inline constexpr uint32_t kPersCharLucia = 0xD058819Fu; // joaat32("player_lucia
 // Returns false if the game image is not mapped or address is unreadable.
 [[nodiscard]] bool read_player_switch_in_progress(uint8_t& out_in_progress) noexcept;
 
+// Clears the protagonist relationship level lock byte directly on GTA VI 1.0.2.1.
+// Verifies the IS_PROTAGONIST_RELATIONSHIP_LEVEL_LOCKED inner accessor prologue
+// (0x045156F0), decodes the manager global RVA and flag offset, validates the
+// current byte is a boolean (0 or 1), and writes 0 under SEH.
+[[nodiscard]] bool unlock_protagonist_relationship_level() noexcept;
+
+// Own only the world timer pause requested by this menu. Trainer serializes
+// changes with its state mutex. No script dispatch is needed for either edge.
+class GamePause {
+public:
+    GamePause() = default;
+    GamePause(const GamePause&) = delete;
+    GamePause& operator=(const GamePause&) = delete;
+    ~GamePause() { (void)set(false); }
+
+    [[nodiscard]] bool active() const noexcept { return base_ != 0; }
+    [[nodiscard]] bool resume_pending() const noexcept { return resume_pending_; }
+    [[nodiscard]] bool set(bool paused) noexcept;
+
+private:
+    uintptr_t base_ = 0;
+    bool resume_pending_ = false;
+};
+
 // ---------------------------------------------------------------------------
 // Clock Pause Safety Wrapper (GTA VI 1.0.2.1 CLOCK::PAUSE_CLOCK guard)
 // CLOCK::PAUSE_CLOCK (0x03CD53C0 -> 0x03CE0480 -> 0x029974E0) acquires the
@@ -209,6 +319,41 @@ enum class ClockPauseRoute : uint8_t {
 [[nodiscard]] bool set_clock_paused_safe(const natives::Invoker& inv, bool paused) noexcept;
 
 // ---------------------------------------------------------------------------
+// Ped Script Lock Table Direct Unlock (GTA VI 1.0.2.1 CPed lock component)
+// On 1.0.2.1, FREEZE_ENTITY_POSITION (kind 0) and SET_ENTITY_COLLISION (kind 2)
+// on CPeds insert per-script-thread tokens (tid, 0x48391B87) into a SwissTable
+// at (0x051CCAF0(cped) + 0x10). Calling the native unlock from a different
+// script thread (or when tid == 0 vs non-zero) misses the key and leaves the
+// ped frozen or collision-disabled permanently. Calling LockTable::Remove
+// (0x019D0A70) directly with the exact packed key removes the entry safely
+// under the game's internal mutex regardless of current script thread.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kPedScriptLockSourceHash = 0x48391B87u;
+
+enum class PedLockKind : int32_t {
+    Freeze = 0,
+    Collision = 2,
+};
+
+[[nodiscard]] constexpr uint64_t pack_ped_lock_key(
+    uint32_t thread_id,
+    uint32_t source_hash = kPedScriptLockSourceHash) noexcept {
+    return (static_cast<uint64_t>(source_hash) << 32u) | static_cast<uint64_t>(thread_id);
+}
+
+// Removes script-sourced locks (source_hash = 0x48391B87) for `kind` on `ped`:
+// always tries `owner_tid` (if `has_owner_tid`), `cur_tid`, and `0`, and when
+// `drain_all_script_locks` is true also scans the bucket read-only under SEH
+// and removes every remaining (tid, 0x48391B87) entry via LockTable::Remove.
+// Returns true when the 1.0.2.1 ped lock table was resolved and processed.
+[[nodiscard]] bool clear_ped_script_lock(vise::NativeHandle ped,
+                                         PedLockKind kind,
+                                         bool has_owner_tid,
+                                         int32_t owner_tid,
+                                         int32_t cur_tid,
+                                         bool drain_all_script_locks = true) noexcept;
+
+// ---------------------------------------------------------------------------
 // Vehicle Mod Parts (GTA VI 1.0.2.1 binary-verified slot & item JOAAT32 hashes)
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kNitrousCategoryHash = 0xCF237743u; // joaat32("BOOST")
@@ -219,6 +364,23 @@ inline constexpr uint32_t kTrackerTier2Hash    = 0x3A402C7Eu; // binary-verified
 inline constexpr uint32_t kAdvancedTrackerHash = 0xBCD8A25Fu; // joaat32("ADVANCED_TRACKER")
 inline constexpr uint32_t kTrackerTier4Hash    = 0x2147F71Cu; // binary-verified TRACKER tier 4
 inline constexpr uint32_t kMilitaryTrackerHash = 0x6CFDDD3Eu; // joaat32("MILITARY_TRACKER")
+
+inline constexpr std::array<uint32_t, 5> kTrackerModHashes = {
+    kBasicTrackerHash,
+    kTrackerTier2Hash,
+    kAdvancedTrackerHash,
+    kTrackerTier4Hash,
+    kMilitaryTrackerHash,
+};
+
+[[nodiscard]] constexpr bool is_tracker_mod_hash(uint32_t hash) noexcept {
+    for (const uint32_t tracker : kTrackerModHashes) {
+        if (hash == tracker) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct VerifiedModPart {
     uint32_t hash;
@@ -250,6 +412,10 @@ inline constexpr std::array<VerifiedModPart, 6> kVerifiedModParts = {{
                                          uint32_t category_hash,
                                          uint32_t& out_part_hash) noexcept;
 
+[[nodiscard]] bool read_vehicle_mods(vise::NativeHandle vehicle, std::vector<uint32_t>& installed,
+                                    uint32_t& plate_style);
+[[nodiscard]] std::vector<uint32_t> read_vehicle_light_groups();
+
 // ---------------------------------------------------------------------------
 // Verified 1.0.2.1 Vehicle Paints, Window Tints & Cosmetic Trait Catalogs
 // ---------------------------------------------------------------------------
@@ -274,7 +440,7 @@ struct VehiclePaintPreset {
     uint8_t secondary_b;
 };
 
-inline constexpr std::array<VehiclePaintPreset, 8> kVehiclePaintPresets = {{
+inline constexpr std::array<VehiclePaintPreset, 13> kVehiclePaintPresets = {{
     {"Vice Sunset",      "Leonida magenta-pink primary with warm sunset orange accent.", 255, 62, 142, 255, 158, 44},
     {"Midnight Chrome",  "Deep midnight steel primary with crisp silver-chrome accent.", 26, 34, 51, 200, 214, 232},
     {"Matte Stealth",    "Low-sheen charcoal primary with dark graphite secondary.",     22, 24, 29, 36, 40, 48},
@@ -283,6 +449,11 @@ inline constexpr std::array<VehiclePaintPreset, 8> kVehiclePaintPresets = {{
     {"Classic Red",      "Iconic Rosso Corsa red primary with jet black secondary.",     200, 29, 37, 30, 30, 36},
     {"Leonida Emerald",  "Rich tropical emerald primary with champagne gold accent.",    20, 138, 82, 212, 175, 55},
     {"Sunset Gold",      "Metallic gold primary with deep espresso-bronze secondary.",   230, 168, 23, 32, 26, 20},
+    {"Matte Black",      "Black body and charcoal accent, matched to available shop paints.", 12, 12, 13, 30, 30, 31},
+    {"Candy Red",        "Deep cherry red with a brighter red accent.", 154, 9, 29, 224, 29, 58},
+    {"Vice Pink",        "Hot pink body with a pastel pink accent.", 255, 35, 136, 255, 149, 207},
+    {"Gold Chrome",      "Bright gold body with a warm silver accent.", 220, 178, 69, 220, 208, 168},
+    {"White Pearl",      "Warm white body with a cool pearl accent.", 244, 240, 233, 220, 231, 245},
 }};
 
 struct PaintModItem {
@@ -302,9 +473,13 @@ struct PaintModItem {
                                                uint32_t preferred_slot_hash,
                                                uint32_t& out_mod_item_hash) noexcept;
 
-// SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for trait 0x03
+// SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for body
 // paint items and resolving their RGB via VEHICLE::_GET_PURCHASABLE_PAINT_RGB (0xCC9674C536710C5C).
 [[nodiscard]] std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv) noexcept;
+// Script-thread fallback using the vehicle's fitted mod kit and the native paint RGB lookup.
+[[nodiscard]] std::vector<PaintModItem> enumerate_vehicle_paint_items(
+    const natives::Invoker& inv, vise::NativeHandle vehicle) noexcept;
+
 
 // SEH-guarded runtime enumerator walking g_ModItemCatalog (0x0AB83EB8) for any CModItemInfo
 // carrying `trait_id` (e.g. kTraitWindowTint = 0x86, kTraitPlateStyle = 0x49).
@@ -441,14 +616,75 @@ struct AsyncEntityTask {
     uint32_t strong_handle = 0u;
     int32_t tls_slot = -1;
     int32_t frames_polled = 0;
-    int32_t max_frames = 300;
+    int32_t max_frames = 300; // Zero keeps polling until the task completes.
     int32_t submit_retries = 0;
 };
+
+// True while holder[4] is still pinned. Do not clear, assign, or pin over it.
+[[nodiscard]] inline bool async_entity_task_pinned(const AsyncEntityTask& task) noexcept {
+    return task.active && task.strong_handle != 0u;
+}
 
 [[nodiscard]] bool async_task_spawner_ready() noexcept;
 [[nodiscard]] int32_t current_game_tls_slot() noexcept;
 [[nodiscard]] uint32_t find_script_task_token(uint64_t type_hash) noexcept;
 [[nodiscard]] bool is_transient_task_token_reason(std::string_view reason) noexcept;
+
+[[nodiscard]] inline vise::NativeCall make_vehicle_create_task_call(uint64_t model,
+                                                                     vise::Vec3 pos,
+                                                                     float heading_rad,
+                                                                     uint32_t token) noexcept {
+    vise::NativeCall call{};
+    call.push_u64(model);
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_u64(0xFFFFFFFF00000000ull); // region -1.
+    call.push_vec3(pos);
+    call.push_f32(heading_rad);
+    call.push_u64(0x10100u);
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_u64(0xBF80000000000000ull);
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_u64(token);
+    return call;
+}
+
+[[nodiscard]] bool submit_vehicle_create_task(const natives::Invoker& inv,
+                                              uint64_t model,
+                                              vise::Vec3 pos,
+                                              float heading_rad,
+                                              AsyncEntityTask& out_task,
+                                              std::string* out_reason = nullptr) noexcept;
+
+// WEAPON::_CREATE_WEAPON_OBJECT_ASYNC copies a 0x90-byte setup block, then
+// reads the cancellation token and script result type from cells 18 and 19.
+[[nodiscard]] inline vise::NativeCall make_weapon_object_task_call(uint32_t key, vise::Vec3 pos,
+                                                                   float heading_rad,
+                                                                   uint32_t token) noexcept {
+    vise::NativeCall call{};
+    call.push_handle({});             // No owning ped or inventory transaction.
+    call.push_u32(key);                // +0x10 weapon key, +0x14 item-spec key (zero).
+    for (int i = 3; i < 8; ++i) {
+        call.push_u64(0u);
+    }
+    call.push_vec3(pos);               // +0x40
+    call.push_vec3({0.0f, 0.0f, heading_rad}); // +0x50
+    call.push_i32(2);                  // +0x60 rotation order.
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_bool(true);              // +0x78 enables standalone object creation.
+    call.push_u64(0u);
+    call.push_u64(0u);
+    call.push_u64(0u);                 // No script cancellation token.
+    call.push_u32(token);
+    return call;
+}
+
+[[nodiscard]] bool submit_weapon_object_task(const natives::Invoker& inv, uint32_t key,
+                                              vise::Vec3 pos, float heading_rad,
+                                              AsyncEntityTask& out_task) noexcept;
 
 // Submits PED::_CREATE_PED_OUTFIT_VARIANT (0x84FAC91ED5FE7B56, 14 cells) with the active script
 // program's kPedTaskTypeHash token and pins the returned task handle. Never blocks.
@@ -498,12 +734,20 @@ enum class GiveItemFit : uint64_t {
 
 // Non-blocking per-tick poller for an active AsyncEntityTask.
 // Returns:
-//   0  -> still running (call again next tick)
+//   0  -> still running, including a saturated task whose pin is still live
 //   1  -> finished cleanly (task unpinned; out_handle populated for entity tasks)
-//  -1  -> failed, refused (out_refused = true), or timed out (timed-out running tasks stay pinned to avoid heap corruption)
+//  -1  -> failed or refused after unpin (out_refused = true when the task reached a terminal error)
+// A running task is never deactivated and its holder is never cleared until status >= 5 and unpin succeeds.
 [[nodiscard]] int poll_async_entity_task(AsyncEntityTask& task,
                                          vise::NativeHandle& out_handle,
                                          bool& out_refused) noexcept;
+
+// Moves a still-pinned task into a process-lifetime drain so its holder is not reused or freed.
+// Unpinned tasks are cleared. Returns false only when the drain is full and the pin must stay put.
+[[nodiscard]] bool retire_async_entity_task(AsyncEntityTask& task) noexcept;
+
+// Polls retired tasks. Deletes an entity that resolves after cancel or timeout.
+void poll_retired_async_tasks(const natives::Invoker& inv) noexcept;
 
 // ---------------------------------------------------------------------------
 // Story Character Inventory Wardrobe (Jason / Lucia)
@@ -596,6 +840,13 @@ struct OutfitSlotStripResult {
                                                          vise::NativeHandle ped,
                                                          uint32_t menu_tag_hash) noexcept;
 
+// Reads the live outfit item hashes currently worn by `ped` from g_OutfitCollectionPool
+// via COPY_PED_OUTFIT_TO_COLLECTION without mutating the ped. Returns false offline or if
+// the collection pool cannot be inspected.
+[[nodiscard]] bool read_live_ped_outfit_items(const natives::Invoker& inv,
+                                              vise::NativeHandle ped,
+                                              std::vector<uint32_t>& out_items);
+
 // Clears PERSCHAR / preset outfit overrides for a story protagonist so live wardrobe
 // changes are not overwritten by story mission outfits.
 [[nodiscard]] bool clear_story_outfit_overrides(const natives::Invoker& inv,
@@ -619,7 +870,8 @@ struct OutfitSlotStripResult {
                                         vise::NativeHandle ped,
                                         const uint32_t* item_hashes,
                                         size_t count,
-                                        std::string* out_reason = nullptr) noexcept;
+                                        std::string* out_reason = nullptr,
+                                        uint32_t* out_last_fill_rc = nullptr) noexcept;
 
 // Equips or unequips a wardrobe item by hash for the character represented by `state`.
 // - equip_on == true & owned  -> unequips worn items in the same catalog category, equips item immediately.
@@ -682,6 +934,9 @@ struct PedPoolSnapshot {
 // ---------------------------------------------------------------------------
 [[nodiscard]] bool firstperson_native_supported(std::string* out_why = nullptr) noexcept;
 void firstperson_native_tick(bool want_on, bool paused, double now_seconds) noexcept;
+// True while an off-tick still has a hook, an applied mode, or a restore to finish.
+// A leftover component pointer is not work.
+[[nodiscard]] bool firstperson_native_busy() noexcept;
 void firstperson_native_shutdown() noexcept;
 [[nodiscard]] int firstperson_native_mode() noexcept;
 [[nodiscard]] const char* firstperson_native_status(bool want_on,
