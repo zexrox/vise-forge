@@ -107,7 +107,11 @@ bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile
     if (image_base > std::numeric_limits<std::uintptr_t>::max() - hook.rva)
         return false;
 
-    const auto target_addr = reinterpret_cast<LPCVOID>(image_base + hook.rva);
+    const std::uintptr_t target_uptr = image_base + hook.rva;
+    if (hook.prologue.size() > std::numeric_limits<std::uintptr_t>::max() - target_uptr)
+        return false;
+
+    const auto target_addr = reinterpret_cast<LPCVOID>(target_uptr);
     MEMORY_BASIC_INFORMATION code_mbi{};
     if (VirtualQuery(target_addr, &code_mbi, sizeof(code_mbi)) != sizeof(code_mbi))
         return false;
@@ -118,6 +122,31 @@ bool verify_mapped_code_region(std::uintptr_t image_base, const Profile& profile
 }
 
 } // namespace
+
+std::optional<MappedImageMatch> match_mapped_pe_for_profile(
+    const void* base, uint64_t size, const Profile& profile) noexcept
+{
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (!base || size < pe_header_scan_bytes || size != profile.pe_image_size ||
+        size > std::numeric_limits<std::uintptr_t>::max() - address)
+        return std::nullopt;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(base, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT || !is_readable_protection(mbi.Protect))
+        return std::nullopt;
+    const auto region_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+    if (address < region_base || address - region_base > mbi.RegionSize ||
+        mbi.RegionSize - (address - region_base) < pe_header_scan_bytes)
+        return std::nullopt;
+    std::array<std::byte, pe_header_scan_bytes> header{};
+    if (!try_copy_pe_header_bytes(base, header.size(), header.data()))
+        return std::nullopt;
+    const auto pe = inspect_pe_header(header);
+    if (!pe || pe->machine != IMAGE_FILE_MACHINE_AMD64 || pe->image_size != size ||
+        pe->coff_timestamp != profile.coff_timestamp || !verify_mapped_code_region(address, profile))
+        return std::nullopt;
+    return MappedImageMatch{address, *pe};
+}
 
 std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profile) noexcept
 {
@@ -166,6 +195,12 @@ std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profil
 #else
 
 namespace vise::core {
+
+std::optional<MappedImageMatch> match_mapped_pe_for_profile(
+    const void*, uint64_t, const Profile&) noexcept
+{
+    return std::nullopt;
+}
 
 std::optional<MappedImageMatch> find_mapped_pe_for_profile(const Profile& profile) noexcept
 {

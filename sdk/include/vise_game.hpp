@@ -93,7 +93,24 @@
  *    GUIDs, thread iterator & async script requests), vise::game::PersChar
  *    (16B scrGuid persistent characters, JOAAT32 persChar/outfit hashes vs
  *    MM3-64 model hashes, sync/async force-spawn), and vise::game::PropSet
- *    (32-bit JOAAT32 streaming, 0..7 vehicle slot bounds, ItemSet queries).
+ *    (32-bit JOAAT32 streaming, 0..7 vehicle slot bounds, ItemSet queries),
+ *    plus Wave 11 binary-verified vise::game::AnimScene (8B managed scene
+ *    handles, 16B Entity/Ped handles, JOAAT32 hashes, omitting the GC-guarded
+ *    scrString registration trap), vise::game::Hud (1D/2D blip scale, radar
+ *    zoom, 16B packed Vec3 world-to-screen projection, JOAAT32 RGBA lookup,
+ *    UI state/colour), and vise::game::PostFx (timecycle index & [0,1]
+ *    atmosphere params, AnimPostFX tag/stackhash/preload/release, strength,
+ *    packed 8B vec2 transition params, potency, 16B Vec3 position, volume &
+ *    16B Entity target binding, and update suspension), plus Wave 12
+ *    binary-verified vise::game::AudioScene (JOAAT32 ambient zones, audio mix
+ *    scenes, script audio mode, scripted conversation state, street police
+ *    dispatch reports & radio override query, omitting the misnamed upstream
+ *    BG-script context trap), vise::game::Telemetry (live custom telemetry
+ *    events, game mode/chapter tracking, context script flags, flag bits,
+ *    skipped-cell +0x00 fast-travel wrapper & unique IDs), and
+ *    vise::game::Ragdoll (1.0.2.1 RagdollParams struct-pointer ABI replacing
+ *    removed SET_PED_TO_RAGDOLL, 21-bit blocking flags, collision/disable/LOD
+ *    toggles, 16B Vec3 bone scaling, ragdoll timer & corpse friction).
  */
 
 #include "vise.hpp"
@@ -197,6 +214,15 @@ inline constexpr bool kAlwaysFalse = false;
     if (v > hi)
         return hi;
     return v;
+}
+
+/* Packs two 32-bit floats into a single 8-byte script cell (low 32 bits = lo,
+ * high 32 bits = hi), matching RAGE9 vec2_packed_8B parameters (vmovsd + vshufps). */
+[[nodiscard]] constexpr uint64_t pack_f32_pair(float lo, float hi) noexcept
+{
+    const auto lo_bits = std::bit_cast<uint32_t>(lo);
+    const auto hi_bits = std::bit_cast<uint32_t>(hi);
+    return static_cast<uint64_t>(lo_bits) | (static_cast<uint64_t>(hi_bits) << 32u);
 }
 
 } /* namespace detail */
@@ -5649,6 +5675,558 @@ public:
     {
         if (!propset.valid() || item_set_id < 0) return 0;
         return inv_.call<int32_t>(vise::natives::PROPSET::_GET_ENTITIES_FROM_PROP_SET, propset, item_set_id, filter_mask, p3, p4);
+    }
+
+private:
+    NativeInvoker inv_{};
+};
+
+
+/* Binary-verified GTA VI 1.0.2.1 AnimScene / Cutscene Subsystem (`ANIMSCENE::`).
+ * Replaces GTA V `CUTSCENE::`. `CREATE_ANIM_SCENE`, `TAKE_OWNERSHIP_OF_ANIM_SCENE`,
+ * and `_FIND_SCENE_FOR_ENTITY` return 8-byte managed handles (`uint64_t`, 0 if none).
+ * `Entity` and `Ped` parameters are 16-byte `vise::NativeHandle` (`scrGuid`).
+ * `ANIMSCENE::_REGISTER_ANIM_SCENE_BY_NAME` (`0x5856A33AB305C4EB`) is intentionally
+ * omitted because cell `+0x08` requires a GC-guarded managed `scrString` object
+ * rather than a raw C string. */
+class AnimScene {
+public:
+    AnimScene() noexcept = default;
+    explicit AnimScene(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit AnimScene(vise::Host host) noexcept : inv_(host) {}
+    explicit AnimScene(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    [[nodiscard]] bool is_cutscene_playing() const noexcept
+    { return inv_.call<bool>(vise::natives::ANIMSCENE::_IS_CUTSCENE_PLAYING); }
+
+    /* ANIMSCENE::CREATE_ANIM_SCENE (0x6E60C14FB1196778, 5 cells -> u64 managed handle). */
+    [[nodiscard]] uint64_t create(uint32_t anim_scene_hash, uint64_t flags_or_playback_list = 0u,
+                                  uint32_t p2 = 0u, bool hold_last_frame = false, bool looped = false) const noexcept
+    {
+        if (anim_scene_hash == 0u) return 0u;
+        return inv_.call<uint64_t>(vise::natives::ANIMSCENE::CREATE_ANIM_SCENE,
+                                   anim_scene_hash, flags_or_playback_list, p2, hold_last_frame, looped);
+    }
+    [[nodiscard]] uint64_t create(std::string_view anim_scene_name, uint64_t flags_or_playback_list = 0u,
+                                  uint32_t p2 = 0u, bool hold_last_frame = false, bool looped = false) const noexcept
+    { return create(joaat32(anim_scene_name), flags_or_playback_list, p2, hold_last_frame, looped); }
+
+    [[nodiscard]] bool can_create(uint32_t anim_scene_hash) const noexcept
+    { return anim_scene_hash != 0u && inv_.call<bool>(vise::natives::ANIMSCENE::_CAN_CREATE_ANIM_SCENE, anim_scene_hash); }
+    [[nodiscard]] bool can_create(std::string_view anim_scene_name) const noexcept
+    { return can_create(joaat32(anim_scene_name)); }
+
+    /* ANIMSCENE::IS_ENTITY_PLAYING_ANIM_SCENE (0x44F20B4EC549384F, 5 cells: Entity_16B + u32 + 16B guid). */
+    [[nodiscard]] bool is_entity_playing(vise::NativeHandle entity, uint32_t p1 = 0u,
+                                         vise::NativeHandle scene_or_guid = {}) const noexcept
+    {
+        if (!entity.valid()) return false;
+        return inv_.call<bool>(vise::natives::ANIMSCENE::IS_ENTITY_PLAYING_ANIM_SCENE, entity, p1, scene_or_guid);
+    }
+
+    [[nodiscard]] uint64_t take_ownership(uint32_t anim_scene_id) const noexcept
+    { return anim_scene_id != 0u ? inv_.call<uint64_t>(vise::natives::ANIMSCENE::TAKE_OWNERSHIP_OF_ANIM_SCENE, anim_scene_id) : 0u; }
+
+    [[nodiscard]] uint64_t find_scene_for_entity(vise::NativeHandle entity) const noexcept
+    { return entity.valid() ? inv_.call<uint64_t>(vise::natives::ANIMSCENE::_FIND_SCENE_FOR_ENTITY, entity) : 0u; }
+
+    [[nodiscard]] bool is_registered(uint32_t anim_scene_name_hash) const noexcept
+    { return anim_scene_name_hash != 0u && inv_.call<bool>(vise::natives::ANIMSCENE::_IS_ANIM_SCENE_REGISTERED, anim_scene_name_hash); }
+    [[nodiscard]] bool is_registered(std::string_view anim_scene_name) const noexcept
+    { return is_registered(joaat32(anim_scene_name)); }
+
+    /* ANIMSCENE::_SET_BREAKOUT_ARCHETYPE (0x9AA2150E664D5D1C, 3 cells: Ped_16B + u32 JOAAT32 -> i32). */
+    [[nodiscard]] int32_t set_breakout_archetype(vise::NativeHandle ped, uint32_t archetype_hash) const noexcept
+    {
+        if (!ped.valid() || archetype_hash == 0u) return 0;
+        return inv_.call<int32_t>(vise::natives::ANIMSCENE::_SET_BREAKOUT_ARCHETYPE, ped, archetype_hash);
+    }
+    [[nodiscard]] int32_t set_breakout_archetype(vise::NativeHandle ped, std::string_view archetype_name) const noexcept
+    { return set_breakout_archetype(ped, joaat32(archetype_name)); }
+
+private:
+    NativeInvoker inv_{};
+};
+
+/* Projected normalized HUD screen coordinates from `HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION`. */
+struct HudScreenPos {
+    float x = 0.0f;
+    float y = 0.0f;
+    int32_t status = -1;
+};
+
+/* Unpacked RGBA channels returned by `HUD::_GET_COLOR_FROM_NAME`. */
+struct HudColorRgba {
+    int32_t r = 0;
+    int32_t g = 0;
+    int32_t b = 0;
+    int32_t a = 0;
+};
+
+/* Binary-verified GTA VI 1.0.2.1 HUD, Radar & Projection Subsystem (`HUD::`).
+ * `GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION` packs `worldPos` as a 16-byte
+ * `vise::Vec3` (cells +0x00..+0x0F) followed by float out-pointers. Color names
+ * use 32-bit JOAAT32 hashes. */
+class Hud {
+public:
+    Hud() noexcept = default;
+    explicit Hud(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit Hud(vise::Host host) noexcept : inv_(host) {}
+    explicit Hud(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    /* Blip scaling (positive 4B blip handle and positive finite scale factors). */
+    [[nodiscard]] bool set_blip_scale(int32_t blip_handle, float scale) const noexcept
+    {
+        if (blip_handle <= 0 || !std::isfinite(scale) || scale <= 0.0f) return false;
+        return inv_.call<bool>(vise::natives::HUD::SET_BLIP_SCALE, blip_handle, scale);
+    }
+
+    [[nodiscard]] bool set_blip_scale_2d(int32_t blip_handle, float scale_x, float scale_y) const noexcept
+    {
+        if (blip_handle <= 0 || !std::isfinite(scale_x) || !std::isfinite(scale_y) ||
+            scale_x <= 0.0f || scale_y <= 0.0f)
+            return false;
+        return inv_.call<bool>(vise::natives::HUD::SET_BLIP_SCALE_2D, blip_handle, scale_x, scale_y);
+    }
+
+    /* Radar zoom controls. */
+    bool set_radar_zoom(int32_t zoom_level) const noexcept
+    { return zoom_level >= 0 && inv_.invoke_void(vise::natives::HUD::SET_RADAR_ZOOM, zoom_level); }
+
+    bool set_radar_zoom_to_distance(float distance) const noexcept
+    { return (std::isfinite(distance) && distance >= 0.0f) && inv_.invoke_void(vise::natives::HUD::SET_RADAR_ZOOM_TO_DISTANCE, distance); }
+
+    /* HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION (0x710EF4BD4C637E9D, 4 cells -> i32 status). */
+    [[nodiscard]] std::optional<HudScreenPos> screen_position_from_world(vise::Vec3 world_pos) const noexcept
+    {
+        if (!is_finite(world_pos)) return std::nullopt;
+        float sx = 0.0f;
+        float sy = 0.0f;
+        const auto status = inv_.try_call<int32_t>(
+            vise::natives::HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION,
+            world_pos, &sx, &sy);
+        if (!status.has_value()) return std::nullopt;
+        return HudScreenPos{sx, sy, *status};
+    }
+
+    /* HUD::_GET_COLOR_FROM_NAME (0x05064E36467E22D2, 5 cells: JOAAT32 + 4 i32* out-params). */
+    [[nodiscard]] std::optional<HudColorRgba> color_from_name(uint32_t color_hash) const noexcept
+    {
+        if (color_hash == 0u) return std::nullopt;
+        int32_t r = 0;
+        int32_t g = 0;
+        int32_t b = 0;
+        int32_t a = 0;
+        if (!inv_.invoke_void(vise::natives::HUD::_GET_COLOR_FROM_NAME, color_hash, &r, &g, &b, &a))
+            return std::nullopt;
+        return HudColorRgba{r, g, b, a};
+    }
+    [[nodiscard]] std::optional<HudColorRgba> color_from_name(std::string_view color_name) const noexcept
+    { return color_from_name(joaat32(color_name)); }
+
+    /* UI state & colour overrides (direct writes into g_uiStateMgr). */
+    bool set_ui_state(int32_t state) const noexcept
+    { return state >= 0 && inv_.invoke_void(vise::natives::HUD::_SET_UI_STATE, state); }
+
+    bool set_ui_state_colour(uint32_t color_hash) const noexcept
+    { return color_hash != 0u && inv_.invoke_void(vise::natives::HUD::_SET_UI_STATE_COLOUR, color_hash); }
+    bool set_ui_state_colour(std::string_view color_name) const noexcept
+    { return set_ui_state_colour(joaat32(color_name)); }
+
+private:
+    NativeInvoker inv_{};
+};
+
+/* Binary-verified GTA VI 1.0.2.1 Timecycle & AnimPostFX Subsystem (`GRAPHICS::`).
+ * Complements `Graphics` with advanced AnimPostFX stack lifecycle, strength/potency,
+ * packed 8-byte vec2 transition curves, 16-byte packed world position & entity target
+ * binding, volume attachment, update suspension, and atmosphere timecycle parameters. */
+class PostFx {
+public:
+    PostFx() noexcept = default;
+    explicit PostFx(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit PostFx(vise::Host host) noexcept : inv_(host) {}
+    explicit PostFx(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    /* Timecycle queries & atmosphere parameter override (value clamped to [0.0, 1.0]). */
+    [[nodiscard]] int32_t timecycle_modifier_index() const noexcept
+    {
+        const auto idx = inv_.try_call<int32_t>(vise::natives::GRAPHICS::GET_TIMECYCLE_MODIFIER_INDEX);
+        return idx.has_value() ? *idx : -1;
+    }
+
+    bool set_atmosphere_timecycle_param(uint32_t modifier_hash, int32_t param_index, float value) const noexcept
+    {
+        if (modifier_hash == 0u || param_index < 0 || !std::isfinite(value)) return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_SET_ATMOSPHERE_TIMECYCLE_PARAM,
+                                modifier_hash, param_index, detail::clamp_f32(value, 0.0f, 1.0f));
+    }
+    bool set_atmosphere_timecycle_param(std::string_view modifier_name, int32_t param_index, float value) const noexcept
+    { return set_atmosphere_timecycle_param(joaat32(modifier_name), param_index, value); }
+
+    /* AnimPostFX stack lookup, preloading, release & tag stop (JOAAT32 hashes). */
+    bool stop_all_by_tag(uint32_t tag_hash) const noexcept
+    { return tag_hash != 0u && inv_.invoke_void(vise::natives::GRAPHICS::_STOP_ALL_ANIMPOSTFX_BY_TAG, tag_hash); }
+    bool stop_all_by_tag(std::string_view tag_name) const noexcept
+    { return stop_all_by_tag(joaat32(tag_name)); }
+
+    [[nodiscard]] uint32_t get_stack_hash(uint32_t effect_name_hash) const noexcept
+    { return effect_name_hash != 0u ? inv_.call<uint32_t>(vise::natives::GRAPHICS::_ANIMPOSTFX_GET_STACKHASH, effect_name_hash) : 0u; }
+    [[nodiscard]] uint32_t get_stack_hash(std::string_view effect_name) const noexcept
+    { return get_stack_hash(joaat32(effect_name)); }
+
+    bool preload(uint32_t stack_hash) const noexcept
+    { return stack_hash != 0u && inv_.invoke_void(vise::natives::GRAPHICS::_PRELOAD_POSTFX, stack_hash); }
+    bool preload(std::string_view stack_name) const noexcept
+    { return preload(joaat32(stack_name)); }
+
+    [[nodiscard]] bool is_preloading(uint32_t stack_hash) const noexcept
+    { return stack_hash != 0u && inv_.call<bool>(vise::natives::GRAPHICS::ANIMPOSTFX_IS_PRELOADING_BY_STACKHASH, stack_hash); }
+    [[nodiscard]] bool is_preloading(std::string_view stack_name) const noexcept
+    { return is_preloading(joaat32(stack_name)); }
+
+    bool release(uint32_t stack_hash) const noexcept
+    { return stack_hash != 0u && inv_.invoke_void(vise::natives::GRAPHICS::_RELEASE_ANIMPOSTFX_STACKHASH, stack_hash); }
+    bool release(std::string_view stack_name) const noexcept
+    { return release(joaat32(stack_name)); }
+
+    /* Active stack tuning: strength, packed 8B vec2 transitions, and user potency. */
+    bool set_strength(uint32_t stack_hash, float strength) const noexcept
+    {
+        if (stack_hash == 0u || !std::isfinite(strength)) return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_SET_ANIMPOSTFX_STRENGTH, stack_hash, strength);
+    }
+    bool set_strength(std::string_view stack_name, float strength) const noexcept
+    { return set_strength(joaat32(stack_name), strength); }
+
+    /* GRAPHICS::_SET_ANIMPOSTFX_TRANSITION_PARAMS (0x51E810D95B44FFF6, 4 cells:
+     * u32 stackHash + vec2_packed_8B inParams + vec2_packed_8B outParams + f32 durationOrBlend). */
+    bool set_transition_params(uint32_t stack_hash, float in_x, float in_y,
+                               float out_x, float out_y, float duration_or_blend) const noexcept
+    {
+        if (stack_hash == 0u || !std::isfinite(in_x) || !std::isfinite(in_y) ||
+            !std::isfinite(out_x) || !std::isfinite(out_y) ||
+            !std::isfinite(duration_or_blend) || duration_or_blend < 0.0f)
+            return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_SET_ANIMPOSTFX_TRANSITION_PARAMS,
+                                stack_hash,
+                                detail::pack_f32_pair(in_x, in_y),
+                                detail::pack_f32_pair(out_x, out_y),
+                                duration_or_blend);
+    }
+    bool set_transition_params(std::string_view stack_name, float in_x, float in_y,
+                               float out_x, float out_y, float duration_or_blend) const noexcept
+    { return set_transition_params(joaat32(stack_name), in_x, in_y, out_x, out_y, duration_or_blend); }
+
+    bool set_user_potency(uint32_t stack_hash, int32_t slot_or_mode, float potency) const noexcept
+    {
+        if (stack_hash == 0u || slot_or_mode < 0 || !std::isfinite(potency)) return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_SET_ANIMPOSTFX_USER_POTENCY,
+                                stack_hash, slot_or_mode, potency);
+    }
+    bool set_user_potency(std::string_view stack_name, int32_t slot_or_mode, float potency) const noexcept
+    { return set_user_potency(joaat32(stack_name), slot_or_mode, potency); }
+
+    /* Spatial & entity bindings (16B packed Vec3 / 16B Entity handle) and update suspension. */
+    bool set_position(uint32_t stack_hash, vise::Vec3 world_pos, float radius,
+                      bool flag0 = false, bool flag1 = false,
+                      bool flag2 = false, bool flag3 = false) const noexcept
+    {
+        if (stack_hash == 0u || !is_finite(world_pos) || !std::isfinite(radius) || radius < 0.0f)
+            return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_SET_ANIMPOSTFX_POSITION,
+                                stack_hash, world_pos, radius, flag0, flag1, flag2, flag3);
+    }
+    bool set_position(std::string_view stack_name, vise::Vec3 world_pos, float radius,
+                      bool flag0 = false, bool flag1 = false,
+                      bool flag2 = false, bool flag3 = false) const noexcept
+    { return set_position(joaat32(stack_name), world_pos, radius, flag0, flag1, flag2, flag3); }
+
+    bool attach_volume(uint32_t stack_hash, int32_t volume_handle, int32_t mode = 0) const noexcept
+    {
+        if (stack_hash == 0u || volume_handle <= 0 || mode < 0) return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_SET_ANIMPOSTFX_ATTACH_VOLUME,
+                                stack_hash, volume_handle, mode);
+    }
+    bool attach_volume(std::string_view stack_name, int32_t volume_handle, int32_t mode = 0) const noexcept
+    { return attach_volume(joaat32(stack_name), volume_handle, mode); }
+
+    bool set_target_entity(uint32_t stack_hash, vise::NativeHandle entity) const noexcept
+    {
+        if (stack_hash == 0u || !entity.valid()) return false;
+        return inv_.invoke_void(vise::natives::GRAPHICS::_ANIMPOSTFX_SET_TARGET_ENTITY, stack_hash, entity);
+    }
+    bool set_target_entity(std::string_view stack_name, vise::NativeHandle entity) const noexcept
+    { return set_target_entity(joaat32(stack_name), entity); }
+
+    bool suspend_updates(bool suspend) const noexcept
+    { return inv_.invoke_void(vise::natives::GRAPHICS::_ANIMPOSTFX_SUSPEND_UPDATES, suspend); }
+
+private:
+    NativeInvoker inv_{};
+};
+
+
+/* Binary-verified GTA VI 1.0.2.1 Audio Scene, Ambient Zone & Scripted Speech Subsystem (`AUDIO::`).
+ * Ambient zone, mix scene, and audio mode identifiers are 32-bit lowercase JOAAT32 hashes
+ * (NOT C-strings). `Vehicle` and `Ped` parameters are 16-byte `vise::NativeHandle` (`scrGuid`).
+ * `AUDIO::_IS_AUDIO_MIX_SCENE_ACTIVE` (`0xBF3948AADF480964`) is intentionally omitted because
+ * 1.0.2.1 binary verification confirmed it is misnamed upstream and actually scans
+ * `g_bgScriptMgr` active background script contexts rather than audio mix scenes. */
+class AudioScene {
+public:
+    AudioScene() noexcept = default;
+    explicit AudioScene(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit AudioScene(vise::Host host) noexcept : inv_(host) {}
+    explicit AudioScene(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    /* AUDIO::SET_AMBIENT_ZONE_STATE (0xAFF7A1B9425F81A6, 3 cells: u32 JOAAT32 + bool + bool). */
+    bool set_ambient_zone_state(uint32_t ambient_zone_hash, bool enabled,
+                                bool force_update = false) const noexcept
+    {
+        if (ambient_zone_hash == 0u) return false;
+        return inv_.invoke_void(vise::natives::AUDIO::SET_AMBIENT_ZONE_STATE,
+                                ambient_zone_hash, enabled, force_update);
+    }
+    bool set_ambient_zone_state(std::string_view ambient_zone_name, bool enabled,
+                                bool force_update = false) const noexcept
+    { return set_ambient_zone_state(joaat32(ambient_zone_name), enabled, force_update); }
+
+    /* Audio mix scene start/stop via g_audioMixMgr (JOAAT32 scene hashes). */
+    bool start_scene(uint32_t scene_hash, bool flag = false) const noexcept
+    {
+        if (scene_hash == 0u) return false;
+        return inv_.invoke_void(vise::natives::AUDIO::_START_AUDIO_SCENE_BY_HASH, scene_hash, flag);
+    }
+    bool start_scene(std::string_view scene_name, bool flag = false) const noexcept
+    { return start_scene(joaat32(scene_name), flag); }
+
+    bool stop_scene(uint32_t scene_hash) const noexcept
+    { return scene_hash != 0u && inv_.invoke_void(vise::natives::AUDIO::_STOP_AUDIO_SCENE_BY_HASH, scene_hash); }
+    bool stop_scene(std::string_view scene_name) const noexcept
+    { return stop_scene(joaat32(scene_name)); }
+
+    /* AUDIO::_SET_SCRIPT_AUDIO_MODE (0x9AAB62BB8D2F5ADE, 1 cell: u32 JOAAT32 modeHash). */
+    bool set_script_audio_mode(uint32_t mode_hash) const noexcept
+    { return mode_hash != 0u && inv_.invoke_void(vise::natives::AUDIO::_SET_SCRIPT_AUDIO_MODE, mode_hash); }
+    bool set_script_audio_mode(std::string_view mode_name) const noexcept
+    { return set_script_audio_mode(joaat32(mode_name)); }
+
+    /* Scripted conversation queries on g_scriptedSpeechMgr. */
+    [[nodiscard]] bool is_any_scripted_conversation_ongoing(bool current_thread_only = false) const noexcept
+    { return inv_.call<bool>(vise::natives::AUDIO::_IS_ANY_SCRIPTED_CONVERSATION_ONGOING, current_thread_only); }
+
+    [[nodiscard]] bool is_any_scripted_conversation_playing(bool current_thread_only = false) const noexcept
+    { return inv_.call<bool>(vise::natives::AUDIO::_IS_ANY_SCRIPTED_CONVERSATION_PLAYING, current_thread_only); }
+
+    /* AUDIO::_QUEUE_LAW_REPORT_VEHICLE_ON_STREET (0x45C3A922203A309E, 5 cells:
+     * Vehicle_16B + Ped_16B + u32 crimeOrReportHash -> BOOL). */
+    [[nodiscard]] bool queue_law_report_vehicle_on_street(vise::NativeHandle vehicle,
+                                                          vise::NativeHandle suspect_ped,
+                                                          uint32_t crime_or_report_hash) const noexcept
+    {
+        if (!vehicle.valid() || !suspect_ped.valid() || crime_or_report_hash == 0u) return false;
+        return inv_.call<bool>(vise::natives::AUDIO::_QUEUE_LAW_REPORT_VEHICLE_ON_STREET,
+                               vehicle, suspect_ped, crime_or_report_hash);
+    }
+    [[nodiscard]] bool queue_law_report_vehicle_on_street(vise::NativeHandle vehicle,
+                                                          vise::NativeHandle suspect_ped,
+                                                          std::string_view crime_or_report_name) const noexcept
+    { return queue_law_report_vehicle_on_street(vehicle, suspect_ped, joaat32(crime_or_report_name)); }
+
+    /* AUDIO::_SET_AMBIENT_POLICE_REPORTS_DISABLED (0x1AED1E50F066E3A8, 0 cells). */
+    bool disable_ambient_police_reports() const noexcept
+    { return inv_.invoke_void(vise::natives::AUDIO::_SET_AMBIENT_POLICE_REPORTS_DISABLED); }
+
+    /* AUDIO::_IS_SCRIPTED_CAR_RADIO_OVERRIDE_ACTIVE (0x621221D12B11A7C3, 0 cells -> BOOL). */
+    [[nodiscard]] bool is_scripted_car_radio_override_active() const noexcept
+    { return inv_.call<bool>(vise::natives::AUDIO::_IS_SCRIPTED_CAR_RADIO_OVERRIDE_ACTIVE); }
+
+private:
+    NativeInvoker inv_{};
+};
+
+/* Binary-verified GTA VI 1.0.2.1 Retail Telemetry Subsystem (`MISC::_TELEMETRY_*`).
+ * All 11 natives are live in retail 1.0.2.1. `fast_travel()` automatically pads
+ * skipped cell `+0x00` with 0 because the native stub reads only `[args + 8]`. */
+class Telemetry {
+public:
+    Telemetry() noexcept = default;
+    explicit Telemetry(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit Telemetry(vise::Host host) noexcept : inv_(host) {}
+    explicit Telemetry(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    /* Custom telemetry event lifecycle (monotonic u32 event handles). */
+    [[nodiscard]] uint32_t create_event(uint32_t event_type_hash) const noexcept
+    { return event_type_hash != 0u ? inv_.call<uint32_t>(vise::natives::MISC::_TELEMETRY_EVENT_CREATE, event_type_hash) : 0u; }
+    [[nodiscard]] uint32_t create_event(std::string_view event_type_name) const noexcept
+    { return create_event(joaat32(event_type_name)); }
+
+    bool send_event(uint32_t event_handle, bool keep_alive = false) const noexcept
+    {
+        if (event_handle == 0u) return false;
+        return inv_.invoke_void(vise::natives::MISC::_TELEMETRY_EVENT_SEND, event_handle, keep_alive);
+    }
+
+    bool delete_event(uint32_t event_handle) const noexcept
+    { return event_handle != 0u && inv_.invoke_void(vise::natives::MISC::_TELEMETRY_EVENT_DELETE, event_handle); }
+
+    /* Game mode & chapter context state (JOAAT32 hashes). */
+    bool set_game_mode(uint32_t game_mode_hash) const noexcept
+    { return game_mode_hash != 0u && inv_.invoke_void(vise::natives::MISC::_TELEMETRY_SET_GAME_MODE, game_mode_hash); }
+    bool set_game_mode(std::string_view game_mode_name) const noexcept
+    { return set_game_mode(joaat32(game_mode_name)); }
+
+    bool set_chapter(uint32_t chapter_hash) const noexcept
+    { return chapter_hash != 0u && inv_.invoke_void(vise::natives::MISC::_TELEMETRY_SET_CHAPTER, chapter_hash); }
+    bool set_chapter(std::string_view chapter_name) const noexcept
+    { return set_chapter(joaat32(chapter_name)); }
+
+    bool complete_chapter(uint32_t chapter_hash) const noexcept
+    { return chapter_hash != 0u && inv_.invoke_void(vise::natives::MISC::_TELEMETRY_CHAPTER_COMPLETE, chapter_hash); }
+    bool complete_chapter(std::string_view chapter_name) const noexcept
+    { return complete_chapter(joaat32(chapter_name)); }
+
+    /* Script context flags & hardcoded telemetry flag bits. */
+    [[nodiscard]] int32_t get_script_flags() const noexcept
+    { return inv_.call<int32_t>(vise::natives::MISC::_TELEMETRY_CONTEXT_GET_SCRIPT_FLAGS); }
+
+    bool set_script_flags(uint32_t script_flags) const noexcept
+    { return inv_.invoke_void(vise::natives::MISC::_TELEMETRY_SET_SCRIPT_FLAGS, script_flags); }
+
+    bool set_flag(uint32_t flag_id_hash, bool value) const noexcept
+    {
+        if (flag_id_hash == 0u) return false;
+        return inv_.invoke_void(vise::natives::MISC::_TELEMETRY_FLAG_SET, flag_id_hash, value);
+    }
+    bool set_flag(std::string_view flag_id_name, bool value) const noexcept
+    { return set_flag(joaat32(flag_id_name), value); }
+
+    /* MISC::_TELEMETRY_FAST_TRAVEL (0x316D9E331851B805, 2 cells:
+     * +0x00 UNUSED skipped cell, +0x08 u32 fastTravelDestHash). */
+    bool fast_travel(uint32_t dest_hash) const noexcept
+    {
+        if (dest_hash == 0u) return false;
+        return inv_.invoke_void(vise::natives::MISC::_TELEMETRY_FAST_TRAVEL, uint32_t{0u}, dest_hash);
+    }
+    bool fast_travel(std::string_view dest_name) const noexcept
+    { return fast_travel(joaat32(dest_name)); }
+
+    /* MISC::_TELEMETRY_CREATE_UNIQUE_ID (0x7BF16C28C4E2235D, 1 cell: i32 threadId -> u64). */
+    [[nodiscard]] uint64_t create_unique_id(int32_t thread_id = 0) const noexcept
+    { return thread_id >= 0 ? inv_.call<uint64_t>(vise::natives::MISC::_TELEMETRY_CREATE_UNIQUE_ID, thread_id) : 0u; }
+
+private:
+    NativeInvoker inv_{};
+};
+
+/* Binary-verified 1.0.2.1 request struct for `PED::_REQUEST_RAGDOLL_FOR_PED`
+ * (`0x54B629567F80CD9A`), replacing removed GTA V `PED::SET_PED_TO_RAGDOLL`.
+ * Exact binary layout: +0x00 u32 type_hash, +0x04 i32 min_time_ms, +0x08 i32 max_time_ms,
+ * +0x0C i32 script_mode, +0x50 u32 bone_or_explosion_param, +0x70 NativeHandle source_entity. */
+struct alignas(8) RagdollParams {
+    uint32_t type_hash = 0xE7A8CDF1u; /* joaat32("script") */
+    int32_t min_time_ms = 0;
+    int32_t max_time_ms = 0;
+    int32_t script_mode = 0;
+    uint8_t reserved0[0x40]{};
+    uint32_t bone_or_explosion_param = 0u;
+    uint8_t reserved1[0x1C]{};
+    vise::NativeHandle source_entity{};
+};
+static_assert(std::is_standard_layout_v<RagdollParams>);
+static_assert(offsetof(RagdollParams, type_hash) == 0x00u);
+static_assert(offsetof(RagdollParams, min_time_ms) == 0x04u);
+static_assert(offsetof(RagdollParams, max_time_ms) == 0x08u);
+static_assert(offsetof(RagdollParams, script_mode) == 0x0Cu);
+static_assert(offsetof(RagdollParams, bone_or_explosion_param) == 0x50u);
+static_assert(offsetof(RagdollParams, source_entity) == 0x70u);
+static_assert(sizeof(RagdollParams) == 0x80u);
+
+/* Binary-verified GTA VI 1.0.2.1 Ped Ragdoll / Euphoria Subsystem (`PED::*RAGDOLL*`).
+ * Complements `Ped::set_can_ragdoll` with the 1.0.2.1 `RagdollParams*` request ABI,
+ * 21-bit `eRagdollBlockingFlags` bitmask control, ragdoll state/timer queries,
+ * collision/disable/low-LOD toggles, 16-byte packed Vec3 bone scaling, and corpse friction. */
+class Ragdoll {
+public:
+    static constexpr uint32_t kTypeScript        = 0xE7A8CDF1u; /* joaat32("script") */
+    static constexpr uint32_t kTypeRelax         = 0x4349E22Bu; /* joaat32("relax") */
+    static constexpr uint32_t kTypeExplosion     = 0xDD91088Fu; /* joaat32("explosion") */
+    static constexpr uint32_t kTypeAlt1          = 0x1D381118u;
+    static constexpr uint32_t kTypeAlt2          = 0xDE96CE13u;
+    static constexpr uint32_t kBlockingFlagsMask = 0x001FFFFFu; /* 21-bit eRagdollBlockingFlags */
+
+    Ragdoll() noexcept = default;
+    explicit Ragdoll(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit Ragdoll(vise::Host host) noexcept : inv_(host) {}
+    explicit Ragdoll(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    /* PED::IS_PED_RAGDOLL (0xA7E3A4AAB81B1688, 2 cells: Ped_16B -> BOOL). */
+    [[nodiscard]] bool is_ragdoll(vise::NativeHandle ped) const noexcept
+    { return ped.valid() && inv_.call<bool>(vise::natives::PED::IS_PED_RAGDOLL, ped); }
+
+    /* PED::_REQUEST_RAGDOLL_FOR_PED (0x54B629567F80CD9A, 3 cells: Ped_16B + const RagdollParams* -> BOOL). */
+    [[nodiscard]] bool request(vise::NativeHandle ped, const RagdollParams& params) const noexcept
+    {
+        if (!ped.valid() || params.type_hash == 0u || params.min_time_ms < 0 ||
+            params.max_time_ms < params.min_time_ms)
+            return false;
+        return inv_.call<bool>(vise::natives::PED::_REQUEST_RAGDOLL_FOR_PED, ped, &params);
+    }
+
+    [[nodiscard]] bool request_script(vise::NativeHandle ped, int32_t min_time_ms,
+                                      int32_t max_time_ms, int32_t script_mode = 0) const noexcept
+    {
+        RagdollParams params{};
+        params.type_hash = kTypeScript;
+        params.min_time_ms = min_time_ms;
+        params.max_time_ms = max_time_ms;
+        params.script_mode = script_mode;
+        return request(ped, params);
+    }
+
+    /* 21-bit eRagdollBlockingFlags bitmask operations (masked to kBlockingFlagsMask = 0x001FFFFF). */
+    bool set_blocking_flags(vise::NativeHandle ped, uint32_t flags_mask) const noexcept
+    {
+        const uint32_t masked = flags_mask & kBlockingFlagsMask;
+        if (!ped.valid() || masked == 0u) return false;
+        return inv_.invoke_void(vise::natives::PED::SET_RAGDOLL_BLOCKING_FLAGS, ped, masked);
+    }
+
+    bool clear_blocking_flags(vise::NativeHandle ped, uint32_t flags_mask) const noexcept
+    {
+        const uint32_t masked = flags_mask & kBlockingFlagsMask;
+        if (!ped.valid() || masked == 0u) return false;
+        return inv_.invoke_void(vise::natives::PED::CLEAR_RAGDOLL_BLOCKING_FLAGS, ped, masked);
+    }
+
+    /* Per-ped ragdoll behavior toggles & timer query. */
+    bool set_disabled(vise::NativeHandle ped, bool disable) const noexcept
+    { return ped.valid() && inv_.invoke_void(vise::natives::PED::_SET_PED_TO_DISABLE_RAGDOLL, ped, disable); }
+
+    bool set_on_collision(vise::NativeHandle ped, bool enable) const noexcept
+    { return ped.valid() && inv_.invoke_void(vise::natives::PED::_SET_PED_RAGDOLL_ON_COLLISION, ped, enable); }
+
+    /* PED::_SET_PED_RAGDOLL_BONE_SCALE (0x703C39E53E856B33, 5 cells: Ped_16B + i32 boneIdx + Vec3_16B). */
+    bool set_bone_scale(vise::NativeHandle ped, int32_t bone_index, vise::Vec3 scale) const noexcept
+    {
+        if (!ped.valid() || bone_index < 0 || !is_finite(scale) ||
+            scale.x <= 0.0f || scale.y <= 0.0f || scale.z <= 0.0f)
+            return false;
+        return inv_.invoke_void(vise::natives::PED::_SET_PED_RAGDOLL_BONE_SCALE, ped, bone_index, scale);
+    }
+
+    bool set_suppress_low_lod(vise::NativeHandle ped, bool suppress) const noexcept
+    { return ped.valid() && inv_.invoke_void(vise::natives::PED::_SET_PED_SUPPRESS_LOW_LOD_RAGDOLL, ped, suppress); }
+
+    [[nodiscard]] bool is_timer_active(vise::NativeHandle ped) const noexcept
+    { return ped.valid() && inv_.call<bool>(vise::natives::PED::_IS_RAGDOLL_TIMER_ACTIVE_FOR_PED, ped); }
+
+    /* PED::SET_CORPSE_RAGDOLL_FRICTION (0x8794E410D8CADCC5, 3 cells: Ped_16B + f32 friction). */
+    bool set_corpse_friction(vise::NativeHandle ped, float friction) const noexcept
+    {
+        if (!ped.valid() || !std::isfinite(friction) || friction < 0.0f) return false;
+        return inv_.invoke_void(vise::natives::PED::SET_CORPSE_RAGDOLL_FRICTION, ped, friction);
     }
 
 private:

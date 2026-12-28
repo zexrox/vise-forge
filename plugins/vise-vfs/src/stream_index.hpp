@@ -1,14 +1,22 @@
 #pragma once
 
+#include <vise/atomic_shared_ptr.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_set>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
@@ -25,7 +33,163 @@ inline constexpr uint16_t kInvalidRawEntryIndex = 0xFFFFu;
 inline constexpr uint32_t kInvalidFileTypeId    = 0xFFu;
 inline constexpr uint32_t kInvalidLocalSlot     = 0x3FFFFFu;
 inline constexpr uint32_t kInvalidStrIndex      = 0xFFFFFFFFu;
+inline constexpr uint32_t kGameInvalidStrIndex  = 0x0FFFFFFFu;
+inline constexpr uint32_t kStaticBoundsFileTypeId = 0x06u;
+inline constexpr uint32_t kMapDataFileTypeId    = 0x49u;
+inline constexpr uint32_t kMapTypesFileTypeId   = 0x4Au;
 inline constexpr uint32_t kRsc8Magic            = 0x38435352u; // "RSC8"
+inline constexpr uint32_t kNetworkDefFileTypeId    = 0x40u; // .mrf NetworkDefStore, raw, version 0
+inline constexpr uint32_t kClipDictFileTypeId      = 0x43u; // .zcd ClipStore, RSC8 version 65
+inline constexpr uint32_t kFrameFilterFileTypeId   = 0x56u; // .zfd FrameFilterStore, RSC8 version 6
+inline constexpr uint32_t kMotionMatcherFileTypeId = 0x66u; // .zmmd MotionMatcherStore, RSC8 version 36
+inline constexpr uint32_t kMoveMagic               = 0x45566F4Du; // "MoVE"
+inline constexpr uint32_t kMoveVersion19           = 19u;
+
+#include "anim_stream_catalog.hpp"
+
+[[nodiscard]] inline constexpr bool is_mount_only_stream_type(uint32_t type_id) noexcept {
+    return type_id == kStaticBoundsFileTypeId || type_id == kMapDataFileTypeId;
+}
+
+[[nodiscard]] inline bool is_map_loose_ext(std::string_view ext) noexcept {
+    return anim_detail::ext_is(ext, "zmap") || anim_detail::ext_is(ext, "zbn");
+}
+
+// StaticBoundsStore expects RSC8 version 0x2F. CMapData keeps its own version
+// but always stores a nonzero name hash64 at system +0x10.
+inline constexpr uint32_t kStaticBoundsResourceVersion = 0x2Fu;
+
+struct MapLooseValidate {
+    bool ok = false;
+    const char* reason = "map stream rejected";
+    uint32_t resource_version = 0u;
+    uint64_t name_hash64 = 0u;
+};
+
+[[nodiscard]] inline MapLooseValidate validate_map_loose_file(std::string_view utf8_path,
+                                                              std::string_view ext) {
+    MapLooseValidate out{};
+    if (!is_map_loose_ext(ext)) {
+        out.ok = true;
+        out.reason = nullptr;
+        return out;
+    }
+    const bool bounds = anim_detail::ext_is(ext, "zbn");
+    const char* small = bounds ? "zbn: file smaller than 16 bytes" : "zmap: file smaller than 16 bytes";
+    const char* magic = bounds ? "zbn: missing RSC8 magic" : "zmap: missing RSC8 magic";
+    const char* truncated = bounds ? "zbn: file truncated before RSC8 pages"
+                                   : "zmap: file truncated before RSC8 pages";
+    const std::filesystem::path path(
+        std::u8string(reinterpret_cast<const char8_t*>(utf8_path.data()), utf8_path.size()));
+    const auto file = anim_detail::read_file_prefix(path, 16u + 0x18u);
+    if (!file.ok) {
+        out.reason = file.reason != nullptr ? file.reason : small;
+        return out;
+    }
+    if (file.bytes.size() < 16u || file.file_size < 16u) {
+        out.reason = small;
+        return out;
+    }
+    uint32_t mag = 0u;
+    uint32_t ver = 0u;
+    uint32_t sys_flags = 0u;
+    uint32_t gfx_flags = 0u;
+    if (!anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 0u, mag) || mag != kRsc8Magic) {
+        out.reason = magic;
+        return out;
+    }
+    if (!anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 4u, ver) ||
+        !anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 8u, sys_flags) ||
+        !anim_detail::read_u32(file.bytes.data(), file.bytes.size(), 12u, gfx_flags)) {
+        out.reason = small;
+        return out;
+    }
+    const uint32_t version = anim_detail::rsc_nibble_version(sys_flags, gfx_flags);
+    if (static_cast<uint8_t>(ver & 0xFFu) != static_cast<uint8_t>(version) || version == 0u) {
+        out.reason = bounds ? "zbn: RSC8 version nibbles do not match the version byte"
+                            : "zmap: RSC8 version nibbles do not match the version byte";
+        return out;
+    }
+    if (bounds && version != kStaticBoundsResourceVersion) {
+        out.reason = "zbn: RSC8 version is not 47";
+        return out;
+    }
+    const uint32_t sys_size = sys_flags & 0x7FFFFFF0u;
+    const uint32_t gfx_size = gfx_flags & 0xFFFFFFF0u;
+    if (sys_size < 0x18u) {
+        out.reason = bounds ? "zbn: system page smaller than 24 bytes" : "zmap: system page smaller than 24 bytes";
+        return out;
+    }
+    if (!anim_detail::rsc_pages_fit(file.file_size, sys_size, gfx_size)) {
+        out.reason = truncated;
+        return out;
+    }
+    if (!bounds) {
+        if (file.bytes.size() < 16u + 0x18u) {
+            out.reason = truncated;
+            return out;
+        }
+        uint64_t name_hash = 0u;
+        if (!anim_detail::read_u64(file.bytes.data(), file.bytes.size(), 16u + 0x10u, name_hash) ||
+            name_hash == 0u) {
+            out.reason = "zmap: name hash64 at system +0x10 is zero";
+            return out;
+        }
+        out.name_hash64 = name_hash;
+    }
+    out.ok = true;
+    out.reason = nullptr;
+    out.resource_version = version;
+    return out;
+}
+
+// Header check plus the clip dictionary walk. A bad table is skipped before
+// RawStreamer so ClipStore never places it.
+[[nodiscard]] inline AnimValidateResult validate_zcd_clip_dictionary(std::string_view utf8_path) {
+    std::vector<uint8_t> sys;
+    const char* reason = nullptr;
+    if (!load_zcd_system_image(utf8_path, sys, reason)) {
+        return anim_detail::reject(reason != nullptr ? reason : "zcd: file is unreadable");
+    }
+    const auto parsed = parse_zcd_system_image(sys.data(), sys.size(), "clip", 0u);
+    if (!parsed.ok) {
+        return anim_detail::reject(parsed.reason != nullptr ? parsed.reason : "zcd: clip table rejected");
+    }
+    AnimValidateResult out{};
+    out.ok = true;
+    out.reason = nullptr;
+    out.sys_size = static_cast<uint32_t>(sys.size());
+    return out;
+}
+
+// Returns nullptr when the loose file may be handed to RawStreamer.
+[[nodiscard]] inline const char* preflight_stream_file(std::string_view utf8_path,
+                                                       std::string_view ext) {
+    if (is_animation_loose_ext(ext)) {
+        const AnimValidateResult pre = validate_animation_loose_file(utf8_path, ext);
+        if (!pre.ok) {
+            return pre.reason != nullptr ? pre.reason : "animation stream rejected";
+        }
+        if (anim_detail::ext_is(ext, "zcd")) {
+            const AnimValidateResult deep = validate_zcd_clip_dictionary(utf8_path);
+            if (!deep.ok) {
+                return deep.reason != nullptr ? deep.reason : "zcd: clip table rejected";
+            }
+        }
+        return nullptr;
+    }
+    if (is_map_loose_ext(ext)) {
+        const MapLooseValidate pre = validate_map_loose_file(utf8_path, ext);
+        if (!pre.ok) {
+            return pre.reason != nullptr ? pre.reason : "map stream rejected";
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] inline bool valid_stream_index(uint32_t index) noexcept {
+    return index < kGameInvalidStrIndex;
+}
 
 enum class StreamEntryState : uint8_t {
     Pending = 0,
@@ -35,6 +199,7 @@ enum class StreamEntryState : uint8_t {
     ReplacedLate = 4,
     SkippedLoaded = 5,
     Failed = 6,
+    RequestedMapTypes = 7,
 };
 
 [[nodiscard]] inline const char* stream_entry_state_name(StreamEntryState s) noexcept {
@@ -46,6 +211,7 @@ enum class StreamEntryState : uint8_t {
         case StreamEntryState::ReplacedLate:       return "replaced_late";
         case StreamEntryState::SkippedLoaded:      return "skipped_loaded";
         case StreamEntryState::Failed:             return "failed";
+        case StreamEntryState::RequestedMapTypes:  return "requested_map_types";
         default:                                   return "unknown";
     }
 }
@@ -58,7 +224,21 @@ enum class StreamEventKind : uint8_t {
     ReplacedLate = 4,
     SkippedLoaded = 5,
     SyncError = 6,
+    RequestedMapTypes = 7,
 };
+
+inline constexpr char kAnimGraphRegisteredEvent[] = "vise.vfs.animgraph_registered";
+
+// Mounted .mrf graphs are announced on RegisteredAddon and InterceptedAtMount.
+// Late replacement keeps the generic anim_registered event only.
+[[nodiscard]] inline bool should_emit_animgraph_registered(StreamEventKind kind,
+                                                           uint32_t type_id,
+                                                           std::string_view ext) noexcept {
+    if (kind != StreamEventKind::RegisteredAddon && kind != StreamEventKind::InterceptedAtMount) {
+        return false;
+    }
+    return type_id == kNetworkDefFileTypeId || anim_detail::ext_is(ext, "mrf");
+}
 
 [[nodiscard]] inline const char* stream_event_kind_name(StreamEventKind k) noexcept {
     switch (k) {
@@ -69,6 +249,7 @@ enum class StreamEventKind : uint8_t {
         case StreamEventKind::ReplacedLate:       return "replaced_late";
         case StreamEventKind::SkippedLoaded:      return "skipped_loaded";
         case StreamEventKind::SyncError:          return "sync_error";
+        case StreamEventKind::RequestedMapTypes:  return "requested_map_types";
         default:                                  return "unknown";
     }
 }
@@ -95,6 +276,11 @@ struct StreamEntry {
     uint32_t str_index = kInvalidStrIndex;
     bool is_resource = false;
     StreamEntryState state = StreamEntryState::Pending;
+
+    [[nodiscard]] bool needs_map_types_request() const noexcept {
+        return state == StreamEntryState::RegisteredAddon && is_resource &&
+               file_type_id == kMapTypesFileTypeId && valid_stream_index(str_index);
+    }
 };
 
 struct StreamScanStats {
@@ -103,9 +289,12 @@ struct StreamScanStats {
     std::size_t skipped_symlinks = 0u;
     std::size_t skipped_long_paths = 0u;
     std::size_t skipped_invalid_paths = 0u;
+    std::size_t skipped_stem_collisions = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
     bool hit_file_limit = false;
+    // "stem.ext kept 'winner' skipped 'loser'" — first sorted path wins.
+    std::vector<std::string> stem_collisions;
 };
 
 struct StreamCounters {
@@ -123,6 +312,7 @@ struct StreamStateCounts {
     std::size_t bound_to_raw = 0u;
     std::size_t intercepted_at_mount = 0u;
     std::size_t registered_addon = 0u;
+    std::size_t pending_map_types = 0u;
     std::size_t replaced_late = 0u;
     std::size_t skipped_loaded = 0u;
     std::size_t failed = 0u;
@@ -138,11 +328,13 @@ struct StreamStateCounts {
                                                            const StreamStateCounts& sc,
                                                            bool hook_active,
                                                            bool hook_failed,
-                                                           bool enabled) {
+                                                           bool enabled,
+                                                           std::size_t clip_dicts = 0u,
+                                                           std::size_t network_defs = 0u) {
     const char* hook_str = hook_active ? "active" : (hook_failed ? "failed" : "deferred");
     const std::size_t bound = sc.active_bound();
     const std::size_t total = (sc.total > 0u) ? sc.total : st.file_count;
-    char buf[128]{};
+    char buf[96]{};
     if (!enabled) {
         std::snprintf(buf, sizeof(buf),
                       "L2 Stream: OFF (%s) | %zu bound, %zu failed",
@@ -151,6 +343,18 @@ struct StreamStateCounts {
         std::snprintf(buf, sizeof(buf),
                       "L2 Stream: %s | %zu bound, %zu failed (%zu files)",
                       hook_str, bound, sc.failed, total);
+    }
+    if (clip_dicts > 0u || network_defs > 0u) {
+        char extra[40]{};
+        std::snprintf(extra, sizeof(extra), " | cd %zu mv %zu", clip_dicts, network_defs);
+        const std::size_t used = std::char_traits<char>::length(buf);
+        const std::size_t add = std::char_traits<char>::length(extra);
+        if (used + add < 80u) {
+            std::memcpy(buf + used, extra, add + 1u);
+        }
+    }
+    if (std::char_traits<char>::length(buf) > 80u) {
+        buf[80] = '\0';
     }
     return std::string(buf);
 }
@@ -210,19 +414,35 @@ namespace stream_detail {
 
 [[nodiscard]] inline bool is_path_within_root(const std::filesystem::path& candidate,
                                               const std::filesystem::path& canonical_root) {
+    if (canonical_root.empty()) {
+        return false;
+    }
     std::error_code ec;
     const std::filesystem::path canon_cand = std::filesystem::weakly_canonical(candidate, ec);
     if (ec) {
         return false;
     }
     auto root_it = canonical_root.begin();
+    auto root_end = canonical_root.end();
+    if (root_it != root_end) {
+        auto last = root_end;
+        --last;
+        if (last != root_it && last->empty()) {
+            root_end = last;
+        }
+    }
     auto cand_it = canon_cand.begin();
-    for (; root_it != canonical_root.end(); ++root_it, ++cand_it) {
+    for (; root_it != root_end; ++root_it, ++cand_it) {
         if (cand_it == canon_cand.end() || *cand_it != *root_it) {
             return false;
         }
     }
     return true;
+}
+
+inline void add_bytes_saturating(std::uintmax_t& total, std::uintmax_t delta) noexcept {
+    constexpr auto kMax = std::numeric_limits<std::uintmax_t>::max();
+    total = (delta > kMax - total) ? kMax : (total + delta);
 }
 
 [[nodiscard]] inline bool has_control_chars(std::string_view sv) noexcept {
@@ -270,6 +490,23 @@ namespace stream_detail {
     return false;
 }
 
+// Returns true when `path`'s immediate parent directory is named `addon` (case-insensitive).
+// Files inside an `addon/` directory are brand-new streaming assets registered at the first
+// archive mount after the stream hook installs, before stock type files are read.
+[[nodiscard]] inline bool is_early_addon_path(std::string_view path) noexcept {
+    const auto leaf = path.find_last_of("/\\");
+    if (leaf == std::string_view::npos || leaf == 0u || leaf + 1u == path.size()) {
+        return false;
+    }
+    const auto sep = path.find_last_of("/\\", leaf - 1u);
+    const auto parent = path.substr(sep + 1u, leaf - (sep + 1u));
+    constexpr std::string_view addon = "addon";
+    return parent.size() == addon.size() &&
+           std::equal(parent.begin(), parent.end(), addon.begin(), [](char a, char b) {
+               return a == b || a == b - ('a' - 'A');
+           });
+}
+
 // Validates a relative filesystem path inside `mods/stream/` and extracts
 // lowercase ASCII `out_stem` and `out_ext` (without leading dot).
 // Rejects `..` traversal, control characters, empty stems, and extensionless files.
@@ -309,8 +546,31 @@ namespace stream_detail {
 // Thread-safe Layer 2 index of single streaming asset files under `mods/stream/`.
 // Provides O(1) lookup by `(file_type_id, hash32)` and `(file_type_id, hash64)`
 // under `std::shared_mutex` for lock-free-contended reads during packfile mounting.
+// A mount can be nested inside a native streaming call. Give one caller the
+// sync pass without blocking a competing tick, mount, or recursive call.
+class StreamSyncGuard {
+public:
+    explicit StreamSyncGuard(std::atomic_flag& syncing) noexcept
+        : syncing_(syncing), acquired_(!syncing_.test_and_set(std::memory_order_acquire)) {}
+    ~StreamSyncGuard() noexcept {
+        if (acquired_) {
+            syncing_.clear(std::memory_order_release);
+        }
+    }
+
+    explicit operator bool() const noexcept { return acquired_; }
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+
+private:
+    std::atomic_flag& syncing_;
+    bool acquired_;
+};
+
 class StreamIndex {
 public:
+    [[nodiscard]] StreamSyncGuard try_sync() noexcept { return StreamSyncGuard(syncing_); }
+
     StreamIndex() = default;
 
     void set_enabled(bool enabled) noexcept {
@@ -437,7 +697,6 @@ public:
                 std::error_code size_ec;
                 const std::uintmax_t fsize = dir_entry.file_size(size_ec);
                 const std::uintmax_t valid_size = size_ec ? 0u : fsize;
-                stats.total_bytes += valid_size;
 
                 StreamEntry item{};
                 item.local_utf8_path = std::move(utf8_local);
@@ -460,14 +719,75 @@ public:
                       return a.local_utf8_path < b.local_utf8_path;
                   });
 
+        // Same lowered stem+ext from two packs (packA/foo.zcd and packB/foo.zcd).
+        // The lexicographically first path wins; the rest are skipped and named.
+        {
+            std::unordered_map<std::string, std::size_t> winners;
+            std::vector<StreamEntry> unique;
+            unique.reserve(next_entries.size());
+            winners.reserve(next_entries.size());
+            for (auto& item : next_entries) {
+                std::string ident;
+                ident.reserve(item.stem.size() + item.ext.size() + 1u);
+                ident.append(item.stem);
+                ident.push_back('\n');
+                ident.append(item.ext);
+                const auto found = winners.find(ident);
+                if (found != winners.end()) {
+                    ++stats.skipped_stem_collisions;
+                    if (stats.stem_collisions.size() < 32u) {
+                        const auto& kept = unique[found->second].local_utf8_path;
+                        std::string note;
+                        note.reserve(item.stem.size() + item.ext.size() + kept.size() +
+                                     item.local_utf8_path.size() + 24u);
+                        note.append(item.stem);
+                        note.push_back('.');
+                        note.append(item.ext);
+                        note.append(" kept '");
+                        note.append(kept);
+                        note.append("' skipped '");
+                        note.append(item.local_utf8_path);
+                        note.push_back('\'');
+                        stats.stem_collisions.push_back(std::move(note));
+                    }
+                    continue;
+                }
+                winners.emplace(std::move(ident), unique.size());
+                stream_detail::add_bytes_saturating(stats.total_bytes, item.file_size);
+                unique.push_back(std::move(item));
+            }
+            next_entries.swap(unique);
+        }
+
         stats.file_count = next_entries.size();
 
         {
             std::unique_lock lock(mutex_);
-            entries_ = std::move(next_entries);
+            entries_.swap(next_entries);
             hash32_map_.clear();
             hash64_map_.clear();
             bound_count_.store(0u, std::memory_order_release);
+            // An unchanged type file can have a native slot before the first
+            // title-thread sync. Keep that request pending across a rescan.
+            for (const auto& previous : next_entries) {
+                if (!previous.needs_map_types_request()) {
+                    continue;
+                }
+                const auto current = std::lower_bound(entries_.begin(), entries_.end(), previous.local_utf8_path,
+                    [](const StreamEntry& entry, const std::string& path) {
+                        return entry.local_utf8_path < path;
+                    });
+                if (current == entries_.end() || current->local_utf8_path != previous.local_utf8_path ||
+                    current->file_size != previous.file_size) {
+                    continue;
+                }
+                const auto i = static_cast<std::size_t>(current - entries_.begin());
+                if (bind_entry_locked(i, previous.raw_entry_idx, previous.file_type_id,
+                                      previous.hash32, previous.hash64, previous.is_resource)) {
+                    current->state = previous.state;
+                    current->str_index = previous.str_index;
+                }
+            }
             generation_.fetch_add(1u, std::memory_order_acq_rel);
             last_stats_ = stats;
             stream_root_ = scan_root;
@@ -492,6 +812,8 @@ public:
             ext.remove_prefix(1u);
         }
         if (stem.empty() || ext.empty() ||
+            stem.find_first_of("/\\") != std::string_view::npos ||
+            ext.find_first_of("/\\.") != std::string_view::npos ||
             stream_detail::has_control_chars(stem) ||
             stream_detail::has_control_chars(ext) ||
             is_ignored_stream_file(stem, ext)) {
@@ -509,7 +831,7 @@ public:
         const std::size_t idx = entries_.size();
         entries_.push_back(std::move(item));
         last_stats_.file_count = entries_.size();
-        last_stats_.total_bytes += file_size;
+        stream_detail::add_bytes_saturating(last_stats_.total_bytes, file_size);
         if (out_entry_idx != nullptr) {
             *out_entry_idx = idx;
         }
@@ -693,9 +1015,11 @@ public:
         return entries_;
     }
 
-    [[nodiscard]] bool get_entry(std::size_t entry_idx, StreamEntry& out_entry) const {
+    [[nodiscard]] bool get_entry(std::size_t entry_idx, StreamEntry& out_entry,
+                                 const uint64_t* expected_generation = nullptr) const {
         std::shared_lock lock(mutex_);
-        if (entry_idx >= entries_.size()) {
+        if (entry_idx >= entries_.size() ||
+            (expected_generation != nullptr && generation_.load(std::memory_order_relaxed) != *expected_generation)) {
             return false;
         }
         out_entry = entries_[entry_idx];
@@ -726,7 +1050,13 @@ public:
                 case StreamEntryState::Pending:            ++out.pending; break;
                 case StreamEntryState::BoundToRaw:         ++out.bound_to_raw; break;
                 case StreamEntryState::InterceptedAtMount: ++out.intercepted_at_mount; break;
-                case StreamEntryState::RegisteredAddon:    ++out.registered_addon; break;
+                case StreamEntryState::RegisteredAddon:
+                    ++out.registered_addon;
+                    if (e.needs_map_types_request()) {
+                        ++out.pending_map_types;
+                    }
+                    break;
+                case StreamEntryState::RequestedMapTypes:  ++out.registered_addon; break;
                 case StreamEntryState::ReplacedLate:       ++out.replaced_late; break;
                 case StreamEntryState::SkippedLoaded:      ++out.skipped_loaded; break;
                 case StreamEntryState::Failed:             ++out.failed; break;
@@ -828,6 +1158,7 @@ private:
         return true;
     }
 
+    std::atomic_flag syncing_{};
     mutable std::shared_mutex mutex_{};
     std::vector<StreamEntry> entries_{};
     std::unordered_map<StreamHash32Key, std::size_t, StreamHash32KeyHash> hash32_map_{};
@@ -875,6 +1206,8 @@ struct StreamSyncPlan {
     plan.str_index = str_index;
     if (local_idx == kInvalidLocalSlot) {
         plan.action = StreamSyncAction::RegisterAddon;
+    } else if (str_index == kInvalidStrIndex) {
+        plan.action = StreamSyncAction::None;
     } else if (!is_loaded) {
         plan.action = StreamSyncAction::ReplaceLate;
     } else {
@@ -888,7 +1221,17 @@ struct StreamAssetMeta {
     uint32_t hash32 = 0u;
     uint64_t hash64 = 0u;
     bool is_resource = false;
+    uint32_t resource_version = 0x100u; // Outside the two-nibble RSC8 version.
 };
+
+[[nodiscard]] inline bool matches_map_override(const StreamAssetMeta& stock,
+                                               const StreamAssetMeta& loose) noexcept {
+    // Both stores return true from the streaming module's UsesHash64 slot.
+    return stock.file_type_id == loose.file_type_id &&
+           stock.hash64 != 0u && stock.hash64 == loose.hash64 &&
+           stock.is_resource && loose.is_resource &&
+           stock.resource_version < 0x100u && stock.resource_version == loose.resource_version;
+}
 
 struct StreamSyncSummary {
     std::size_t bound_now = 0u;
@@ -896,6 +1239,81 @@ struct StreamSyncSummary {
     std::size_t late_replacements = 0u;
     std::size_t skipped_loaded = 0u;
     std::size_t failures = 0u;
+    std::size_t not_ready = 0u;
+};
+
+enum class MapTypesRequestResult {
+    Requested,
+    NotReady,
+    Failed,
+};
+
+// Run on the title thread after reconciliation so all companion drawables have
+// been registered before MapTypesStore starts resolving archetypes.
+template <typename Request, typename Log>
+void request_registered_map_types(StreamIndex& index, StreamSyncSummary& summary,
+                                  Request&& request, Log&& log) {
+    uint64_t gen = 0u;
+    const auto entries = index.snapshot_entries(&gen);
+    for (std::size_t i = 0u; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        if (!entry.needs_map_types_request()) {
+            continue;
+        }
+        switch (request(entry.str_index)) {
+            case MapTypesRequestResult::Requested:
+                index.mark_entry_state_if_generation(
+                    gen, i, StreamEntryState::RequestedMapTypes, entry.str_index);
+                log(StreamEventKind::RequestedMapTypes, entry.local_utf8_path.c_str(),
+                    "requested a permanent MapTypesStore reference");
+                break;
+            case MapTypesRequestResult::NotReady:
+                ++summary.not_ready;
+                break;
+            case MapTypesRequestResult::Failed:
+                index.mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                ++summary.failures;
+                log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(),
+                    "failed to request the registered MapTypesStore resource");
+                break;
+        }
+    }
+}
+
+// A startup pass snapshots the index once. Each subsequent mount checks only the
+// entries whose streaming modules were unavailable in that generation.
+class EarlyAddonRetry {
+public:
+    [[nodiscard]] bool prepared(const StreamIndex& index) const noexcept {
+        return prepared_ && generation_ == index.generation();
+    }
+
+    template <typename Reconcile>
+    void reconcile(const StreamIndex& index, Reconcile&& reconcile_entry) {
+        if (!prepared(index)) {
+            pending_.clear();
+            const auto snapshot = index.snapshot_entries(&generation_);
+            for (std::size_t i = 0u; i < snapshot.size(); ++i) {
+                if (is_early_addon_path(snapshot[i].local_utf8_path) &&
+                    reconcile_entry(generation_, i, snapshot[i])) {
+                    pending_.push_back(i);
+                }
+            }
+            prepared_ = true;
+            return;
+        }
+
+        StreamEntry entry{};
+        std::erase_if(pending_, [&](std::size_t i) {
+            return !index.get_entry(i, entry, &generation_) ||
+                   !reconcile_entry(generation_, i, entry);
+        });
+    }
+
+private:
+    uint64_t generation_ = 0u;
+    std::vector<std::size_t> pending_{};
+    bool prepared_ = false;
 };
 
 // Mockable abstraction over RAGE9 RawStreamer / fiCollection / strPackfileManager.
@@ -914,6 +1332,8 @@ public:
     // Calls original strPackfileManager::RegisterStreamingFile(&out_str_index, handle).
     virtual bool call_register_streaming_file(uint32_t handle,
                                               uint32_t& out_str_index) = 0;
+
+    virtual MapTypesRequestResult request_map_types(uint32_t str_index) = 0;
 
     // GetStreamingModuleByTypeId -> FindSlotFromHashKey -> MakeStrIndex.
     // Returns false if the streaming module for `file_type_id` is not ready yet.
@@ -963,17 +1383,29 @@ public:
             if (entry.state != StreamEntryState::Pending) {
                 continue;
             }
-            StreamAssetMeta meta{};
-            const uint16_t raw_idx = backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);
-            if (raw_idx == kInvalidRawEntryIndex || meta.file_type_id >= kInvalidFileTypeId) {
+            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
                 index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index_->record_bind_failure();
                 ++failed;
+                emit_log(StreamEventKind::BindFailed, entry.local_utf8_path.c_str(), rejected);
+                continue;
+            }
+            StreamAssetMeta meta{};
+            const uint16_t raw_idx = backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);
+            if (raw_idx == kInvalidRawEntryIndex ||
+                meta.file_type_id >= kInvalidFileTypeId ||
+                (meta.hash32 == 0u && meta.hash64 == 0u)) {
+                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                index_->record_bind_failure();
+                ++failed;
+                const char* reason = (raw_idx == kInvalidRawEntryIndex)
+                                         ? "RawStreamer::GetEntryIndex failed"
+                                         : (meta.file_type_id >= kInvalidFileTypeId
+                                                ? "unknown streaming file type ID"
+                                                : "asset has zero hash32 and hash64");
                 emit_log(StreamEventKind::BindFailed,
                          entry.local_utf8_path.c_str(),
-                         (raw_idx == kInvalidRawEntryIndex)
-                             ? "RawStreamer::GetEntryIndex failed"
-                             : "unknown streaming file type ID");
+                         reason);
                 continue;
             }
 
@@ -992,11 +1424,30 @@ public:
         return bound;
     }
 
+    // Arms one-shot early registration of `addon/` entries (is_early_addon_path) inside
+    // the next on_register_streaming_file call; automatically re-arms while any add-on's
+    // streaming module reports not ready.
+    void register_addons_at_next_mount() noexcept {
+        early_addons_.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool early_addons_armed() const noexcept {
+        return early_addons_.load(std::memory_order_acquire);
+    }
+
     // Portable mirror of the 0x0258E220 RegisterStreamingFile detour.
     bool on_register_streaming_file(uint32_t handle, uint32_t& out_str_index) {
         out_str_index = kInvalidStrIndex;
         if (backend_ == nullptr) {
             return false;
+        }
+
+        if ((handle >> 16u) != 0u && index_ != nullptr && index_->enabled() &&
+            early_addons_.exchange(false, std::memory_order_acq_rel)) {
+            const StreamSyncSummary s = sync_pending(true);
+            if (s.not_ready > 0u) {
+                early_addons_.store(true, std::memory_order_release);
+            }
         }
 
         uint32_t effective_handle = handle;
@@ -1015,8 +1466,16 @@ public:
                     if (index_->lookup_override(meta.file_type_id, meta.hash32, meta.hash64,
                                                 &raw_idx, &matched_entry_idx, &matched_path, &matched_gen) &&
                         raw_idx != kInvalidRawEntryIndex) {
-                        effective_handle = static_cast<uint32_t>(raw_idx);
-                        intercepted = true;
+                        StreamAssetMeta loose{};
+                        if (!is_mount_only_stream_type(meta.file_type_id) ||
+                            (backend_->query_collection_asset(raw_idx, loose) &&
+                             matches_map_override(meta, loose))) {
+                            effective_handle = raw_idx;
+                            intercepted = true;
+                        } else {
+                            emit_log(StreamEventKind::SyncError, matched_path.c_str(),
+                                     "map override requires matching stock hash64 and RSC8 version");
+                        }
                     }
                 }
             }
@@ -1024,7 +1483,7 @@ public:
 
         const bool ok = backend_->call_register_streaming_file(effective_handle, out_str_index);
         if (intercepted && index_ != nullptr) {
-            if (ok) {
+            if (ok && valid_stream_index(out_str_index)) {
                 index_->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, out_str_index);
                 index_->record_mount_intercept();
@@ -1042,44 +1501,55 @@ public:
         return ok;
     }
 
-    // Binds any Pending entries and reconciles all BoundToRaw entries on the main thread.
-    StreamSyncSummary sync_pending() {
+    // Binds any Pending entries and reconciles BoundToRaw entries on the main/mount thread.
+    // When `early_addons_only` is true, only `addon/` entries that resolve to brand-new
+    // add-ons are registered, leaving stock-slot replacements to mount intercept / tick sync.
+    StreamSyncSummary sync_pending(bool early_addons_only = false) {
         StreamSyncSummary summary{};
         if (index_ == nullptr || backend_ == nullptr || !index_->enabled()) {
             return summary;
         }
 
-        std::size_t bind_failures = 0u;
-        summary.bound_now = bind_pending(&bind_failures);
-        summary.failures += bind_failures;
+        const auto sync = index_->try_sync();
+        if (!sync) {
+            summary.not_ready = early_addons_only ? 1u : 0u;
+            return summary;
+        }
 
-        uint64_t gen = 0u;
-        const auto snapshot = index_->snapshot_entries(&gen);
-        for (std::size_t i = 0u; i < snapshot.size(); ++i) {
-            const auto& entry = snapshot[i];
+        if (!early_addons_only || !early_addon_retry_.prepared(*index_)) {
+            summary.bound_now = bind_pending(&summary.failures);
+        }
+
+        const auto reconcile = [&](uint64_t gen, std::size_t i, const StreamEntry& entry) {
+
             if (entry.state != StreamEntryState::BoundToRaw ||
                 entry.raw_entry_idx == kInvalidRawEntryIndex ||
-                entry.file_type_id >= kInvalidFileTypeId) {
-                continue;
+                entry.file_type_id >= kInvalidFileTypeId ||
+                is_mount_only_stream_type(entry.file_type_id)) {
+                return false;
             }
-
             uint32_t local_idx = kInvalidLocalSlot;
             uint32_t str_index = kInvalidStrIndex;
             if (!backend_->find_existing_slot(
                     entry.file_type_id, entry.hash32, entry.hash64, local_idx, str_index)) {
-                // Streaming module not initialized yet; keep BoundToRaw for a later tick.
-                continue;
+                // Streaming module not initialized yet; keep BoundToRaw for a later retry.
+                ++summary.not_ready;
+                return true;
             }
 
-            const bool loaded = (local_idx != kInvalidLocalSlot)
+            const bool loaded = (local_idx != kInvalidLocalSlot && str_index != kInvalidStrIndex)
                                     ? backend_->is_loaded(str_index)
                                     : false;
             const StreamSyncPlan plan = plan_stream_sync(local_idx, str_index, loaded);
+            if (early_addons_only && plan.action != StreamSyncAction::RegisterAddon) {
+                return false;
+            }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {
                 uint32_t new_str_index = kInvalidStrIndex;
                 if (backend_->call_register_streaming_file(
-                        static_cast<uint32_t>(entry.raw_entry_idx), new_str_index)) {
+                        static_cast<uint32_t>(entry.raw_entry_idx), new_str_index) &&
+                    valid_stream_index(new_str_index)) {
                     index_->mark_entry_state_if_generation(
                         gen, i, StreamEntryState::RegisteredAddon, new_str_index);
                     index_->record_addon_registered();
@@ -1115,6 +1585,21 @@ public:
                          entry.local_utf8_path.c_str(),
                          "asset already loaded in streaming memory; skipped safely");
             }
+            return false;
+        };
+        if (early_addons_only) {
+            early_addon_retry_.reconcile(*index_, reconcile);
+        } else {
+            uint64_t gen = 0u;
+            const auto snapshot = index_->snapshot_entries(&gen);
+            for (std::size_t i = 0u; i < snapshot.size(); ++i) {
+                reconcile(gen, i, snapshot[i]);
+            }
+            request_registered_map_types(*index_, summary,
+                [&](uint32_t str_index) { return backend_->request_map_types(str_index); },
+                [&](StreamEventKind kind, const char* path, const char* detail) {
+                    emit_log(kind, path, detail);
+                });
         }
         return summary;
     }
@@ -1133,6 +1618,8 @@ private:
     IStreamBackend* backend_ = nullptr;
     StreamLogFn log_fn_ = nullptr;
     void* log_user_ = nullptr;
+    std::atomic<bool> early_addons_{false};
+    EarlyAddonRetry early_addon_retry_{};
 };
 
 } // namespace vise_vfs

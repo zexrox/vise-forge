@@ -1,11 +1,12 @@
 #include "native_probe_1021.hpp"
+#include "../../scarlett_image.hpp"
 #include <windows.h>
 #include <cstring>
 
 namespace vise_vfs {
 namespace {
 std::uintptr_t word(const void* ptr, size_t offset = 0) noexcept {
-    std::uintptr_t value;
+    std::uintptr_t value = 0;
     std::memcpy(&value, static_cast<const char*>(ptr) + offset, sizeof value);
     return value;
 }
@@ -35,12 +36,12 @@ void* NativeProbe1021::select(const char* path) const noexcept {
     IMAGE_NT_HEADERS64 nt{};
     if (!ReadProcessMemory(GetCurrentProcess(), title, &dos, sizeof dos, nullptr) ||
         dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
-        static_cast<unsigned>(dos.e_lfanew) > 0xb06d000u - sizeof nt ||
+        dos.e_lfanew > 0x4000 ||
         !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(image_ + dos.e_lfanew),
                            &nt, sizeof nt, nullptr) ||
         nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt.FileHeader.TimeDateStamp != 0x6af783d4 || nt.OptionalHeader.SizeOfImage != 0xb06d000)
+        !vise::scarlett::checked_image(image_, nt.OptionalHeader.SizeOfImage, nt.FileHeader.TimeDateStamp).base)
         return nullptr;
     if (!std::strcmp(path, Phase2Probe<NativeProbe1021>::control_path) &&
         (reinterpret_cast<std::uintptr_t>(device_) != image_ + 0x74533e0 ||
@@ -191,7 +192,7 @@ bool NativeProbe1021::resource_matches(const char* path, const char* header, std
     alignas(16) std::array<unsigned char,32> info{};
     using Info = unsigned (*)(void*,const char*,void*);
     auto version = reinterpret_cast<Info>(image_ + 0x28c8040)(device_,path,info.data());
-    return version == 0x62 && !std::memcmp(info.data(),header,16) && word(info.data(),16) == size;
+    return version == 0x62u && !std::memcmp(info.data(), header, 16) && word(info.data(), 16) == size;
 }
 bool NativeProbe1021::regular(void* d, const char* path) const noexcept {
     using Attributes = DWORD (*)(void*, const char*);

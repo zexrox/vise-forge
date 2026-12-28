@@ -1,6 +1,9 @@
 #include "overlay_d3d11.hpp"
 
+#include "hid_gamepad.hpp"
 #include "input_nav.hpp"
+#include "menu_i18n.hpp"
+#include "menu_settings.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -14,10 +17,15 @@
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
+#include <wrl/client.h>
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
+#include "preview_dx11.hpp"
 #include <imgui_impl_win32.h>
+#include <vise.hpp>
+
+#include "overlay_boot_wait.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,6 +54,7 @@ constexpr DWORD kSndMemory    = 0x0004u;
 std::mutex g_overlay_lifecycle_mutex;
 
 using Clock = std::chrono::steady_clock;
+using Microsoft::WRL::ComPtr;
 
 // Clean-room documented Windows XInput ABI layouts (zero static import).
 struct XInputGamepadRaw {
@@ -111,6 +120,7 @@ public:
     ~XInputDynamic() {
         set_suppress_mask(0u);
         stop_vibration();
+        sdl3_.shutdown();
         if (mod_) {
             FreeLibrary(mod_);
             mod_ = nullptr;
@@ -131,156 +141,73 @@ public:
         return get_state_ != nullptr;
     }
 
-    [[nodiscard]] bool poll_buttons(std::int64_t now_ms, std::uint16_t& out_buttons) noexcept {
-        out_buttons = 0u;
+    [[nodiscard]] bool poll_snapshot(std::int64_t now_ms, GamepadSnapshot& out) noexcept {
+        out = GamepadSnapshot{};
+        GamepadSnapshot xi_snap{};
         if (get_state_ != nullptr) {
             XInputStateRaw st{};
             if (active_slot_ < 4u) {
                 if (get_state_(active_slot_, &st) == ERROR_SUCCESS) {
-                    out_buttons = st.Gamepad.wButtons;
-                    return true;
+                    xi_snap = make_xinput_gamepad_snapshot(
+                        st.Gamepad.wButtons,
+                        st.Gamepad.bLeftTrigger,
+                        st.Gamepad.bRightTrigger,
+                        st.Gamepad.sThumbLX,
+                        st.Gamepad.sThumbLY,
+                        st.Gamepad.sThumbRX,
+                        st.Gamepad.sThumbRY);
+                } else {
+                    active_slot_ = 4u;
+                    last_scan_ms_ = 0;
                 }
-                active_slot_ = 4u;
-                last_scan_ms_ = 0;
             }
-
-            if (now_ms - last_scan_ms_ >= 500) {
+            if (!xi_snap.connected && (now_ms - last_scan_ms_ >= 500)) {
                 last_scan_ms_ = now_ms;
                 for (DWORD slot = 0u; slot < 4u; ++slot) {
                     if (get_state_(slot, &st) == ERROR_SUCCESS) {
                         active_slot_ = slot;
-                        out_buttons = st.Gamepad.wButtons;
-                        return true;
+                        xi_snap = make_xinput_gamepad_snapshot(
+                            st.Gamepad.wButtons,
+                            st.Gamepad.bLeftTrigger,
+                            st.Gamepad.bRightTrigger,
+                            st.Gamepad.sThumbLX,
+                            st.Gamepad.sThumbLY,
+                            st.Gamepad.sThumbRX,
+                            st.Gamepad.sThumbRY);
+                        break;
                     }
                 }
             }
         }
-        // No XInput answer (missing XInput, or no Xbox slot): borrow a pad the runner
-        // already opened through its own SDL3.dll. Never SDL_OpenGamepad.
-        return poll_sdl3(now_ms, out_buttons);
-    }
 
-    [[nodiscard]] bool poll_sdl3(std::int64_t now_ms, std::uint16_t& out_buttons) noexcept {
-        (void)now_ms;
-        using GetPadsFn = std::uint32_t*(__cdecl*)(int*);
-        using FromIdFn = void*(__cdecl*)(std::uint32_t);
-        using ButtonFn = bool(__cdecl*)(void*, int);
-        using FreeFn = void(__cdecl*)(void*);
-        using LockFn = void(__cdecl*)();
-        using IsVirtFn = bool(__cdecl*)(std::uint32_t);
-
-        struct SdlApi {
-            HMODULE mod = nullptr;
-            GetPadsFn get_pads = nullptr;
-            FromIdFn from_id = nullptr;
-            ButtonFn button = nullptr;
-            FreeFn sdl_free = nullptr;
-            LockFn lock_js = nullptr;
-            LockFn unlock_js = nullptr;
-            IsVirtFn is_virt = nullptr;
-        };
-        static SdlApi api{};
-
-        const HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
-        if (sdl == nullptr) {
-            api = {};
-            return false;
-        }
-        if (api.mod != sdl) {
-            api = {};
-            api.mod = sdl;
-            api.get_pads = reinterpret_cast<GetPadsFn>(GetProcAddress(sdl, "SDL_GetGamepads"));
-            api.from_id = reinterpret_cast<FromIdFn>(GetProcAddress(sdl, "SDL_GetGamepadFromID"));
-            api.button = reinterpret_cast<ButtonFn>(GetProcAddress(sdl, "SDL_GetGamepadButton"));
-            api.sdl_free = reinterpret_cast<FreeFn>(GetProcAddress(sdl, "SDL_free"));
-            api.lock_js = reinterpret_cast<LockFn>(GetProcAddress(sdl, "SDL_LockJoysticks"));
-            api.unlock_js = reinterpret_cast<LockFn>(GetProcAddress(sdl, "SDL_UnlockJoysticks"));
-            api.is_virt = reinterpret_cast<IsVirtFn>(GetProcAddress(sdl, "SDL_IsJoystickVirtual"));
-        }
-        if (api.get_pads == nullptr || api.from_id == nullptr || api.button == nullptr ||
-            api.sdl_free == nullptr) {
-            return false;
+        GamepadSnapshot sdl_snap{};
+        try {
+            (void)sdl3_.poll(now_ms, sdl_snap);
+        } catch (...) {
+            sdl_snap = GamepadSnapshot{};
         }
 
-        // Joystick lock is optional. Take it only when both ends resolve, and drop it
-        // with RAII before this function returns. SDL mutexes are recursive, so the
-        // SDL calls below may lock again. Do not call out of SDL while it is held.
-        struct JoyLock {
-            LockFn unlock = nullptr;
-            bool held = false;
-            JoyLock() = default;
-            JoyLock(const JoyLock&) = delete;
-            JoyLock& operator=(const JoyLock&) = delete;
-            ~JoyLock() {
-                if (held && unlock != nullptr) {
-                    unlock();
-                }
+        out = merge_gamepad_snapshots(sdl_snap, xi_snap, last_active_backend_);
+        if (out.connected) {
+            if (out.has_any_activity()) {
+                last_active_backend_ = out.backend;
             }
-        };
-        struct IdsGuard {
-            FreeFn free_fn = nullptr;
-            void* ids = nullptr;
-            IdsGuard() = default;
-            IdsGuard(const IdsGuard&) = delete;
-            IdsGuard& operator=(const IdsGuard&) = delete;
-            ~IdsGuard() {
-                if (free_fn != nullptr && ids != nullptr) {
-                    free_fn(ids);
-                }
-            }
-        };
-
-        JoyLock joy_lock;
-        if (api.lock_js != nullptr && api.unlock_js != nullptr) {
-            api.lock_js();
-            joy_lock.unlock = api.unlock_js;
-            joy_lock.held = true;
+            active_backend_ = out.backend;
+            return true;
         }
-
-        int count = 0;
-        std::uint32_t* ids = api.get_pads(&count);
-        IdsGuard ids_guard;
-        ids_guard.free_fn = api.sdl_free;
-        ids_guard.ids = ids;
-        if (ids == nullptr || count <= 0) {
-            return false;
-        }
-
-        // SDL_GamepadButton -> XInput button bit. Snapshot while the joystick lock is held
-        // and the SDL_Gamepad* from this tick is still live. Never cache that pointer.
-        static constexpr struct { int sdl; std::uint16_t xi; } kMap[] = {
-            {0, 0x1000u}, {1, 0x2000u}, {2, 0x4000u}, {3, 0x8000u},
-            {4, 0x0020u}, {6, 0x0010u}, {9, 0x0100u}, {10, 0x0200u},
-            {11, 0x0001u}, {12, 0x0002u}, {13, 0x0004u}, {14, 0x0008u},
-        };
-
-        std::uint16_t bits = 0u;
-        bool found = false;
-        for (int i = 0; i < count; ++i) {
-            const std::uint32_t id = ids[i];
-            if (api.is_virt != nullptr && api.is_virt(id)) {
-                continue;
-            }
-            void* pad = api.from_id(id);
-            if (pad == nullptr) {
-                continue;
-            }
-            for (const auto& mapped : kMap) {
-                if (api.button(pad, mapped.sdl)) {
-                    bits = static_cast<std::uint16_t>(bits | mapped.xi);
-                }
-            }
-            found = true;
-            break;
-        }
-        if (!found) {
-            return false;
-        }
-        out_buttons = bits;
-        return true;
+        active_backend_ = GamepadBackend::None;
+        return false;
     }
 
     void trigger_pulse(WORD left_motor, WORD right_motor, std::int64_t now_ms, std::int64_t duration_ms) noexcept {
+        if (active_backend_ == GamepadBackend::Hid) {
+            return;
+        }
+        if (active_backend_ == GamepadBackend::Sdl3) {
+            const auto dur = static_cast<std::uint32_t>(std::clamp<std::int64_t>(duration_ms, 1, 1000));
+            sdl3_.rumble(left_motor, right_motor, dur);
+            return;
+        }
         if (!set_state_ || active_slot_ >= 4u) {
             return;
         }
@@ -319,6 +246,9 @@ private:
     bool vibrating_ = false;
     DWORD vib_slot_ = 4u;
     std::int64_t vib_until_ms_ = 0;
+    NativeGamepadPoller sdl3_{};
+    GamepadBackend active_backend_ = GamepadBackend::None;
+    GamepadBackend last_active_backend_ = GamepadBackend::None;
 };
 
 // In-memory IAT guard on the host runner's USER32.dll!GetAsyncKeyState import.
@@ -647,7 +577,7 @@ void run_noexcept_action(const char* stage, Fn&& fn) noexcept {
 }
 
 struct InputPoller {
-    RepeatButtonState toggle{};
+    MenuToggleKeys toggle{};
     RepeatButtonState up{};
     RepeatButtonState down{};
     RepeatButtonState page_up{};
@@ -703,18 +633,41 @@ struct InputPoller {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 
-    static char vk_to_filter_char(int vk, bool shift) noexcept {
-        if (vk >= 'A' && vk <= 'Z') {
-            return shift ? static_cast<char>(vk) : static_cast<char>(vk + ('a' - 'A'));
+    static std::string vk_to_filter_utf8(int vk, bool shift, bool altgr) {
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+            return std::string(1u, static_cast<char>('0' + (vk - VK_NUMPAD0)));
         }
-        if (vk >= '0' && vk <= '9' && !shift) {
-            return static_cast<char>(vk);
+        BYTE key_state[256]{};
+        if (shift) {
+            key_state[VK_SHIFT] = 0x80u;
+            key_state[VK_LSHIFT] = 0x80u;
         }
-        if (vk == VK_SPACE) return ' ';
-        if (vk == VK_OEM_MINUS) return shift ? '_' : '-';
-        if (vk == VK_OEM_PERIOD && !shift) return '.';
-        if (vk == VK_OEM_7 && !shift) return '\'';
-        return '\0';
+        if (altgr) {
+            key_state[VK_CONTROL] = 0x80u;
+            key_state[VK_LCONTROL] = 0x80u;
+            key_state[VK_MENU] = 0x80u;
+            key_state[VK_RMENU] = 0x80u;
+        }
+        if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
+            key_state[VK_CAPITAL] = 0x01u;
+        }
+        wchar_t buf[8]{};
+        const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+        const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 8, 0x04u);
+        if (n > 0) {
+            const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buf, n, nullptr, 0, nullptr, nullptr);
+            if (utf8_len > 0) {
+                std::string out(static_cast<std::size_t>(utf8_len), '\0');
+                if (WideCharToMultiByte(CP_UTF8, 0, buf, n, out.data(), utf8_len, nullptr, nullptr) == utf8_len) {
+                    return out;
+                }
+            }
+        }
+        if (n < 0) {
+            return {};
+        }
+        const char fallback = altgr ? '\0' : fallback_filter_char_us(vk, shift);
+        return fallback != '\0' ? std::string(1u, fallback) : std::string{};
     }
 
     void tick(MenuUi* ui,
@@ -733,35 +686,36 @@ struct InputPoller {
         }
 
         const MenuSettings cfg = ui->settings();
-        const int toggle_vk = cfg.toggle_vk > 0 ? cfg.toggle_vk : VK_F4;
-        const bool toggle_pressed = vk_down(toggle_vk) || vk_down(VK_INSERT);
-        if (toggle.poll(toggle_pressed, now_ms, false)) {
+        const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
+        const bool alt_down = vk_down(VK_MENU);
+        if (toggle.poll(toggle_keys[0], toggle_keys[1], alt_down, &vk_down)) {
             last_input_was_gamepad = false;
             ui->toggle_open();
         }
 
-        // XInput when a slot answers; otherwise the SDL3 pad the runner already opened.
-        if (cfg.gamepad_enabled) {
-            std::uint16_t pad_buttons = 0u;
-            if (xinput.poll_buttons(now_ms, pad_buttons)) {
-                const GamepadNavActions pad = gamepad.poll(
-                    pad_buttons, ui->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
-                if (pad.any()) {
-                    last_input_was_gamepad = true;
-                }
-                if (pad.toggle) {
-                    ui->toggle_open();
-                } else if (ui->is_open()) {
-                    if (pad.up)        run_noexcept_action("pad.up", [&]() { ui->nav_up(); });
-                    if (pad.down)      run_noexcept_action("pad.down", [&]() { ui->nav_down(); });
-                    if (pad.left)      run_noexcept_action("pad.left", [&]() { ui->nav_left(); });
-                    if (pad.right)     run_noexcept_action("pad.right", [&]() { ui->nav_right(); });
-                    if (pad.select)    run_noexcept_action("pad.select", [&]() { ui->nav_select(); });
-                    if (pad.back)      run_noexcept_action("pad.back", [&]() { ui->nav_back(); });
-                    if (pad.secondary) run_noexcept_action("pad.secondary", [&]() { ui->nav_secondary(); });
-                }
-            } else {
-                gamepad.reset_all();
+        // Merge dynamic SDL3 (DualSense/DualShock/Switch) with XInput (Xbox).
+        GamepadSnapshot pad_snap{};
+        const bool pad_connected = xinput.poll_snapshot(now_ms, pad_snap);
+        ui->set_active_gamepad(pad_snap.kind, pad_snap.backend, pad_snap.device_name);
+
+        if (cfg.gamepad_enabled && pad_connected) {
+            const GamepadNavActions pad = gamepad.poll_snapshot(
+                pad_snap, ui->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
+            if (pad.any()) {
+                last_input_was_gamepad = true;
+            }
+            if (pad.toggle) {
+                ui->toggle_open();
+            } else if (ui->is_open()) {
+                if (pad.up)        run_noexcept_action("pad.up", [&]() { ui->nav_up(); });
+                if (pad.down)      run_noexcept_action("pad.down", [&]() { ui->nav_down(); });
+                if (pad.page_up)   run_noexcept_action("pad.page_up", [&]() { ui->nav_page_up(); });
+                if (pad.page_down) run_noexcept_action("pad.page_down", [&]() { ui->nav_page_down(); });
+                if (pad.left)      run_noexcept_action("pad.left", [&]() { ui->nav_left(); });
+                if (pad.right)     run_noexcept_action("pad.right", [&]() { ui->nav_right(); });
+                if (pad.select)    run_noexcept_action("pad.select", [&]() { ui->nav_select(); });
+                if (pad.back)      run_noexcept_action("pad.back", [&]() { ui->nav_back(); });
+                if (pad.secondary) run_noexcept_action("pad.secondary", [&]() { ui->nav_secondary(); });
             }
         } else {
             gamepad.reset_all();
@@ -783,9 +737,15 @@ struct InputPoller {
                 last_input_was_gamepad = false;
                 run_noexcept_action("kbd.begin_filter", [&]() { ui->begin_filter(); });
                 reset_filter_keys();
-                // Pre-arm 'F' if Ctrl+F was used so 'f' isn't typed immediately.
+                // Pre-arm activating keys so '/' or 'f' isn't typed immediately into the filter.
                 if (ctrl_f_chord) {
-                    filter_keys[static_cast<std::size_t>('F')].was_down = true;
+                    filter_keys[static_cast<std::size_t>('F')].arm_held(now_ms);
+                }
+                if (vk_down(VK_OEM_2)) {
+                    filter_keys[static_cast<std::size_t>(VK_OEM_2)].arm_held(now_ms);
+                }
+                if (vk_down(VK_DIVIDE)) {
+                    filter_keys[static_cast<std::size_t>(VK_DIVIDE)].arm_held(now_ms);
                 }
                 return;
             }
@@ -826,19 +786,14 @@ struct InputPoller {
                 last_input_was_gamepad = false;
                 run_noexcept_action("kbd.filter_bs", [&]() { ui->filter_backspace(); });
             }
-            if (!ctrl_held) {
-                static constexpr int kPrintableVks[] = {
-                    'A','B','C','D','E','F','G','H','I','J','K','L','M',
-                    'N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
-                    '0','1','2','3','4','5','6','7','8','9',
-                    VK_SPACE, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_7,
-                };
-                for (int vk : kPrintableVks) {
+            const bool altgr_held = vk_down(VK_RMENU) && vk_down(VK_LCONTROL);
+            if (!ctrl_held || altgr_held) {
+                for (int vk : kPrintableFilterVks) {
                     if (filter_keys[static_cast<std::size_t>(vk)].poll(vk_down(vk), now_ms, true)) {
-                        const char ch = vk_to_filter_char(vk, shift_held);
-                        if (ch != '\0') {
+                        const std::string utf8 = vk_to_filter_utf8(vk, shift_held, altgr_held);
+                        if (!utf8.empty()) {
                             last_input_was_gamepad = false;
-                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_char(ch); });
+                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_utf8(utf8); });
                         }
                     }
                 }
@@ -864,7 +819,7 @@ struct InputPoller {
             last_input_was_gamepad = false;
             run_noexcept_action("kbd.page_down", [&]() { ui->nav_page_down(); });
         }
-        if (home.poll(vk_down(VK_HOME), now_ms, false)) {
+        if (home.poll(menu_home_key_is_free(cfg.toggle_vk) && vk_down(VK_HOME), now_ms, false)) {
             last_input_was_gamepad = false;
             run_noexcept_action("kbd.home", [&]() { ui->nav_home(); });
         }
@@ -926,10 +881,10 @@ BOOL CALLBACK enum_game_windows_proc(HWND hwnd, LPARAM lparam) {
 
     // Reject tool, layered, transparent, or non-activating helper/overlay windows
     // (e.g. ReVIctory/Vesper helper windows or other in-process overlays).
+    // A real game window can use WS_EX_NOREDIRECTIONBITMAP for composition.
     const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     constexpr LONG_PTR kExcludedExStyles =
-        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-        WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+        WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
     if ((ex_style & kExcludedExStyles) != 0) {
         return TRUE;
     }
@@ -1051,15 +1006,138 @@ void clamp_rect_to_target_monitor(HWND target_hwnd, const RECT& target_rect, REC
     io_rect.bottom = io_rect.top + h;
 }
 
+bool overlay_window_alive(HWND hwnd) noexcept {
+    return hwnd != nullptr && IsWindow(hwnd) != FALSE;
+}
+
+HWND overlay_owner_hwnd(HWND overlay) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return nullptr;
+    }
+    return reinterpret_cast<HWND>(GetWindowLongPtrW(overlay, GWLP_HWNDPARENT));
+}
+
+// Minimized, destroyed, or the overlay itself is not a usable owner. An owned
+// popup is hidden while its owner is iconic, and it is destroyed with the owner.
+HWND desired_overlay_owner(HWND overlay, HWND game) noexcept {
+    if (!overlay_window_alive(game) || game == overlay || IsIconic(game)) {
+        return nullptr;
+    }
+    return game;
+}
+
+void bind_overlay_owner(HWND overlay, HWND game) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return;
+    }
+    const HWND desired = desired_overlay_owner(overlay, game);
+    if (overlay_owner_hwnd(overlay) == desired) {
+        return;
+    }
+    SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(desired));
+}
+
+bool game_window_looks_exclusive_fullscreen(HWND game) noexcept {
+    if (!overlay_window_alive(game) || IsIconic(game)) {
+        return false;
+    }
+    RECT window_rect{};
+    if (!GetWindowRect(game, &window_rect)) {
+        return false;
+    }
+    const HMONITOR monitor = MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST);
+    if (monitor == nullptr) {
+        return false;
+    }
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) {
+        return false;
+    }
+    constexpr LONG slop = 2;
+    const RECT& monitor_rect = info.rcMonitor;
+    if (window_rect.left > monitor_rect.left + slop ||
+        window_rect.top > monitor_rect.top + slop ||
+        window_rect.right < monitor_rect.right - slop ||
+        window_rect.bottom < monitor_rect.bottom - slop) {
+        return false;
+    }
+    const LONG_PTR style = GetWindowLongPtrW(game, GWL_STYLE);
+    return (style & (WS_CAPTION | WS_THICKFRAME)) == 0;
+}
+
+// GW_HWNDPREV is the window above us. The game, or any non-topmost window,
+// means the overlay has been buried.
+bool overlay_z_order_stale(HWND overlay, HWND game) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return false;
+    }
+    const HWND previous = GetWindow(overlay, GW_HWNDPREV);
+    if (previous == nullptr) {
+        return false;
+    }
+    if (previous == game) {
+        return true;
+    }
+    if (!overlay_window_alive(previous)) {
+        return false;
+    }
+    return (GetWindowLongPtrW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+}
+
+UINT overlay_pos_flags(HWND overlay, UINT extra) noexcept {
+    UINT flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | extra;
+    if (!overlay_window_alive(overlay_owner_hwnd(overlay))) {
+        flags |= SWP_NOOWNERZORDER;
+    }
+    return flags;
+}
+
+HWND overlay_insert_after(bool wine_runtime, bool game_foreground, HWND game) noexcept {
+    if (wine_runtime || game_foreground) {
+        return HWND_TOPMOST;
+    }
+    return game;
+}
+
+void sync_overlay_topmost_style(HWND overlay, bool want_topmost) noexcept {
+    if (!overlay_window_alive(overlay)) {
+        return;
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+    if (want_topmost) {
+        if ((ex & WS_EX_TOPMOST) == 0) {
+            SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
+        }
+    } else if ((ex & WS_EX_TOPMOST) != 0) {
+        SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_TOPMOST));
+    }
+}
+
+// Raise only when asked. Wine keeps TOPMOST for the whole time the overlay is
+// shown so a Wayland compositor does not bury the unowned popup. On Windows,
+// drop TOPMOST while the game is not the foreground app.
+void raise_overlay_above_game(HWND overlay, HWND game, bool wine_runtime,
+                              bool game_foreground, bool show) noexcept {
+    if (!overlay_window_alive(overlay) || !overlay_window_alive(game)) {
+        return;
+    }
+    const bool want_topmost = wine_runtime || game_foreground;
+    sync_overlay_topmost_style(overlay, want_topmost);
+    const UINT extra = SWP_NOMOVE | SWP_NOSIZE | (show ? SWP_SHOWWINDOW : 0u);
+    SetWindowPos(overlay, overlay_insert_after(wine_runtime, game_foreground, game),
+                 0, 0, 0, 0, overlay_pos_flags(overlay, extra));
+}
+
 // Verifies and enforces mandatory click-through extended window styles so mouse
-// input to the game window is NEVER intercepted.
+// input to the game window is NEVER intercepted. TOPMOST is adjusted when the
+// overlay is shown, focus or owner changes, or z-order has gone stale.
 void ensure_click_through_styles(HWND hwnd, bool use_noredirection_bitmap) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
     }
     constexpr LONG_PTR kRequiredExStyles =
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ((cur & kRequiredExStyles) != kRequiredExStyles) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur | kRequiredExStyles);
@@ -1078,8 +1156,12 @@ bool file_exists_ansi(const char* path) noexcept {
 
 ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
     static constexpr ImWchar kOverlayGlyphRanges[] = {
-        0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement
+        0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement (es, pt-BR, de, fr accents)
+        0x0100, 0x024F, // Latin Extended-A & B (œ, Œ, Ÿ, Central/Eastern European)
+        0x0400, 0x052F, // Cyrillic + Cyrillic Supplement (ru)
         0x2010, 0x2027, // General Punctuation (en-dash, em-dash, quotes, bullet, ellipsis)
+        0x20AC, 0x20AC, // Euro sign
+        0x2190, 0x2199, // Arrows
         0,
     };
 
@@ -1098,6 +1180,161 @@ ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t 
     return nullptr;
 }
 
+// Banner wordmark only. Rasterize at the size draw_vise_banner actually paints
+// (up to ~75px) so VISE is not a 30px atlas scaled up on 1080p/1440p/4K.
+ImFont* load_title_font(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
+    static constexpr ImWchar kTitleAsciiRanges[] = {
+        0x0020, 0x007E,
+        0,
+    };
+
+    ImFontConfig cfg{};
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = false;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        if (file_exists_ansi(candidates[i])) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kTitleAsciiRanges)) {
+                return f;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void merge_cjk_fallback_font(ImGuiIO& io,
+                             const char* const* candidates,
+                             std::size_t count,
+                             float size_px,
+                             const ImWchar* glyph_ranges) {
+    if (!glyph_ranges || glyph_ranges[0] == 0) {
+        return;
+    }
+    ImFontConfig cfg{};
+    cfg.MergeMode = true;
+    // OversampleH = 1 prevents dropped thin Hanzi strokes in high-density CJK atlases.
+    cfg.OversampleH = 1;
+    cfg.OversampleV = 1;
+    cfg.PixelSnapH = true;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        if (file_exists_ansi(candidates[i])) {
+            if (io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, glyph_ranges) != nullptr) {
+                return;
+            }
+        }
+    }
+}
+
+void build_d3d11_overlay_fonts(ImGuiIO& io,
+                               bool include_full_cjk,
+                               ImVector<ImWchar>& cjk_ranges,
+                               ImFont*& body_font,
+                               ImFont*& bold_font,
+                               ImFont*& title_font) {
+    io.Fonts->Clear();
+    io.Fonts->TexDesiredWidth = include_full_cjk ? 4096 : 2048;
+
+    static constexpr const char* kBodyFonts[] = {
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+    };
+    static constexpr const char* kBoldFonts[] = {
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+    };
+    static constexpr const char* kTitleFonts[] = {
+        "C:\\Windows\\Fonts\\georgiaz.ttf",
+        "C:\\Windows\\Fonts\\georgiab.ttf",
+        "C:\\Windows\\Fonts\\timesbi.ttf",
+    };
+    static constexpr const char* kKoreanBodyFonts[] = {
+        "C:\\Windows\\Fonts\\malgun.ttf",
+    };
+    static constexpr const char* kKoreanBoldFonts[] = {
+        "C:\\Windows\\Fonts\\malgunbd.ttf",
+        "C:\\Windows\\Fonts\\malgun.ttf",
+    };
+    static constexpr const char* kCjkBodyFonts[] = {
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+    };
+    static constexpr const char* kCjkBoldFonts[] = {
+        "C:\\Windows\\Fonts\\msyhbd.ttc",
+        "C:\\Windows\\Fonts\\msyhbd.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+    };
+
+    // Build exact fallback glyph range for codepoints not already covered by the primary
+    // Latin/Latin-Extended/Cyrillic font (so Segoe UI renders es/pt-BR/de/fr/ru natively,
+    // while YaHei merges cleanly for CJK and other scripts).
+    cjk_ranges.clear();
+    ImFontGlyphRangesBuilder builder;
+    bool has_hangul = false;
+    const std::string corpus = global_menu_i18n().collect_active_utf8_corpus();
+    if (!corpus.empty()) {
+        std::size_t cpos = 0u;
+        std::uint32_t cp = 0u;
+        while (decode_utf8_codepoint(corpus, cpos, cp)) {
+            const bool in_primary =
+                (cp >= 0x0020u && cp <= 0x024Fu) ||
+                (cp >= 0x0400u && cp <= 0x052Fu) ||
+                (cp >= 0x2010u && cp <= 0x2027u) ||
+                cp == 0x20ACu ||
+                (cp >= 0x2190u && cp <= 0x2199u);
+            if (!in_primary && cp > 0x007Fu && cp <= 0xFFFFu) {
+                builder.AddChar(static_cast<ImWchar>(cp));
+                if (cp >= 0xAC00u && cp <= 0xD7A3u) {
+                    has_hangul = true;
+                }
+            }
+        }
+    }
+    if (include_full_cjk) {
+        static constexpr ImWchar kCjkPunctRanges[] = {
+            0x3000, 0x303F, // CJK Symbols and Punctuation
+            0xFF00, 0xFFEF, // Halfwidth and Fullwidth Forms
+            0,
+        };
+        builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        builder.AddRanges(kCjkPunctRanges);
+    }
+    builder.BuildRanges(&cjk_ranges);
+    const ImWchar* ranges_ptr = cjk_ranges.empty() ? nullptr : cjk_ranges.Data;
+
+    body_font = load_first_font(io, kBodyFonts, 2, 17.0f);
+    if (!body_font) {
+        body_font = io.Fonts->AddFontDefault();
+    }
+    if (body_font && ranges_ptr) {
+        merge_cjk_fallback_font(io, kCjkBodyFonts, 4, 17.5f, ranges_ptr);
+        if (has_hangul) {
+            merge_cjk_fallback_font(io, kKoreanBodyFonts, 1, 17.5f, ranges_ptr);
+        }
+    }
+
+    bold_font = load_first_font(io, kBoldFonts, 2, 17.0f);
+    if (bold_font && ranges_ptr) {
+        merge_cjk_fallback_font(io, kCjkBoldFonts, 4, 17.5f, ranges_ptr);
+        if (has_hangul) {
+            merge_cjk_fallback_font(io, kKoreanBoldFonts, 2, 17.5f, ranges_ptr);
+        }
+    } else if (!bold_font) {
+        bold_font = body_font;
+    }
+
+    title_font = load_title_font(io, kTitleFonts, 3, 72.0f);
+    if (!title_font) {
+        title_font = bold_font;
+    }
+
+    (void)io.Fonts->Build();
+}
+
 LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_NCHITTEST:
@@ -1110,17 +1347,13 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             // Overlay geometry tracks the game window's physical client rect directly.
             return 0;
         case WM_CLOSE:
-            // Hide immediately so no frame ever lingers, and defer DestroyWindow
-            // until after D3D11/ImGui shutdown in thread_main().
+            // The overlay window is replaceable. Only stop() ends the worker;
+            // discard this HWND after releasing its graphics resources.
             ShowWindow(hwnd, SW_HIDE);
-            PostQuitMessage(0);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
             return 0;
         case WM_DESTROY:
-            // Only terminate the overlay loop on unexpected/external destruction;
-            // internal HWND recreation during fallback/recovery marks GWLP_USERDATA = 1.
-            if (GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0) {
-                PostQuitMessage(0);
-            }
+            // thread_main() detects a destroyed HWND and recreates it on demand.
             return 0;
         default:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1134,29 +1367,48 @@ enum class RenderMode {
 };
 
 using DCompositionCreateDeviceFn = HRESULT(STDAPICALLTYPE*)(IDXGIDevice*, REFIID, void**);
+constexpr DXGI_FORMAT kOverlayFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 HWND create_overlay_window(HINSTANCE hinst,
                            bool use_noredirection_bitmap,
-                           int x, int y, int w, int h) noexcept {
+                           int x, int y, int w, int h,
+                           HWND owner) noexcept {
     // WS_EX_LAYERED | WS_EX_TRANSPARENT is mandatory on Windows 10/11 for cross-thread
     // top-level mouse click-through; WS_EX_TRANSPARENT alone still intercepts mouse input
     // from other threads (breaking native mouse capture such as CNF-Larp).
-    DWORD ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    if (use_noredirection_bitmap) {
-        ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+    // The game HWND is the owner so Win32 and Wine publish WM_TRANSIENT_FOR and the
+    // popup stays above an exclusive-fullscreen client. A failed owned create retries
+    // unowned. Never destroy the game window.
+    DWORD ex_style = static_cast<DWORD>(overlay_window_ex_style(use_noredirection_bitmap));
+    HWND parent = nullptr;
+    if (owner != nullptr && IsWindow(owner) && !IsIconic(owner)) {
+        parent = owner;
     }
 
+    const int width = std::max(w, 16);
+    const int height = std::max(h, 16);
     HWND hwnd = CreateWindowExW(
         ex_style,
         kOverlayClassName,
-        L"Vise Forge Overlay",
+        L"VISE Menu Overlay",
         WS_POPUP,
-        x, y, std::max(w, 16), std::max(h, 16),
-        nullptr,
+        x, y, width, height,
+        parent,
         nullptr,
         hinst,
         nullptr);
+    if (!hwnd && parent != nullptr) {
+        hwnd = CreateWindowExW(
+            ex_style,
+            kOverlayClassName,
+            L"VISE Menu Overlay",
+            WS_POPUP,
+            x, y, width, height,
+            nullptr,
+            nullptr,
+            hinst,
+            nullptr);
+    }
     if (!hwnd) {
         return nullptr;
     }
@@ -1175,10 +1427,15 @@ struct D3D11State {
     ID3D11DeviceContext* context = nullptr;
     IDXGISwapChain1* swap_chain = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
+    HMODULE d3d11_sys_mod = nullptr;
     HMODULE dcomp_mod = nullptr;
     IDCompositionDevice* dcomp_device = nullptr;
     IDCompositionTarget* dcomp_target = nullptr;
     IDCompositionVisual* dcomp_visual = nullptr;
+    ComPtr<IDCompositionSurface> dcomp_surface;
+    ComPtr<ID3D11Texture2D> render_texture;
+    ComPtr<ID3D11Device> composition_d3d_device;
+    ComPtr<ID3D11DeviceContext> composition_context;
     UINT width = 0;
     UINT height = 0;
 
@@ -1186,7 +1443,9 @@ struct D3D11State {
                 HWND& io_hwnd,
                 std::atomic<std::uintptr_t>& overlay_hwnd_atom,
                 int init_x, int init_y,
-                UINT init_w, UINT init_h) {
+                UINT init_w, UINT init_h,
+                HWND owner,
+                bool allow_composition, HRESULT& composition_hr) {
         release();
         if (init_w == 0 || init_h == 0 ||
             init_w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -1200,8 +1459,22 @@ struct D3D11State {
         };
         D3D_FEATURE_LEVEL created_level{};
 
+        // Resolve D3D11CreateDevice from System32 when available so a local
+        // d3d11.dll graphics proxy (e.g. ReShade) cannot wrap our separate
+        // overlay device if the D3D11 backend is active.
+        auto create_d3d11_device = &D3D11CreateDevice;
+        if (!d3d11_sys_mod) {
+            d3d11_sys_mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        if (d3d11_sys_mod) {
+            if (auto* sys_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(
+                    GetProcAddress(d3d11_sys_mod, "D3D11CreateDevice"))) {
+                create_d3d11_device = sys_create;
+            }
+        }
+
         constexpr UINT create_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        HRESULT hr = D3D11CreateDevice(
+        HRESULT hr = create_d3d11_device(
             nullptr,
             D3D_DRIVER_TYPE_HARDWARE,
             nullptr,
@@ -1214,7 +1487,7 @@ struct D3D11State {
             &context);
 
         if (FAILED(hr)) {
-            hr = D3D11CreateDevice(
+            hr = create_d3d11_device(
                 nullptr,
                 D3D_DRIVER_TYPE_WARP,
                 nullptr,
@@ -1232,127 +1505,53 @@ struct D3D11State {
             return false;
         }
 
-        IDXGIDevice* dxgi_device = nullptr;
-        IDXGIAdapter* dxgi_adapter = nullptr;
-        IDXGIFactory2* dxgi_factory = nullptr;
-
-        hr = device->QueryInterface(IID_PPV_ARGS(&dxgi_device));
-        if (SUCCEEDED(hr) && dxgi_device) {
-            hr = dxgi_device->GetAdapter(&dxgi_adapter);
-        }
-        if (SUCCEEDED(hr) && dxgi_adapter) {
-            hr = dxgi_adapter->GetParent(IID_PPV_ARGS(&dxgi_factory));
-        }
-
         auto destroy_hwnd = [&]() {
             if (io_hwnd) {
                 overlay_hwnd_atom.store(0, std::memory_order_release);
                 if (IsWindow(io_hwnd)) {
-                    SetWindowLongPtrW(io_hwnd, GWLP_USERDATA, 1);
                     DestroyWindow(io_hwnd);
                 }
                 io_hwnd = nullptr;
             }
         };
 
-        auto release_dcomp_only = [&]() {
-            if (dcomp_visual) {
-                dcomp_visual->Release();
-                dcomp_visual = nullptr;
-            }
-            if (dcomp_target) {
-                dcomp_target->Release();
-                dcomp_target = nullptr;
-            }
-            if (dcomp_device) {
-                dcomp_device->Release();
-                dcomp_device = nullptr;
-            }
-            if (dcomp_mod) {
-                FreeLibrary(dcomp_mod);
-                dcomp_mod = nullptr;
-            }
-            if (swap_chain) {
-                swap_chain->Release();
-                swap_chain = nullptr;
-            }
-        };
-
-        // Path 1: Native Windows DirectComposition (per-pixel premultiplied alpha).
-        // Skipped under Wine/Proton where dcomp.dll stubs can yield opaque frames;
-        // Wine/DXVK goes directly to the compact click-through HwndFallback path.
-        bool created_swapchain = false;
-        const bool wine_runtime = is_running_under_wine();
-        if (!wine_runtime && SUCCEEDED(hr) && dxgi_factory && dxgi_device) {
-            dcomp_mod = LoadLibraryW(L"dcomp.dll");
-            auto dcomp_create = dcomp_mod
-                ? reinterpret_cast<DCompositionCreateDeviceFn>(
-                      GetProcAddress(dcomp_mod, "DCompositionCreateDevice"))
-                : nullptr;
-
-            if (dcomp_create) {
-                if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
-                    destroy_hwnd();
-                    io_hwnd = create_overlay_window(
-                        hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
-                    overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
-                }
-
-                if (io_hwnd) {
-                    DXGI_SWAP_CHAIN_DESC1 sd{};
-                    sd.Width = init_w;
-                    sd.Height = init_h;
-                    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                    sd.Stereo = FALSE;
-                    sd.SampleDesc.Count = 1;
-                    sd.SampleDesc.Quality = 0;
-                    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                    sd.BufferCount = 2;
-                    sd.Scaling = DXGI_SCALING_STRETCH;
-                    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-                    sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-                    sd.Flags = 0;
-
-                    HRESULT dc_hr = dxgi_factory->CreateSwapChainForComposition(
-                        device, &sd, nullptr, &swap_chain);
-                    if (SUCCEEDED(dc_hr) && swap_chain) {
-                        dc_hr = dcomp_create(dxgi_device, IID_PPV_ARGS(&dcomp_device));
-                    }
-                    if (SUCCEEDED(dc_hr) && dcomp_device) {
-                        dc_hr = dcomp_device->CreateTargetForHwnd(io_hwnd, TRUE, &dcomp_target);
-                    }
-                    if (SUCCEEDED(dc_hr) && dcomp_device) {
-                        dc_hr = dcomp_device->CreateVisual(&dcomp_visual);
-                    }
-                    if (SUCCEEDED(dc_hr) && dcomp_visual && dcomp_target) {
-                        dc_hr = dcomp_visual->SetContent(swap_chain);
-                        if (SUCCEEDED(dc_hr)) {
-                            dc_hr = dcomp_target->SetRoot(dcomp_visual);
-                        }
-                        if (SUCCEEDED(dc_hr)) {
-                            dc_hr = dcomp_device->Commit();
-                        }
-                    }
-
-                    if (SUCCEEDED(dc_hr) && swap_chain && dcomp_device && dcomp_target && dcomp_visual) {
-                        mode = RenderMode::DirectComposition;
-                        created_swapchain = true;
-                    } else {
-                        release_dcomp_only();
-                    }
-                }
-            } else {
-                release_dcomp_only();
-            }
-        }
-
-        // Path 2: Standard HWND swapchain fallback for Wine / DXVK where
-        // CreateSwapChainForComposition is unimplemented.
-        if (!created_swapchain && SUCCEEDED(hr) && dxgi_factory) {
-            if (!io_hwnd || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
+        if (allow_composition) {
+            if (!IsWindow(io_hwnd) || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0) {
                 destroy_hwnd();
                 io_hwnd = create_overlay_window(
-                    hinst, false, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h));
+                    hinst, true, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h),
+                    owner);
+                overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
+            }
+            composition_hr = E_FAIL;
+            if (io_hwnd) {
+                (void)run_guarded_phase("composition.create", [&]() {
+                    composition_hr = create_composition(io_hwnd, init_w, init_h);
+                });
+            }
+            if (SUCCEEDED(composition_hr)) {
+                mode = RenderMode::DirectComposition;
+                return true;
+            }
+            release_rtv();
+            release_composition();
+        }
+
+        // The compact HWND path works on Wine/DXVK and when native composition fails.
+        ComPtr<IDXGIDevice> dxgi_device;
+        ComPtr<IDXGIAdapter> dxgi_adapter;
+        ComPtr<IDXGIFactory2> dxgi_factory;
+        hr = device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()));
+        if (SUCCEEDED(hr))
+            hr = dxgi_device->GetAdapter(dxgi_adapter.GetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = dxgi_adapter->GetParent(IID_PPV_ARGS(dxgi_factory.GetAddressOf()));
+        if (SUCCEEDED(hr)) {
+            if (!IsWindow(io_hwnd) || (GetWindowLongPtrW(io_hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
+                destroy_hwnd();
+                io_hwnd = create_overlay_window(
+                    hinst, false, init_x, init_y, static_cast<int>(init_w), static_cast<int>(init_h),
+                    owner);
                 overlay_hwnd_atom.store(reinterpret_cast<std::uintptr_t>(io_hwnd), std::memory_order_release);
             }
 
@@ -1365,7 +1564,7 @@ struct D3D11State {
                     DXGI_SWAP_CHAIN_DESC1 sd{};
                     sd.Width = init_w;
                     sd.Height = init_h;
-                    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    sd.Format = kOverlayFormat;
                     sd.Stereo = FALSE;
                     sd.SampleDesc.Count = 1;
                     sd.SampleDesc.Quality = 0;
@@ -1381,7 +1580,6 @@ struct D3D11State {
                     if (SUCCEEDED(hw_hr) && swap_chain) {
                         (void)dxgi_factory->MakeWindowAssociation(io_hwnd, DXGI_MWA_NO_ALT_ENTER);
                         mode = RenderMode::HwndFallback;
-                        created_swapchain = true;
                         break;
                     }
                     if (swap_chain) {
@@ -1392,17 +1590,7 @@ struct D3D11State {
             }
         }
 
-        if (dxgi_factory) {
-            dxgi_factory->Release();
-        }
-        if (dxgi_adapter) {
-            dxgi_adapter->Release();
-        }
-        if (dxgi_device) {
-            dxgi_device->Release();
-        }
-
-        if (!created_swapchain || !swap_chain || !io_hwnd) {
+        if (!swap_chain || !io_hwnd) {
             release();
             return false;
         }
@@ -1414,6 +1602,129 @@ struct D3D11State {
             return false;
         }
         return true;
+    }
+
+    HRESULT create_composition(HWND hwnd, UINT w, UINT h) {
+        // Resolve the owning device through a DXGI resource. The device returned
+        // by D3D11CreateDevice itself can also be a graphics middleware proxy.
+        ComPtr<ID3D11Texture2D> probe;
+        HRESULT hr = create_render_texture(device, 1u, 1u, probe.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        ComPtr<IDXGISurface> dxgi_surface;
+        hr = probe.As(&dxgi_surface);
+        if (FAILED(hr))
+            return hr;
+        hr = dxgi_surface->GetDevice(IID_PPV_ARGS(composition_d3d_device.GetAddressOf()));
+        if (FAILED(hr))
+            return hr;
+        composition_d3d_device->GetImmediateContext(composition_context.GetAddressOf());
+        ComPtr<IDXGIDevice> dxgi_device;
+        hr = composition_d3d_device.As(&dxgi_device);
+        if (FAILED(hr))
+            return hr;
+
+        dcomp_mod = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dcomp_mod)
+            return HRESULT_FROM_WIN32(GetLastError());
+        const auto create_device = reinterpret_cast<DCompositionCreateDeviceFn>(
+            GetProcAddress(dcomp_mod, "DCompositionCreateDevice"));
+        if (!create_device)
+            return HRESULT_FROM_WIN32(GetLastError());
+
+        hr = create_device(dxgi_device.Get(), IID_PPV_ARGS(&dcomp_device));
+        if (SUCCEEDED(hr))
+            hr = dcomp_device->CreateTargetForHwnd(hwnd, TRUE, &dcomp_target);
+        if (SUCCEEDED(hr))
+            hr = dcomp_device->CreateVisual(&dcomp_visual);
+        if (SUCCEEDED(hr))
+            hr = dcomp_target->SetRoot(dcomp_visual);
+        if (SUCCEEDED(hr))
+            hr = create_composition_surface(w, h);
+        if (FAILED(hr))
+            return hr;
+
+        const float transparent[4]{};
+        composition_context->ClearRenderTargetView(rtv, transparent);
+        return present_composition();
+    }
+
+    static HRESULT create_render_texture(ID3D11Device* owner, UINT w, UINT h, ID3D11Texture2D** texture) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 1u;
+        desc.ArraySize = 1u;
+        desc.Format = kOverlayFormat;
+        desc.SampleDesc.Count = 1u;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        return owner->CreateTexture2D(&desc, nullptr, texture);
+    }
+
+    HRESULT create_composition_surface(UINT w, UINT h) {
+        ComPtr<IDCompositionSurface> surface;
+        HRESULT hr = dcomp_device->CreateSurface(
+            w, h, kOverlayFormat, DXGI_ALPHA_MODE_PREMULTIPLIED, surface.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+
+        ComPtr<ID3D11Texture2D> texture;
+        hr = create_render_texture(composition_d3d_device.Get(), w, h, texture.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        ComPtr<ID3D11RenderTargetView> view;
+        hr = composition_d3d_device->CreateRenderTargetView(texture.Get(), nullptr, view.GetAddressOf());
+        if (FAILED(hr))
+            return hr;
+        hr = dcomp_visual->SetContent(surface.Get());
+        if (FAILED(hr))
+            return hr;
+
+        composition_context->OMSetRenderTargets(0, nullptr, nullptr);
+        release_rtv();
+        rtv = view.Detach();
+        render_texture = std::move(texture);
+        dcomp_surface = std::move(surface);
+        width = w;
+        height = h;
+        return S_OK;
+    }
+
+    HRESULT present_composition() {
+        ComPtr<IDXGISurface2> surface;
+        POINT offset{};
+        HRESULT hr = dcomp_surface->BeginDraw(nullptr, IID_PPV_ARGS(surface.GetAddressOf()), &offset);
+        if (FAILED(hr))
+            return hr;
+
+        // The target may be a tile within a larger texture. Copy just this
+        // frame at the compositor's offset and leave neighboring pixels alone.
+        ComPtr<ID3D11Texture2D> destination;
+        UINT subresource = 0u;
+        hr = surface->GetResource(IID_PPV_ARGS(destination.GetAddressOf()), &subresource);
+        if (SUCCEEDED(hr)) {
+            const D3D11_BOX frame{0u, 0u, 0u, width, height, 1u};
+            composition_context->OMSetRenderTargets(0, nullptr, nullptr);
+            composition_context->CopySubresourceRegion(
+                destination.Get(), subresource, static_cast<UINT>(offset.x),
+                static_cast<UINT>(offset.y), 0u, render_texture.Get(), 0u, &frame);
+        }
+        const HRESULT end_hr = dcomp_surface->EndDraw();
+        if (FAILED(hr))
+            return hr;
+        return FAILED(end_hr) ? end_hr : dcomp_device->Commit();
+    }
+
+    HRESULT present() {
+        return mode == RenderMode::DirectComposition ? present_composition() : swap_chain->Present(1, 0);
+    }
+
+    ID3D11Device* render_device() const noexcept {
+        return composition_d3d_device ? composition_d3d_device.Get() : device;
+    }
+
+    ID3D11DeviceContext* render_context() const noexcept {
+        return composition_context ? composition_context.Get() : context;
     }
 
     bool create_rtv() {
@@ -1438,41 +1749,31 @@ struct D3D11State {
         }
     }
 
-    bool resize(UINT new_w, UINT new_h, bool& out_device_lost) {
-        out_device_lost = false;
-        if (!swap_chain || !context || !device || new_w == 0 || new_h == 0 ||
+    HRESULT resize(UINT new_w, UINT new_h) {
+        if (!context || !device || new_w == 0 || new_h == 0 ||
             new_w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             new_h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
-            return false;
+            return E_INVALIDARG;
         }
         if (new_w == width && new_h == height && rtv != nullptr) {
-            return true;
+            return S_OK;
         }
+        if (mode == RenderMode::DirectComposition)
+            return create_composition_surface(new_w, new_h);
+
         context->OMSetRenderTargets(0, nullptr, nullptr);
         release_rtv();
-        const HRESULT hr = swap_chain->ResizeBuffers(0, new_w, new_h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
-        if (FAILED(hr)) {
-            out_device_lost = is_device_lost_hr(hr) ||
-                              is_device_lost_hr(device->GetDeviceRemovedReason());
-            return false;
-        }
+        const HRESULT hr = swap_chain->ResizeBuffers(0, new_w, new_h, kOverlayFormat, 0);
+        if (FAILED(hr))
+            return hr;
         width = new_w;
         height = new_h;
-        if (!create_rtv()) {
-            out_device_lost = is_device_lost_hr(device->GetDeviceRemovedReason());
-            return false;
-        }
-        if (dcomp_device) {
-            (void)dcomp_device->Commit();
-        }
-        return true;
+        return create_rtv() ? S_OK : E_FAIL;
     }
 
-    void release() noexcept {
-        if (context) {
-            context->OMSetRenderTargets(0, nullptr, nullptr);
-        }
-        release_rtv();
+    void release_composition() noexcept {
+        dcomp_surface.Reset();
+        render_texture.Reset();
         if (dcomp_visual) {
             dcomp_visual->Release();
             dcomp_visual = nullptr;
@@ -1489,6 +1790,15 @@ struct D3D11State {
             FreeLibrary(dcomp_mod);
             dcomp_mod = nullptr;
         }
+        composition_context.Reset();
+        composition_d3d_device.Reset();
+    }
+
+    void release() noexcept {
+        if (auto* active_context = render_context())
+            active_context->OMSetRenderTargets(0, nullptr, nullptr);
+        release_rtv();
+        release_composition();
         if (swap_chain) {
             swap_chain->Release();
             swap_chain = nullptr;
@@ -1500,6 +1810,10 @@ struct D3D11State {
         if (device) {
             device->Release();
             device = nullptr;
+        }
+        if (d3d11_sys_mod) {
+            FreeLibrary(d3d11_sys_mod);
+            d3d11_sys_mod = nullptr;
         }
         mode = RenderMode::None;
         width = 0;
@@ -1517,7 +1831,9 @@ OverlayD3D11::~OverlayD3D11() {
 
 bool OverlayD3D11::start(MenuUi* ui,
                          std::function<HudState()> hud_provider,
-                         std::function<void()> on_quick_waypoint) {
+                         std::function<void()> on_quick_waypoint,
+                         std::function<void()> on_worker_exit,
+                         const vise_host_api_v1* host) {
     if (!ui) {
         return false;
     }
@@ -1535,6 +1851,8 @@ bool OverlayD3D11::start(MenuUi* ui,
     ui_ = ui;
     hud_provider_ = std::move(hud_provider);
     on_quick_waypoint_ = std::move(on_quick_waypoint);
+    on_worker_exit_ = std::move(on_worker_exit);
+    host_ = host;
     stop_requested_.store(false, std::memory_order_release);
     overlay_hwnd_.store(0, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -1542,6 +1860,15 @@ bool OverlayD3D11::start(MenuUi* ui,
     try {
         worker_ = std::thread([this]() {
             thread_main();
+            // Every way out of thread_main() ends here, including the overlay
+            // window being closed from outside stop(). start() and stop() join
+            // this thread before touching on_worker_exit_ again.
+            if (on_worker_exit_) {
+                try {
+                    on_worker_exit_();
+                } catch (...) {
+                }
+            }
         });
     } catch (...) {
         running_.store(false, std::memory_order_release);
@@ -1598,10 +1925,14 @@ void OverlayD3D11::thread_main() {
 
     HWND hwnd = nullptr;
     D3D11State d3d{};
+    art::PreviewD3D11 pictures;
     ImGuiContext* ctx = nullptr;
     ImFont* body_font = nullptr;
     ImFont* bold_font = nullptr;
     ImFont* title_font = nullptr;
+    ImVector<ImWchar> cjk_ranges;
+    std::uint64_t loaded_i18n_rev = 0u;
+    bool loaded_full_cjk = false;
     bool imgui_win32_inited = false;
     bool imgui_dx11_inited = false;
 
@@ -1620,33 +1951,9 @@ void OverlayD3D11::thread_main() {
         io.LogFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
-        // Load crisp Windows system fonts (never CJK fallback fonts).
-        static constexpr const char* kBodyFonts[] = {
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
-        };
-        static constexpr const char* kBoldFonts[] = {
-            "C:\\Windows\\Fonts\\segoeuib.ttf",
-            "C:\\Windows\\Fonts\\arialbd.ttf",
-        };
-        static constexpr const char* kTitleFonts[] = {
-            "C:\\Windows\\Fonts\\georgiaz.ttf",
-            "C:\\Windows\\Fonts\\georgiab.ttf",
-            "C:\\Windows\\Fonts\\timesbi.ttf",
-        };
-
-        body_font = load_first_font(io, kBodyFonts, 2, 17.0f);
-        bold_font = load_first_font(io, kBoldFonts, 2, 17.0f);
-        title_font = load_first_font(io, kTitleFonts, 3, 30.0f);
-        if (!body_font) {
-            body_font = io.Fonts->AddFontDefault();
-        }
-        if (!bold_font) {
-            bold_font = body_font;
-        }
-        if (!title_font) {
-            title_font = bold_font;
-        }
+        loaded_full_cjk = global_menu_i18n().active_language_needs_cjk();
+        loaded_i18n_rev = global_menu_i18n().revision();
+        build_d3d11_overlay_fonts(io, loaded_full_cjk, cjk_ranges, body_font, bold_font, title_font);
         return true;
     };
 
@@ -1659,15 +1966,47 @@ void OverlayD3D11::thread_main() {
             ImGui_ImplWin32_Shutdown();
             imgui_win32_inited = false;
         }
+        pictures.reset();
         d3d.release();
     };
 
-    auto init_graphics = [&](int init_x, int init_y, UINT init_w, UINT init_h) -> bool {
+    const bool wine_runtime = is_running_under_wine();
+    MenuWindowIni menu_window_ini{};
+    {
+        wchar_t exe_buf[MAX_PATH]{};
+        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        if (exe_len > 0u && exe_len < MAX_PATH) {
+            std::wstring ini_path(exe_buf, exe_len);
+            const std::size_t slash = ini_path.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                ini_path.resize(slash + 1u);
+                ini_path.append(L"vise.ini");
+                HANDLE hfile = CreateFileW(ini_path.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hfile != INVALID_HANDLE_VALUE) {
+                    char buf[8192]{};
+                    DWORD read_bytes = 0u;
+                    if (ReadFile(hfile, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) &&
+                        read_bytes > 0u) {
+                        menu_window_ini = parse_menu_window_ini(std::string_view(buf, read_bytes));
+                    }
+                    CloseHandle(hfile);
+                }
+            }
+        }
+    }
+    const bool popup_suppressed = overlay_popup_suppressed(wine_runtime, menu_window_ini);
+    bool allow_composition = !wine_runtime;
+    HRESULT composition_hr = S_OK;
+    RenderMode logged_mode = RenderMode::None;
+    auto init_graphics = [&](int init_x, int init_y, UINT init_w, UINT init_h, HWND owner) -> bool {
         shutdown_d3d_backends();
         if (!ensure_imgui_context()) {
             return false;
         }
-        if (!d3d.create(hinst, hwnd, overlay_hwnd_, init_x, init_y, init_w, init_h) || !hwnd) {
+        if (!d3d.create(hinst, hwnd, overlay_hwnd_, init_x, init_y, init_w, init_h,
+                        owner, allow_composition, composition_hr) || !hwnd) {
             return false;
         }
         imgui_win32_inited = ImGui_ImplWin32_Init(hwnd);
@@ -1675,10 +2014,25 @@ void OverlayD3D11::thread_main() {
             shutdown_d3d_backends();
             return false;
         }
-        imgui_dx11_inited = ImGui_ImplDX11_Init(d3d.device, d3d.context);
+        imgui_dx11_inited = ImGui_ImplDX11_Init(d3d.render_device(), d3d.render_context());
         if (!imgui_dx11_inited) {
             shutdown_d3d_backends();
             return false;
+        }
+        if (d3d.mode != logged_mode) {
+            const vise::Host host(host_);
+            if (d3d.mode == RenderMode::DirectComposition) {
+                host.log(VISE_LOG_INFO, "vise-menu: using a native DirectComposition surface for the D3D11 overlay");
+            } else if (wine_runtime) {
+                host.log(VISE_LOG_INFO, "vise-menu: using the D3D11 HWND swapchain under Wine");
+            } else {
+                char message[160]{};
+                std::snprintf(message, sizeof(message),
+                              "vise-menu: using the D3D11 HWND swapchain after DirectComposition failed (0x%08lX)",
+                              static_cast<unsigned long>(composition_hr));
+                host.log(VISE_LOG_WARN, message);
+            }
+            logged_mode = d3d.mode;
         }
         return true;
     };
@@ -1728,6 +2082,9 @@ void OverlayD3D11::thread_main() {
     auto last_frame_time = start_time;
     auto last_window_scan = Clock::time_point{};
     auto next_device_retry = Clock::time_point{};
+    auto last_z_raise = Clock::time_point{};
+    bool last_game_foreground = false;
+    bool logged_exclusive_hint = false;
 
     // Unconditional RAII teardown guard: guarantees that on ANY exit path (normal stop,
     // C++ exception, or early return) the overlay HWND is hidden and destroyed, input
@@ -1795,6 +2152,9 @@ void OverlayD3D11::thread_main() {
         shutdown_d3d_backends,
     };
 
+    // Captured once. Without vise_core.dll (unit tests) settled() is immediate.
+    OverlayBootWait boot_wait = OverlayBootWait::capture();
+
     try {
     bool quit = false;
     while (!quit && !stop_requested_.load(std::memory_order_acquire)) {
@@ -1816,6 +2176,19 @@ void OverlayD3D11::thread_main() {
         const float dt_sec = std::chrono::duration<float>(now - last_frame_time).count();
         last_frame_time = now;
 
+        if (hwnd && (!IsWindow(hwnd) || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0)) {
+            vise::Host(host_).log(VISE_LOG_WARN, "vise-menu: overlay window lost; recreating on demand");
+            run_guarded_phase("frame.window_reset", [&]() { shutdown_d3d_backends(); });
+            overlay_hwnd_.store(0, std::memory_order_release);
+            if (IsWindow(hwnd)) {
+                DestroyWindow(hwnd);
+            }
+            hwnd = nullptr;
+            graphics_ready = false;
+            overlay_visible = false;
+            next_device_retry = now;
+        }
+
         // Track the game process's primary visible non-overlay window.
         if (!target_hwnd || !IsWindow(target_hwnd) || !IsWindowVisible(target_hwnd) ||
             IsIconic(target_hwnd) || (now - last_window_scan) > std::chrono::milliseconds(500)) {
@@ -1824,12 +2197,23 @@ void OverlayD3D11::thread_main() {
         }
 
         RECT target_rect{};
+        // Stay visible while the game window is on screen, including when the
+        // player focuses another monitor. Navigation input is still gated on
+        // is_process_foreground() inside InputPoller::tick.
         const bool target_ready = target_hwnd && IsWindow(target_hwnd) &&
                                   IsWindowVisible(target_hwnd) && !IsIconic(target_hwnd) &&
-                                  is_process_foreground() &&
                                   get_client_screen_rect(target_hwnd, target_rect);
+        const bool game_foreground = target_ready && is_process_foreground();
 
         if (!target_ready) {
+            ui_->apply_open_request(false);
+            (void)ui_->apply_dev_actions(false);
+            if (ui_->is_open()) {
+                ui_->set_open(false);
+                if (hud_provider_) {
+                    (void)run_guarded_phase("frame.target_lost", [&]() { (void)hud_provider_(); });
+                }
+            }
             if (overlay_visible && hwnd) {
                 ShowWindow(hwnd, SW_HIDE);
                 overlay_visible = false;
@@ -1854,6 +2238,12 @@ void OverlayD3D11::thread_main() {
         if (raw_w <= 0 || raw_h <= 0 ||
             raw_w > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             raw_h > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+            if (ui_->is_open()) {
+                ui_->set_open(false);
+                if (hud_provider_) {
+                    (void)run_guarded_phase("frame.target_lost", [&]() { (void)hud_provider_(); });
+                }
+            }
             if (overlay_visible && hwnd) {
                 ShowWindow(hwnd, SW_HIDE);
                 overlay_visible = false;
@@ -1875,6 +2265,8 @@ void OverlayD3D11::thread_main() {
         HudState hud{};
         (void)run_guarded_phase("frame.input", [&]() {
             input.tick(ui_, xinput, current_now_ms);
+            ui_->apply_open_request(target_ready);
+            (void)ui_->apply_dev_actions(game_foreground);
         });
         const bool menu_open_now = ui_->is_open();
         host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active());
@@ -1886,10 +2278,11 @@ void OverlayD3D11::thread_main() {
         }
 
         const bool any_content = ui_->has_visible_content(hud);
-        const bool should_show = graphics_ready
-            ? ((d3d.mode == RenderMode::HwndFallback) ? ui_->is_open() : any_content)
-            : (ui_->is_open() ||
-               (any_content && (now - first_target_ready_time) >= std::chrono::milliseconds(1500)));
+        const bool hwnd_fallback = wine_runtime || d3d.mode == RenderMode::HwndFallback;
+        const bool ready_for_passive =
+            graphics_ready || (now - first_target_ready_time) >= std::chrono::milliseconds(1500);
+        const bool should_show = overlay_hwnd_should_show(
+            ui_->is_open(), any_content, ready_for_passive, hwnd_fallback, popup_suppressed);
 
         if (!should_show) {
             if (overlay_visible && hwnd) {
@@ -1903,14 +2296,20 @@ void OverlayD3D11::thread_main() {
         // Lazy-initialize D3D11 + ImGui only after the game window is live and the user
         // actually opens the menu or enables visible HUD content (avoids early-boot DXGI
         // deadlocks under Wine/DXVK and keeps zero overlay HWND during idle gameplay).
+        // Also wait out VODKA's boot shader compile: D3D11CreateDevice takes the same
+        // NVIDIA driver lock as the DX12 dummy device.
         if (!graphics_ready) {
+            if (!boot_wait.settled()) {
+                Sleep(16);
+                continue;
+            }
             if (now < next_device_retry) {
                 Sleep(16);
                 continue;
             }
             bool init_ok = false;
             (void)run_guarded_phase("frame.init_graphics", [&]() {
-                init_ok = init_graphics(target_x, target_y, target_w, target_h);
+                init_ok = init_graphics(target_x, target_y, target_w, target_h, target_hwnd);
             });
             if (init_ok) {
                 graphics_ready = true;
@@ -1962,39 +2361,75 @@ void OverlayD3D11::thread_main() {
                                   (desired_rect.right != last_overlay_rect.right) ||
                                   (desired_rect.bottom != last_overlay_rect.bottom);
 
-        if (rect_changed || !overlay_visible) {
+        const bool became_visible = !overlay_visible;
+        const bool foreground_changed = game_foreground != last_game_foreground;
+        const bool owner_mismatch =
+            overlay_owner_hwnd(hwnd) != desired_overlay_owner(hwnd, target_hwnd);
+        const bool z_stale = overlay_z_order_stale(hwnd, target_hwnd);
+        const bool z_due = z_stale &&
+            (last_z_raise == Clock::time_point{} ||
+             (now - last_z_raise) >= std::chrono::milliseconds(200));
+        if (owner_mismatch) {
+            bind_overlay_owner(hwnd, target_hwnd);
+        }
+
+        if (rect_changed || became_visible) {
             ensure_click_through_styles(hwnd, d3d.mode == RenderMode::DirectComposition);
+            const bool want_topmost = wine_runtime || game_foreground;
+            sync_overlay_topmost_style(hwnd, want_topmost);
             SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                overlay_insert_after(wine_runtime, game_foreground, target_hwnd),
                 desired_rect.left,
                 desired_rect.top,
                 static_cast<int>(desired_w),
                 static_cast<int>(desired_h),
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+                overlay_pos_flags(hwnd, SWP_SHOWWINDOW));
             if (!overlay_visible) {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 overlay_visible = true;
             }
             last_overlay_rect = desired_rect;
+            last_z_raise = now;
+        } else if (foreground_changed || owner_mismatch || z_due) {
+            raise_overlay_above_game(hwnd, target_hwnd, wine_runtime, game_foreground, false);
+            last_z_raise = now;
+        }
+        last_game_foreground = game_foreground;
+
+        if (!logged_exclusive_hint && wine_runtime && d3d.mode == RenderMode::HwndFallback &&
+            overlay_visible && game_window_looks_exclusive_fullscreen(target_hwnd)) {
+            logged_exclusive_hint = true;
+            vise::Host(host_).log(
+                VISE_LOG_INFO,
+                "vise-menu: D3D11 overlay is a separate window and the game looks exclusive-fullscreen, "
+                "so it can stay behind the game on Wine/Wayland. Press Alt+Enter for borderless, or set "
+                "frame_gen_compat = off in vise.ini.");
         }
 
         if (desired_w != d3d.width || desired_h != d3d.height || d3d.rtv == nullptr) {
-            bool resize_device_lost = false;
-            bool resize_ok = false;
+            HRESULT resize_hr = E_FAIL;
             const bool resize_no_fault = run_guarded_phase("frame.resize", [&]() {
-                resize_ok = d3d.resize(desired_w, desired_h, resize_device_lost);
+                resize_hr = d3d.resize(desired_w, desired_h);
             });
-            if (!resize_no_fault || !resize_ok) {
-                if (!resize_no_fault || resize_device_lost) {
-                    run_guarded_phase("frame.resize_reset", [&]() { shutdown_d3d_backends(); });
-                    graphics_ready = false;
-                    if (overlay_visible && hwnd) {
-                        ShowWindow(hwnd, SW_HIDE);
-                        overlay_visible = false;
-                    }
-                    next_device_retry = now + std::chrono::milliseconds(150);
+            if (!resize_no_fault || FAILED(resize_hr)) {
+                const bool device_lost = resize_no_fault &&
+                    (is_device_lost_hr(resize_hr) ||
+                     is_device_lost_hr(d3d.render_device()->GetDeviceRemovedReason()));
+                const bool composition_failed = d3d.mode == RenderMode::DirectComposition && !device_lost;
+                if (composition_failed) {
+                    composition_hr = resize_hr;
+                    allow_composition = false;
                 }
+                // ResizeBuffers can fail without a device removal. Recreating
+                // the backends also recovers from an invalid swapchain/RTV.
+                run_guarded_phase("frame.resize_reset", [&]() { shutdown_d3d_backends(); });
+                graphics_ready = false;
+                if (overlay_visible && hwnd) {
+                    ShowWindow(hwnd, SW_HIDE);
+                    overlay_visible = false;
+                }
+                next_device_retry = now + std::chrono::milliseconds(150);
                 Sleep(16);
                 continue;
             }
@@ -2003,7 +2438,7 @@ void OverlayD3D11::thread_main() {
         RECT ov_client{};
         if (!hwnd || !GetClientRect(hwnd, &ov_client) ||
             ov_client.right <= ov_client.left || ov_client.bottom <= ov_client.top ||
-            d3d.rtv == nullptr || d3d.context == nullptr || d3d.swap_chain == nullptr) {
+            d3d.rtv == nullptr || d3d.context == nullptr) {
             Sleep(16);
             continue;
         }
@@ -2011,6 +2446,19 @@ void OverlayD3D11::thread_main() {
         bool in_imgui_frame = false;
         ImDrawData* draw_data = nullptr;
         const bool ui_render_ok = run_guarded_phase("frame.ui_render", [&]() {
+            const std::uint64_t cur_i18n_rev = global_menu_i18n().revision();
+            const bool need_full_cjk = global_menu_i18n().active_language_needs_cjk();
+            if (cur_i18n_rev != loaded_i18n_rev && (need_full_cjk || loaded_full_cjk)) {
+                ImGui_ImplDX11_InvalidateDeviceObjects();
+                build_d3d11_overlay_fonts(
+                    ImGui::GetIO(), need_full_cjk, cjk_ranges, body_font, bold_font, title_font);
+                ImGui_ImplDX11_CreateDeviceObjects();
+                loaded_full_cjk = need_full_cjk;
+                loaded_i18n_rev = cur_i18n_rev;
+            } else {
+                loaded_i18n_rev = cur_i18n_rev;
+            }
+
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             if (d3d.mode == RenderMode::HwndFallback) {
@@ -2030,7 +2478,10 @@ void OverlayD3D11::thread_main() {
                 body_font,
                 bold_font,
                 hud,
-                dt_sec);
+                dt_sec,
+                [&](art::Picture pic, float x, float y, float w, float h) {
+                    return pictures.draw(d3d.render_device(), dl, pic, x, y, w, h);
+                });
 
             ImGui::Render();
             in_imgui_frame = false;
@@ -2075,7 +2526,8 @@ void OverlayD3D11::thread_main() {
                 d3d.mode == RenderMode::HwndFallback ? 0.105f : 0.0f,
                 d3d.mode == RenderMode::HwndFallback ? 1.0f : 0.0f,
             };
-            d3d.context->OMSetRenderTargets(1, &d3d.rtv, nullptr);
+            auto* const context = d3d.render_context();
+            context->OMSetRenderTargets(1, &d3d.rtv, nullptr);
             D3D11_VIEWPORT vp{};
             vp.TopLeftX = 0.0f;
             vp.TopLeftY = 0.0f;
@@ -2083,15 +2535,22 @@ void OverlayD3D11::thread_main() {
             vp.Height = static_cast<float>(d3d.height);
             vp.MinDepth = 0.0f;
             vp.MaxDepth = 1.0f;
-            d3d.context->RSSetViewports(1, &vp);
-            d3d.context->ClearRenderTargetView(d3d.rtv, bg_rgba);
+            context->RSSetViewports(1, &vp);
+            context->ClearRenderTargetView(d3d.rtv, bg_rgba);
             if (draw_data) {
                 ImGui_ImplDX11_RenderDrawData(draw_data);
             }
-            present_hr = d3d.swap_chain->Present(1, 0);
+            present_hr = d3d.present();
         });
 
-        if (!present_ok || is_device_lost_hr(present_hr)) {
+        if (!present_ok || FAILED(present_hr)) {
+            const bool device_lost = present_ok &&
+                (is_device_lost_hr(present_hr) ||
+                 is_device_lost_hr(d3d.render_device()->GetDeviceRemovedReason()));
+            if (d3d.mode == RenderMode::DirectComposition && !device_lost) {
+                composition_hr = present_ok ? present_hr : E_FAIL;
+                allow_composition = false;
+            }
             run_guarded_phase("frame.present_reset", [&]() { shutdown_d3d_backends(); });
             graphics_ready = false;
             if (overlay_visible && hwnd) {
@@ -2101,6 +2560,9 @@ void OverlayD3D11::thread_main() {
             next_device_retry = Clock::now() + std::chrono::milliseconds(present_ok ? 150 : 250);
         } else if (present_hr == DXGI_STATUS_OCCLUDED) {
             Sleep(16);
+        } else if (d3d.mode == RenderMode::DirectComposition) {
+            // Commit queues the update without the pacing of Present(1, 0).
+            std::this_thread::sleep_until(now + std::chrono::milliseconds(16));
         }
     }
     } catch (const std::exception& e) {

@@ -1,13 +1,20 @@
+#include "focus_gate.hpp"
+#include "menu_ext.hpp"
 #include "mnk_config.hpp"
 #include "mnk_mapper.hpp"
 #include "sdl3_bridge.hpp"
 
+#include <clocale>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <new>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -971,9 +978,864 @@ void test_ini_bom_sections_overflow_and_paths() {
         EXPECT(vise_mnk::resolve_base_dir("/") == std::filesystem::path("/"));
         EXPECT(vise_mnk::resolve_base_dir("plugins") == std::filesystem::path("plugins"));
     }
+
+    // Folder names the system code page cannot spell: path::string() throws on
+    // them. No legacy code page has the emoji, so this holds on every machine.
+    {
+        const std::filesystem::path game(u8"/games/\u03A0\u03B1\u03B9\u03C7\u03BD\u03AF\u03B4\u03B9 \u30B2\u30FC\u30E0 \U0001F600");
+        EXPECT(vise_mnk::resolve_base_dir(game / "plugins") == game);
+        EXPECT(vise_mnk::resolve_base_dir(game) == game);
+    }
+
+    // A comma-decimal locale must not change how settings are read or written.
+    // Where the locale is not installed, setlocale leaves "C" in place.
+    {
+        std::setlocale(LC_ALL, "de-DE");
+        const auto cfg = vise_mnk::parse_config_text("sensitivity = 1.50\n");
+        EXPECT(cfg.sensitivity == 1.5f);
+        EXPECT(vise_mnk::serialize_mnk_config(cfg).find("1.50") != std::string::npos);
+        std::setlocale(LC_ALL, "C");
+    }
+}
+
+void test_native_mnk_runner_auto_standby() {
+    using vise_mnk::NativeMnkRunnerProbe;
+
+    // LarpCity / CNF-Larp / LARPSLOP auto-standby when user did not explicitly set enabled=1.
+    const char* reason = nullptr;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"larp.exe", false, false}, &reason));
+    EXPECT(reason != nullptr);
+
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"LARPSLOP.EXE", false, false}, &reason));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"custom_runner.exe", true, false}, &reason));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"custom_runner.exe", false, true}, &reason));
+
+    // Explicit `enabled = ...` in vise-mnk.ini overrides auto-standby.
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        true, NativeMnkRunnerProbe{"larp.exe", true, true}, &reason));
+    EXPECT(reason != nullptr);
+
+    for (const char* exe : {"vodka.exe", "vodka-0.6.3.exe", "DILIH.EXE", "dilih_v2.exe",
+                            "jaxe.exe", "jaxe-cli.exe", "gimzzy.exe", "gimzzy-v3.exe",
+                            "minixs.exe", "darner.exe", "victory.exe", "oceandrive.exe",
+                            "vice.exe", "scarlett.exe", "thanoslarp.exe", "kittygasm.exe",
+                            "CNF-KittyGasm.exe"}) {
+        const NativeMnkRunnerProbe probe{exe, false, false};
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, probe, &reason));
+        EXPECT(reason != nullptr);
+        bool enabled_explicit = false;
+        const auto cfg = vise_mnk::parse_config_text("[vise-mnk]\nenabled = 1\n", &enabled_explicit);
+        EXPECT(cfg.enabled && enabled_explicit);
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(cfg.enabled && enabled_explicit, probe));
+    }
+
+    // Non-native-MnK runners (Vesper, ReVIctory, offline test host) remain active by default.
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"vesper.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"revictory.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+
+    // parse_config_text reports whether `enabled` was explicitly configured.
+    bool explicit_flag = true;
+    (void)vise_mnk::parse_config_text("[vise-mnk]\nsensitivity = 1.50\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+
+    (void)vise_mnk::parse_config_text("[vise-mnk]\nenabled = 1\n", &explicit_flag);
+    EXPECT(explicit_flag);
+
+    // CNF-Larp naming variants and full-path exe names trigger auto-standby.
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"cnf-larp.exe", false, false}, &reason));
+    EXPECT(reason != nullptr);
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"CNF_LARP.EXE", false, false}, &reason));
+    EXPECT(reason != nullptr);
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\Games\\LarpCity\\larp.exe", false, false}, &reason));
+    EXPECT(reason != nullptr);
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"/opt/runners/cnf-larp", false, false}, nullptr));
+
+    // Empty or malformed `enabled = ...` MUST NOT mark enabled as explicitly configured.
+    explicit_flag = true;
+    const auto empty_en = vise_mnk::parse_config_text("[vise-mnk]\nenabled = \n", &explicit_flag);
+    EXPECT(!explicit_flag);
+    EXPECT(empty_en.enabled == true);
+
+    explicit_flag = true;
+    const auto bogus_en = vise_mnk::parse_config_text("[vise-mnk]\nenabled = auto\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+    EXPECT(bogus_en.enabled == true);
+
+    // `enabled = 1` inside a foreign section must not set explicit_flag.
+    explicit_flag = true;
+    (void)vise_mnk::parse_config_text("[other]\nenabled = 1\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+
+    // Valid `enabled = 0` followed by bogus `enabled = maybe` retains explicit false.
+    explicit_flag = false;
+    const auto keep_valid = vise_mnk::parse_config_text(
+        "[vise-mnk]\nenabled = 0\nenabled = maybe\n", &explicit_flag);
+    EXPECT(explicit_flag);
+    EXPECT(keep_valid.enabled == false);
+}
+
+[[nodiscard]] bool reason_is(const char* reason, const char* expected) {
+    return reason != nullptr && expected != nullptr && std::string_view(reason) == expected;
+}
+
+void test_modern_native_runners_and_standby_hooks() {
+    using vise_mnk::NativeMnkRunnerProbe;
+
+    const char* reason = nullptr;
+    for (const char* exe : {"kelvaroq.exe", "kelvaroq-engine.exe", "KELVAROQ-ENGINE.EXE"}) {
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+            false, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason_is(reason, "kelvaroq"));
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            true, NativeMnkRunnerProbe{exe, false, false}));
+    }
+
+    // VictoryBogdy: hyphenated exe, compound exe, and the short name.
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"victory-amd.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "victory"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"VIctoryBogdy.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"bogdy.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "bogdy"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"BogdyMenu.asi", false, false}, &reason));
+    EXPECT(reason_is(reason, "bogdy"));
+
+    // Tequila, NERR, PengVIn, including version and case variants.
+    for (const char* exe : {"tequila.exe", "Tequila-2.exe", "tequila_v3.exe",
+                            "nerr.exe", "NERR_v3.exe", "nerr2.exe",
+                            "PengVIn.exe", "pengvin-linux", "PENGVIN.EXE"}) {
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+            false, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason != nullptr);
+    }
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"tequila.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "tequila"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"nerr.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "nerr"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"PengVIn.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "pengvin"));
+
+    // Renamed executable: directory components and loaded modules still match.
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"D:\\Games\\VIctoryBogdy\\bin\\renamed.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"/opt/Tequila/bin/custom", false, false}, &reason));
+    EXPECT(reason_is(reason, "tequila"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\NERR\\game.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "nerr"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"/home/games/PengVIn/target/release/custom", false, false}, &reason));
+    EXPECT(reason_is(reason, "pengvin"));
+
+    NativeMnkRunnerProbe mod_probe{};
+    mod_probe.exe_name = "renamed.exe";
+    mod_probe.module_names = "kernel32.dll\nBogdyMenu.asi\nuser32.dll";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "bogdy"));
+
+    mod_probe.module_names = "tequila.dll";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "tequila"));
+
+    mod_probe.module_names = "nerr_proxy.dll";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "nerr"));
+
+    mod_probe.module_names = {};
+    mod_probe.directory_hints = "bin\nVIctoryBogdy\nGames";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+
+    const auto synthetic = std::filesystem::path("Games") / "VIctoryBogdy" / "bin" / "renamed.exe";
+    const std::string walked = vise_mnk::native_mnk_directory_hints(synthetic);
+    EXPECT(walked.find("VIctoryBogdy") != std::string::npos);
+    NativeMnkRunnerProbe walked_probe{};
+    walked_probe.exe_name = "renamed.exe";
+    walked_probe.directory_hints = walked;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, walked_probe, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+
+    // bindings.ini (VictoryBogdy / CNF) and other native MnK markers, even if the exe was renamed.
+    NativeMnkRunnerProbe marker_probe{};
+    marker_probe.exe_name = "gta6_host.exe";
+    marker_probe.has_bindings_ini = true;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, marker_probe, &reason));
+    EXPECT(reason_is(reason, "bindings.ini"));
+
+    marker_probe.has_bindings_ini = false;
+    marker_probe.has_native_mnk_marker = true;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, marker_probe, &reason));
+    EXPECT(reason_is(reason, "runner-native MnK marker"));
+
+    // Names that merely contain a fragment must stay active (ReVIctory, nerrick, minerrun).
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\Games\\ReVIctory\\revictory.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\Users\\nerrick\\Games\\vesper\\vesper.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"minerrun.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"runner.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+
+    // `enabled = 1` and `force_enable = 1` both opt out of auto-standby.
+    for (const char* exe : {"victory-amd.exe", "VIctoryBogdy.exe", "bogdy.exe",
+                            "tequila.exe", "nerr.exe", "PengVIn.exe"}) {
+        bool enabled_explicit = false;
+        const auto enabled_cfg = vise_mnk::parse_config_text(
+            "[vise-mnk]\nenabled = 1\n", &enabled_explicit);
+        EXPECT(enabled_cfg.enabled && enabled_explicit);
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            enabled_explicit && enabled_cfg.enabled, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason != nullptr);
+
+        enabled_explicit = false;
+        const auto forced_cfg = vise_mnk::parse_config_text(
+            "[vise-mnk]\nforce_enable = 1\n", &enabled_explicit);
+        EXPECT(forced_cfg.enabled && enabled_explicit);
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            enabled_explicit && forced_cfg.enabled, NativeMnkRunnerProbe{exe, false, false}));
+    }
+
+    // force_enable wins over enabled = 0, in either order. force_enable = 0 does not opt in.
+    bool explicit_flag = false;
+    const auto force_after_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nenabled = 0\nforce_enable = 1\n", &explicit_flag);
+    EXPECT(explicit_flag && force_after_off.enabled);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        explicit_flag && force_after_off.enabled, NativeMnkRunnerProbe{"bogdy.exe", false, false}));
+
+    explicit_flag = false;
+    const auto force_before_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nforce_enable = 1\nenabled = 0\n", &explicit_flag);
+    EXPECT(explicit_flag && force_before_off.enabled);
+
+    explicit_flag = true;
+    const auto force_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nforce_enable = 0\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        explicit_flag && force_off.enabled, NativeMnkRunnerProbe{"tequila.exe", false, false}));
+
+    explicit_flag = true;
+    (void)vise_mnk::parse_config_text("[vise-mnk]\nforce_enable = maybe\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+
+    explicit_flag = true;
+    (void)vise_mnk::parse_config_text("[other]\nforce_enable = 1\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+
+    explicit_flag = false;
+    const auto enabled_then_force_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nenabled = 1\nforce_enable = 0\n", &explicit_flag);
+    EXPECT(explicit_flag && enabled_then_force_off.enabled);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        explicit_flag && enabled_then_force_off.enabled,
+        NativeMnkRunnerProbe{"nerr.exe", false, false}));
+
+    // Marker files on disk: bindings.ini, truekeys.ini, controls.example.ini.
+    std::error_code ec;
+    const auto tmp_root = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+        const auto dir = tmp_root / "vise_mnk_marker_scan";
+        std::filesystem::remove_all(dir, ec);
+        ec.clear();
+        std::filesystem::create_directories(dir / "no_markers", ec);
+        std::filesystem::create_directories(dir / "truekeys", ec);
+        std::filesystem::create_directories(dir / "controls", ec);
+        if (!ec) {
+            {
+                std::ofstream out(dir / "bindings.ini", std::ios::binary | std::ios::trunc);
+                out << "MouseSensitivity = 1\n";
+            }
+            {
+                std::ofstream out(dir / "truekeys" / "truekeys.ini", std::ios::binary | std::ios::trunc);
+                out << "[mouse]\n";
+            }
+            {
+                std::ofstream out(dir / "controls" / "controls.example.ini", std::ios::binary | std::ios::trunc);
+                out << "[controls]\n";
+            }
+
+            const auto bindings = vise_mnk::scan_native_mnk_markers(dir);
+            EXPECT(bindings.has_bindings_ini);
+            EXPECT(!bindings.has_controls_ini);
+            EXPECT(!bindings.has_native_mnk_marker);
+
+            const auto none = vise_mnk::scan_native_mnk_markers(dir / "no_markers");
+            EXPECT(!none.has_bindings_ini);
+            EXPECT(!none.has_controls_ini);
+            EXPECT(!none.has_native_mnk_marker);
+
+            const auto keys = vise_mnk::scan_native_mnk_markers(dir / "truekeys");
+            EXPECT(keys.has_native_mnk_marker);
+            EXPECT(!keys.has_bindings_ini);
+
+            const auto controls = vise_mnk::scan_native_mnk_markers(dir / "controls");
+            EXPECT(controls.has_controls_ini);
+            EXPECT(!controls.has_bindings_ini);
+
+            NativeMnkRunnerProbe scanned{};
+            scanned.exe_name = "renamed.exe";
+            scanned.has_bindings_ini = bindings.has_bindings_ini;
+            EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, scanned, &reason));
+            EXPECT(reason_is(reason, "bindings.ini"));
+
+            bool opted_in = false;
+            const auto opt = vise_mnk::parse_config_text(
+                "[vise-mnk]\nforce_enable = yes\n", &opted_in);
+            EXPECT(opt.enabled && opted_in);
+            EXPECT(!vise_mnk::should_auto_standby_for_native_runner(opted_in && opt.enabled, scanned));
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Standby / disabled installs no raw-input hook, never shows the cursor, never
+    // clips, and never touches F6. A clip is released only when this plugin owns it.
+    for (int mask = 0; mask < 32; ++mask) {
+        const bool plugin_enabled = (mask & 1) != 0;
+        const bool native_standby = (mask & 2) != 0;
+        const bool focus_wants_raw = (mask & 4) != 0;
+        const bool focus_wants_clip = (mask & 8) != 0;
+        const bool we_own_clip = (mask & 16) != 0;
+        const auto policy = vise_mnk::decide_mouse_hook_policy(
+            plugin_enabled, native_standby, focus_wants_raw, focus_wants_clip, we_own_clip);
+        EXPECT(!policy.show_cursor);
+        EXPECT(!policy.touch_f6_cursor_lock);
+        if (!plugin_enabled || native_standby) {
+            EXPECT(!policy.register_raw_mouse);
+            EXPECT(!policy.clip_cursor);
+            EXPECT(policy.release_our_clip == we_own_clip);
+        } else {
+            EXPECT(policy.register_raw_mouse == focus_wants_raw);
+            EXPECT(policy.clip_cursor == focus_wants_clip);
+            EXPECT(policy.release_our_clip == (we_own_clip && !focus_wants_clip));
+        }
+    }
+
+    vise_mnk::FocusGateInput gate_in{};
+    gate_in.enabled = false;
+    gate_in.focused = true;
+    gate_in.mouse_look_desired = true;
+    const auto disabled_gate = vise_mnk::decide_focus_gate(gate_in);
+    const auto startup_standby = vise_mnk::decide_mouse_hook_policy(
+        false, true, disabled_gate.raw_mouse_capture, disabled_gate.clip_cursor, false);
+    EXPECT(!disabled_gate.clip_cursor);
+    EXPECT(!disabled_gate.raw_mouse_capture);
+    EXPECT(disabled_gate.raw_mouse_flags == 0u);
+    EXPECT(!startup_standby.register_raw_mouse);
+    EXPECT(!startup_standby.clip_cursor);
+    EXPECT(!startup_standby.show_cursor);
+    EXPECT(!startup_standby.release_our_clip);
+    EXPECT(!startup_standby.touch_f6_cursor_lock);
+
+    // Even a stale "focus wants hooks" input cannot arm capture during standby.
+    const auto forced_wants = vise_mnk::decide_mouse_hook_policy(false, true, true, true, false);
+    EXPECT(!forced_wants.register_raw_mouse);
+    EXPECT(!forced_wants.clip_cursor);
+    EXPECT(!forced_wants.show_cursor);
+    EXPECT(!forced_wants.release_our_clip);
+    EXPECT(!forced_wants.touch_f6_cursor_lock);
+
+    gate_in.enabled = true;
+    const auto opted_gate = vise_mnk::decide_focus_gate(gate_in);
+    const auto opted_hooks = vise_mnk::decide_mouse_hook_policy(
+        true, false, opted_gate.raw_mouse_capture, opted_gate.clip_cursor, false);
+    EXPECT(opted_gate.clip_cursor);
+    EXPECT(opted_gate.raw_mouse_capture);
+    EXPECT(opted_hooks.register_raw_mouse);
+    EXPECT(opted_hooks.clip_cursor);
+    EXPECT(!opted_hooks.show_cursor);
+    EXPECT(!opted_hooks.touch_f6_cursor_lock);
+}
+
+void test_negative_zero_and_config_io_guards() {
+    // Negative zero parses and clamps to positive +0.0f (never "-0.00" in logs).
+    {
+        const auto cfg = vise_mnk::parse_config_text(
+            "deadzone_comp = -0.0\n"
+            "mouse_smoothing = -0.0\n");
+        EXPECT(cfg.deadzone_comp == 0.0f);
+        EXPECT(!std::signbit(cfg.deadzone_comp));
+        EXPECT(cfg.mouse_smoothing == 0.0f);
+        EXPECT(!std::signbit(cfg.mouse_smoothing));
+
+        vise_mnk::MnkConfig neg_zero{};
+        neg_zero.deadzone_comp = -0.0f;
+        neg_zero.mouse_smoothing = -0.0f;
+        const auto clamped = vise_mnk::clamp_mnk_config(neg_zero);
+        EXPECT(clamped.deadzone_comp == 0.0f && !std::signbit(clamped.deadzone_comp));
+        EXPECT(clamped.mouse_smoothing == 0.0f && !std::signbit(clamped.mouse_smoothing));
+    }
+
+    // parse_float edge cases: leading/trailing dot, signs, malformed multiple dots.
+    {
+        const auto cfg = vise_mnk::parse_config_text(
+            "sensitivity = .5\n"
+            "aim_sens_mult = 1.\n"
+            "deadzone_comp = +.25\n"
+            "mouse_smoothing = 1.2.3\n"
+            "walk_scale = .\n");
+        EXPECT(std::fabs(cfg.sensitivity - 0.50f) < 0.001f);
+        EXPECT(std::fabs(cfg.aim_sens_mult - 1.00f) < 0.001f);
+        EXPECT(std::fabs(cfg.deadzone_comp - 0.25f) < 0.001f);
+        EXPECT(std::fabs(cfg.mouse_smoothing - vise_mnk::kMouseSmoothingDefault) < 0.001f);
+        EXPECT(std::fabs(cfg.walk_scale - vise_mnk::kWalkScaleDefault) < 0.001f);
+    }
+
+    // Oversized config files (> kMaxConfigFileBytes) and directory paths are safely ignored.
+    std::error_code ec;
+    const auto tmp_dir = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+        bool found = true;
+        bool explicit_en = true;
+        (void)vise_mnk::load_config_file(tmp_dir, &found, &explicit_en);
+        EXPECT(!found);
+        EXPECT(!explicit_en);
+
+        const auto huge_path = tmp_dir / "vise_mnk_unit_test_oversized.ini";
+        {
+            std::ofstream out(huge_path, std::ios::binary | std::ios::trunc);
+            const std::string chunk(4096u, ' ');
+            for (std::size_t written = 0u; written <= vise_mnk::kMaxConfigFileBytes; written += chunk.size()) {
+                out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            }
+        }
+        found = true;
+        explicit_en = true;
+        const auto ignored = vise_mnk::load_config_file(huge_path, &found, &explicit_en);
+        EXPECT(!found);
+        EXPECT(!explicit_en);
+        EXPECT(ignored.enabled == true);
+
+        // Saving under a regular file acting as a parent directory must fail cleanly.
+        EXPECT(!vise_mnk::save_mnk_config(huge_path / "child.ini", vise_mnk::MnkConfig{}));
+        std::filesystem::remove(huge_path, ec);
+    }
+}
+
+void test_raw_mouse_accumulator_saturation_and_consume() {
+    using vise_mnk::RawMouseAccumulator;
+
+    // Positive saturation without signed overflow UB.
+    {
+        RawMouseAccumulator acc{};
+        acc.add_delta(std::numeric_limits<std::int32_t>::max(), std::numeric_limits<std::int64_t>::max());
+        acc.add_delta(std::numeric_limits<std::int32_t>::max(), std::numeric_limits<std::int64_t>::max());
+        acc.add_wheel(std::numeric_limits<std::int64_t>::max());
+        acc.add_wheel(120);
+        EXPECT(acc.dx == RawMouseAccumulator::kMaxDeltaAccum);
+        EXPECT(acc.dy == RawMouseAccumulator::kMaxDeltaAccum);
+        EXPECT(acc.wheel == RawMouseAccumulator::kMaxWheelAccum);
+
+        float dx = 0.0f;
+        float dy = 0.0f;
+        int wheel = 0;
+        acc.consume(dx, dy, wheel);
+        EXPECT(dx == static_cast<float>(RawMouseAccumulator::kMaxDeltaAccum));
+        EXPECT(dy == static_cast<float>(RawMouseAccumulator::kMaxDeltaAccum));
+        EXPECT(wheel == 1);
+        EXPECT(acc.dx == 0 && acc.dy == 0 && acc.wheel == 0);
+    }
+
+    // Negative saturation without signed overflow UB.
+    {
+        RawMouseAccumulator acc{};
+        acc.add_delta(std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int64_t>::min());
+        acc.add_delta(std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int64_t>::min());
+        acc.add_wheel(std::numeric_limits<std::int64_t>::min());
+        acc.add_wheel(-120);
+        EXPECT(acc.dx == -RawMouseAccumulator::kMaxDeltaAccum);
+        EXPECT(acc.dy == -RawMouseAccumulator::kMaxDeltaAccum);
+        EXPECT(acc.wheel == -RawMouseAccumulator::kMaxWheelAccum);
+
+        float dx = 0.0f;
+        float dy = 0.0f;
+        int wheel = 0;
+        acc.consume(dx, dy, wheel);
+        EXPECT(dx == -static_cast<float>(RawMouseAccumulator::kMaxDeltaAccum));
+        EXPECT(dy == -static_cast<float>(RawMouseAccumulator::kMaxDeltaAccum));
+        EXPECT(wheel == -1);
+        EXPECT(acc.dx == 0 && acc.dy == 0 && acc.wheel == 0);
+    }
+
+    // Opposing wheel deltas cancel cleanly to 0 and clear() resets state.
+    {
+        RawMouseAccumulator acc{};
+        acc.add_delta(15, -25);
+        acc.add_wheel(120);
+        acc.add_wheel(-120);
+        float dx = 0.0f;
+        float dy = 0.0f;
+        int wheel = 99;
+        acc.consume(dx, dy, wheel);
+        EXPECT(dx == 15.0f && dy == -25.0f && wheel == 0);
+
+        acc.add_delta(5, 5);
+        acc.add_wheel(120);
+        acc.clear();
+        EXPECT(acc.dx == 0 && acc.dy == 0 && acc.wheel == 0);
+    }
+}
+
+void test_mapper_extreme_deltas_subnormal_and_lifecycle_resets() {
+    // Extreme FLT_MAX deltas at max sensitivity + max ADS multiplier stay finite and preserve 2D angle.
+    {
+        vise_mnk::MnkConfig cfg{};
+        cfg.sensitivity = vise_mnk::kSensitivityMax;
+        cfg.aim_sens_mult = vise_mnk::kAimSensMultMax;
+        cfg.deadzone_comp = 0.0f;
+
+        vise_mnk::MnkMapper mapper{};
+        vise_mnk::MnkInputSnapshot in{};
+        in.mouse_look_active = true;
+        in.mouse_rmb = true;
+        in.mouse_dx = std::numeric_limits<float>::max();
+        in.mouse_dy = -std::numeric_limits<float>::max() * 0.25f;
+        const auto pad = mapper.update(in, cfg);
+        const double mag = std::hypot(static_cast<double>(pad.sThumbRX), static_cast<double>(pad.sThumbRY));
+        EXPECT(std::fabs(mag - 32767.0) < 5.0);
+        const double ratio = static_cast<double>(pad.sThumbRX) / static_cast<double>(pad.sThumbRY);
+        EXPECT(std::fabs(ratio - 4.0) < 0.01);
+    }
+
+    // Single-axis NaN does not discard the other finite axis.
+    {
+        vise_mnk::MnkConfig cfg{};
+        cfg.deadzone_comp = 0.0f;
+        vise_mnk::MnkMapper mapper{};
+        vise_mnk::MnkInputSnapshot in{};
+        in.mouse_look_active = true;
+        in.mouse_dx = std::numeric_limits<float>::quiet_NaN();
+        in.mouse_dy = -10.0f;
+        const auto pad = mapper.update(in, cfg);
+        EXPECT(pad.sThumbRX == 0);
+        EXPECT(pad.sThumbRY > 17000);
+    }
+
+    // Subnormal / sub-epsilon deltas never falsely trigger deadzone compensation boost.
+    {
+        vise_mnk::MnkConfig cfg{};
+        cfg.deadzone_comp = 0.35f;
+        vise_mnk::MnkMapper mapper{};
+        vise_mnk::MnkInputSnapshot in{};
+        in.mouse_look_active = true;
+        in.mouse_dx = 1e-35f;
+        in.mouse_dy = -1e-35f;
+        const auto pad = mapper.update(in, cfg);
+        EXPECT(pad.sThumbRX == 0 && pad.sThumbRY == 0);
+    }
+
+    // Deactivating mouse_look_active resets smoother state cleanly.
+    {
+        vise_mnk::MnkConfig cfg{};
+        vise_mnk::MnkMapper mapper{};
+        vise_mnk::MnkInputSnapshot in{};
+        in.mouse_look_active = true;
+        in.mouse_dx = 12.0f;
+        EXPECT(mapper.update(in, cfg).sThumbRX > 10000);
+
+        in.mouse_look_active = false;
+        in.mouse_dx = 0.0f;
+        EXPECT(mapper.update(in, cfg).sThumbRX == 0);
+
+        in.mouse_look_active = true;
+        EXPECT(mapper.update(in, cfg).sThumbRX == 0);
+    }
+
+    // Wheel input blocked when mouse_buttons_allowed == false and mouse_look_active == false;
+    // active wheel pulse cancelled immediately on focus loss.
+    {
+        vise_mnk::MnkConfig cfg{};
+        cfg.mouse_wheel_enabled = true;
+        vise_mnk::MnkMapper mapper{};
+
+        vise_mnk::MnkInputSnapshot blocked{};
+        blocked.mouse_look_active = false;
+        blocked.mouse_buttons_allowed = false;
+        blocked.mouse_wheel = 1;
+        EXPECT(mapper.update(blocked, cfg).wButtons == 0u);
+
+        vise_mnk::MnkInputSnapshot active{};
+        active.mouse_wheel = 1;
+        EXPECT((mapper.update(active, cfg).wButtons & vise_mnk::kBtnDpadUp) != 0u);
+
+        active.mouse_wheel = 0;
+        active.focused = false;
+        EXPECT(mapper.update(active, cfg).wButtons == 0u);
+
+        active.focused = true;
+        EXPECT(mapper.update(active, cfg).wButtons == 0u);
+    }
+
+    // format_sdl_version boundary & null-buffer safety.
+    {
+        char buf[32]{};
+        vise_mnk::format_sdl_version(std::numeric_limits<std::int32_t>::min(), buf, sizeof(buf));
+        EXPECT(std::string(buf) == "0.0.0");
+        vise_mnk::format_sdl_version(std::numeric_limits<std::int32_t>::max(), buf, sizeof(buf));
+        EXPECT(std::string(buf) == "2147.483.647");
+        vise_mnk::format_sdl_version(3004022, nullptr, 16u);
+        vise_mnk::format_sdl_version(3004022, buf, 0u);
+        char tiny[4]{};
+        vise_mnk::format_sdl_version(3004022, tiny, sizeof(tiny));
+        EXPECT(std::string(tiny) == "3.4");
+    }
 }
 
 } // namespace
+
+void test_idle_virtual_pad_stays_plugged_in_at_rest() {
+    // Never plugged in: an idle bridge is left alone (no controller appears).
+    EXPECT(!vise_mnk::idle_virtual_pad(false).has_value());
+
+    // Plugged in: going idle (disabled, or a physical controller) must not unplug it,
+    // which pauses the game with "controller disconnected"; it rests at neutral.
+    const auto rest = vise_mnk::idle_virtual_pad(true);
+    EXPECT(rest.has_value());
+    EXPECT(rest.has_value() && *rest == vise_mnk::VirtualGamepad{});
+
+    // The rest pad is what an empty snapshot maps to, so going idle releases every input.
+    vise_mnk::MnkMapper mapper{};
+    vise_mnk::MnkConfig cfg{};
+    vise_mnk::MnkInputSnapshot held{};
+    held.key_w = true;
+    held.mouse_lmb = true;
+    EXPECT(!(mapper.update(held, cfg) == vise_mnk::VirtualGamepad{}));
+    mapper.reset();
+    EXPECT(rest.has_value() && mapper.update(vise_mnk::MnkInputSnapshot{}, cfg) == *rest);
+}
+
+namespace menu_ext_stubs {
+
+bool g_open = false;
+
+vise_status_t g_register_status = VISE_OK;
+
+vise_status_t VISE_CALL register_submenu(const char*, const char*, const char*, uint64_t* out) {
+    if (g_register_status == VISE_OK && out != nullptr) {
+        *out = 7u;
+    }
+    return g_register_status;
+}
+vise_status_t VISE_CALL unregister_submenu(uint64_t) { return VISE_OK; }
+vise_status_t VISE_CALL register_action(const char*, const char*, const char*,
+                                        vise_mnk::vise_menu_action_fn, void*, uint64_t*) { return VISE_OK; }
+vise_status_t VISE_CALL register_toggle(const char*, const char*, const char*, int32_t,
+                                        vise_mnk::vise_menu_toggle_fn, void*, uint64_t*) { return VISE_OK; }
+vise_status_t VISE_CALL unregister_item(uint64_t) { return VISE_OK; }
+vise_status_t VISE_CALL set_toggle_state(uint64_t, int32_t) { return VISE_OK; }
+int32_t VISE_CALL is_menu_open() { return g_open ? 1 : 0; }
+
+// Stand-ins for a table whose functions throw (for example std::bad_alloc
+// while vise-menu allocates).
+vise_status_t VISE_CALL register_submenu_throws(const char*, const char*, const char*, uint64_t*) {
+    throw std::bad_alloc();
+}
+int32_t VISE_CALL is_menu_open_throws() { throw std::bad_alloc(); }
+
+vise_mnk::vise_menu_ext_v1 table() {
+    vise_mnk::vise_menu_ext_v1 t{};
+    t.size = static_cast<uint32_t>(sizeof(t));
+    t.abi_major = vise_mnk::kMenuExtAbiMajor;
+    t.abi_minor = 1u;
+    t.register_submenu = &register_submenu;
+    t.unregister_submenu = &unregister_submenu;
+    t.register_action = &register_action;
+    t.register_toggle = &register_toggle;
+    t.unregister_item = &unregister_item;
+    t.set_toggle_state = &set_toggle_state;
+    t.is_menu_open = &is_menu_open;
+    return t;
+}
+
+} // namespace menu_ext_stubs
+
+void test_menu_ext_reports_vise_menu_open_state() {
+    using vise_mnk::menu_ext_compatible;
+    using vise_mnk::menu_ext_reports_open;
+
+    EXPECT(!menu_ext_compatible(nullptr));
+    EXPECT(!menu_ext_reports_open(nullptr));
+
+    // Menu extension ABI 1.1: is_menu_open follows vise-menu.
+    auto current = menu_ext_stubs::table();
+    EXPECT(menu_ext_compatible(&current));
+    menu_ext_stubs::g_open = false;
+    EXPECT(!menu_ext_reports_open(&current));
+    menu_ext_stubs::g_open = true;
+    EXPECT(menu_ext_reports_open(&current));
+
+    // A vise-menu from before ABI 1.1 has a shorter table: still usable, never reports open.
+    auto older = menu_ext_stubs::table();
+    older.size = static_cast<uint32_t>(offsetof(vise_mnk::vise_menu_ext_v1, is_menu_open));
+    older.abi_minor = 0u;
+    EXPECT(menu_ext_compatible(&older));
+    EXPECT(!menu_ext_reports_open(&older));
+
+    // A 1.1 table with no function behind the entry never reports open either.
+    auto missing = menu_ext_stubs::table();
+    missing.is_menu_open = nullptr;
+    EXPECT(!menu_ext_reports_open(&missing));
+
+    // Too short for the 1.0 entries, or another major: not compatible.
+    auto truncated = menu_ext_stubs::table();
+    truncated.size = static_cast<uint32_t>(offsetof(vise_mnk::vise_menu_ext_v1, set_toggle_state));
+    EXPECT(!menu_ext_compatible(&truncated));
+    auto other_major = menu_ext_stubs::table();
+    other_major.abi_major = 2u;
+    EXPECT(!menu_ext_compatible(&other_major));
+    menu_ext_stubs::g_open = false;
+}
+
+void test_menu_ext_attach_keeps_the_query_when_registration_fails() {
+    using vise_mnk::attach_menu_ext;
+    using vise_mnk::menu_ext_reports_open;
+
+    auto table = menu_ext_stubs::table();
+    const vise_mnk::vise_menu_ext_v1* query = nullptr;
+    vise_mnk::vise_menu_ext_handle_t submenu = 0u;
+
+    // The registry is full: no submenu, but the open-state query still works.
+    menu_ext_stubs::g_register_status = VISE_ERR_OUT_OF_MEMORY;
+    EXPECT(!attach_menu_ext(&table, query, "page", "Title", "Desc", submenu));
+    EXPECT(query == &table);
+    EXPECT(submenu == 0u);
+    menu_ext_stubs::g_open = true;
+    EXPECT(menu_ext_reports_open(query));
+    menu_ext_stubs::g_open = false;
+    EXPECT(!menu_ext_reports_open(query));
+
+    // A later attempt registers once there is room.
+    menu_ext_stubs::g_register_status = VISE_OK;
+    EXPECT(attach_menu_ext(&table, query, "page", "Title", "Desc", submenu));
+    EXPECT(query == &table);
+    EXPECT(submenu == 7u);
+
+    // An incompatible table is neither kept nor registered with.
+    auto other_major = menu_ext_stubs::table();
+    other_major.abi_major = 2u;
+    const vise_mnk::vise_menu_ext_v1* none = nullptr;
+    vise_mnk::vise_menu_ext_handle_t none_submenu = 0u;
+    EXPECT(!attach_menu_ext(&other_major, none, "page", "Title", "Desc", none_submenu));
+    EXPECT(none == nullptr);
+    EXPECT(none_submenu == 0u);
+    EXPECT(!attach_menu_ext(nullptr, none, "page", "Title", "Desc", none_submenu));
+    EXPECT(none == nullptr);
+}
+
+void test_menu_ext_calls_survive_a_throwing_table() {
+    // A throw from vise-menu's side must not cross these noexcept helpers
+    // (that would end the process); the attempt just fails.
+    auto table = menu_ext_stubs::table();
+    table.register_submenu = &menu_ext_stubs::register_submenu_throws;
+    table.is_menu_open = &menu_ext_stubs::is_menu_open_throws;
+
+    const vise_mnk::vise_menu_ext_v1* query = nullptr;
+    vise_mnk::vise_menu_ext_handle_t submenu = 0u;
+    EXPECT(!vise_mnk::attach_menu_ext(&table, query, "page", "Title", "Desc", submenu));
+    EXPECT(query == &table);
+    EXPECT(submenu == 0u);
+    EXPECT(!vise_mnk::menu_ext_reports_open(&table));
+}
+
+void test_focus_loss_preserves_mouse_look_and_gates_raw_capture() {
+    using vise_mnk::decide_focus_gate;
+    using vise_mnk::FocusGateInput;
+    using vise_mnk::kRawMouseInputSink;
+
+    FocusGateInput in{};
+    in.enabled = true;
+    in.focused = true;
+    in.physical_pad = false;
+    in.menu_open = false;
+    in.mouse_look_desired = true;
+
+    const auto locked = decide_focus_gate(in);
+    EXPECT(!locked.clear_mouse_look_desired);
+    EXPECT(locked.mouse_look_active);
+    EXPECT(locked.clip_cursor);
+    EXPECT(locked.raw_mouse_capture);
+    EXPECT(locked.raw_mouse_flags == kRawMouseInputSink);
+
+    // Alt-Tab: sticky look stays latched, but look, clip, and raw capture drop.
+    in.focused = false;
+    const auto unfocused = decide_focus_gate(in);
+    EXPECT(!unfocused.clear_mouse_look_desired);
+    EXPECT(!unfocused.mouse_look_active);
+    EXPECT(!unfocused.clip_cursor);
+    EXPECT(!unfocused.raw_mouse_capture);
+    EXPECT(unfocused.raw_mouse_flags == 0u);
+
+    // Refocus resumes the same sticky look and registers raw capture again.
+    in.focused = true;
+    const auto refocused = decide_focus_gate(in);
+    EXPECT(!refocused.clear_mouse_look_desired);
+    EXPECT(refocused.mouse_look_active);
+    EXPECT(refocused.clip_cursor);
+    EXPECT(refocused.raw_mouse_capture);
+    EXPECT(refocused.raw_mouse_flags == kRawMouseInputSink);
+
+    // Menu open while focused keeps the latch and raw capture, but not the clip.
+    in.menu_open = true;
+    const auto menu = decide_focus_gate(in);
+    EXPECT(!menu.clear_mouse_look_desired);
+    EXPECT(!menu.mouse_look_active);
+    EXPECT(!menu.clip_cursor);
+    EXPECT(menu.raw_mouse_capture);
+    EXPECT(menu.raw_mouse_flags == kRawMouseInputSink);
+    in.menu_open = false;
+
+    // Disable and a physical pad still clear the latch and must not sink raw input.
+    in.enabled = false;
+    const auto disabled = decide_focus_gate(in);
+    EXPECT(disabled.clear_mouse_look_desired);
+    EXPECT(!disabled.mouse_look_active);
+    EXPECT(!disabled.clip_cursor);
+    EXPECT(!disabled.raw_mouse_capture);
+    EXPECT(disabled.raw_mouse_flags == 0u);
+
+    in.enabled = true;
+    in.physical_pad = true;
+    const auto pad = decide_focus_gate(in);
+    EXPECT(pad.clear_mouse_look_desired);
+    EXPECT(!pad.mouse_look_active);
+    EXPECT(!pad.raw_mouse_capture);
+    EXPECT(pad.raw_mouse_flags == 0u);
+
+    // Unfocused and inactive together never advertise INPUTSINK.
+    in.focused = false;
+    in.enabled = false;
+    in.mouse_look_desired = false;
+    const auto idle = decide_focus_gate(in);
+    EXPECT(!idle.clear_mouse_look_desired);
+    EXPECT(!idle.raw_mouse_capture);
+    EXPECT(idle.raw_mouse_flags == 0u);
+}
 
 int main() {
     test_x_key_fixes_qte_and_never_fires_trigger();
@@ -985,6 +1847,7 @@ int main() {
     test_2d_radial_deadzone_compensation_and_zero_drift();
     test_low_fps_smooth_decay_reversal_and_nan_safety();
     test_menu_open_unfocused_and_disabled_suppression();
+    test_focus_loss_preserves_mouse_look_and_gates_raw_capture();
     test_mouse_wheel_pulses();
     test_ini_config_parsing_serialization_and_file_roundtrip();
     test_sdl3_button_mapping_all_14_buttons();
@@ -993,6 +1856,15 @@ int main() {
     test_sdl3_menu_suppression_zeroes_state();
     test_sdl3_version_formatting();
     test_ini_bom_sections_overflow_and_paths();
+    test_native_mnk_runner_auto_standby();
+    test_modern_native_runners_and_standby_hooks();
+    test_idle_virtual_pad_stays_plugged_in_at_rest();
+    test_menu_ext_reports_vise_menu_open_state();
+    test_menu_ext_attach_keeps_the_query_when_registration_fails();
+    test_menu_ext_calls_survive_a_throwing_table();
+    test_negative_zero_and_config_io_guards();
+    test_raw_mouse_accumulator_saturation_and_consume();
+    test_mapper_extreme_deltas_subnormal_and_lifecycle_resets();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_mnk_tests FAILED (%d failure(s))\n", g_failures);

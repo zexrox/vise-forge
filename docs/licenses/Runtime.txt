@@ -1,0 +1,148 @@
+Vise Forge 0.9.10-forge.1 for Windows x64
+----------------------------------------
+
+VISE v0.9.10 by letilav0 and contributors
+https://github.com/letilav0/VISE/tree/331c34c436040ece900668ce9da5e3d89cd6210f
+Vise Forge changes by zexrox and contributors
+https://github.com/zexrox/vise-forge
+
+Keep this notice directory with the player. VISE.txt and ViseForge.txt
+apply to the respective project code. Other authors retain their rights.
+
+Native profiles and SDK
+-----------------------
+
+VISE supplied both profiles for build 1.0.2.1, the native bindings and
+the lookup code. The fork uses them without changing the catalog.
+VISE credits reditec's early SparkIV and OpenRage research, DeadlineEm's
+RAGE-Tools and the rage.tools contributors. Handler addresses also match
+the OpenRage table. See OpenRage.txt for the MIT notice.
+https://github.com/reditec/SparkIV
+https://github.com/Deadlineem/RAGE-Tools
+https://github.com/ragetools/openrage/tree/5f5c0d5dd4e38c6938434a289377b9694ededafc/assets/gta6_script_names
+
+ragetools/vi-natives provided native names, namespace assignments and
+confidence information. VISE matched names to hashes and verified offsets,
+corrected specific names and maintained compatibility aliases. Confidence
+informs SDK suggestions. The shipped native rows contain a qualified name,
+hash and relative address. The name collection has separate provenance.
+https://github.com/ragetools/vi-natives/tree/1d278b0c233ee26a23860238f3f943b5f5e86275
+
+Catalog and picture credits
+---------------------------
+
+ACDevkit and Kerosene contributors provided model, object and wardrobe
+catalogs, vehicle part lists and picture decoding. VISE adapted categories,
+computed hashes, added models and integrated the reader with its menu.
+See Kerosene.txt, vicehook.txt and NativePreview.txt for license texts,
+including bcpack-rs by Ahmet Dedeler and Microsoft's silicon-rans.
+MurmurHash3 by Austin Appleby is public domain.
+https://github.com/ACDevkit/Kerosene/blob/61d9170/release/THIRD-PARTY.txt
+https://github.com/Ahmet-Dedeler/bcpack-rs
+https://github.com/microsoft/silicon-rans
+
+ScriptHook VI NativeDB by modpapi, including build 1794606036, supplies
+signature information to upstream tools and native names to Kerosene.
+Selections have been matched by hash, reformatted and type-checked.
+https://github.com/modpapi/scripthook-vi
+GTA VI Landmarks Data, Copyright (C) 2025-2026 GTADB.ORG and contributors,
+https://map.gtadb.org, provided locations selected, reformatted and
+categorized by Kerosene. VISE's own landmark header cites its build notes.
+Both upstream data credits above use Creative Commons Attribution 4.0
+International, https://creativecommons.org/licenses/by/4.0/
+The license covers those contributions only. No endorsement is implied.
+
+Kerosene used category information from DurtyFree/gta-vi-data-dumps,
+and matched model identifiers with the Vice Viewer VI name list.
+https://github.com/DurtyFree/gta-vi-data-dumps
+https://github.com/rpfexplorer/ViceViewerVI
+OpenVI-CE (GTA6-StringsDatabase)
+https://github.com/OpenVI-CE-Team/GTA6-StringsDatabase
+The viewer's software license does not license this database. No original
+database files are included. Preserve source headers on any permitted copies.
+
+GTA6-StringsDatabase
+Copyright (c) 2026 OpenVI-CE. All rights reserved.
+
+This database of Grand Theft Auto VI file names was built and is maintained by OpenVI-CE.
+Source: https://github.com/OpenVI-CE-Team/GTA6-StringsDatabase
+
+Any use, copy, mirror, derivative list, dataset or model output that draws on this data must credit
+"OpenVI-CE (GTA6-StringsDatabase)" and link to the source above. The OpenVI-CE header at the top of each data file
+must be kept.
+
+shyncf-source/gta6-runtime-hashes supplied scenario and POI records for
+modding research. VISE grouped entries, checked identifiers and resolved
+display labels. Original names and texts remain with their owners.
+https://github.com/shyncf-source/gta6-runtime-hashes
+
+Dear ImGui 1.91.6 by Omar Cornut and contributors embeds ProggyClean
+by Tristan Grimmer. See DearImGui.txt and ProggyClean.txt.
+https://github.com/ocornut/imgui/tree/v1.91.6
+https://github.com/bluescan/proggyfonts
+
+Windows library components
+--------------------------
+
+The Windows x64 binaries contain linked Microsoft release runtime code.
+Copyright (c) Microsoft Corporation. All rights reserved. Preserve the
+notices and applicable rights in those portions. Microsoft terms govern
+those portions separately from the project code. No Microsoft development
+tools, standalone libraries or debug runtimes are supplied.
+https://learn.microsoft.com/en-us/legal/windows-sdk/license
+https://visualstudio.microsoft.com/license-terms/vs2026-ga-community/
+The C++ standard library has separate terms in MicrosoftSTL.txt.
+https://github.com/microsoft/STL/blob/main/LICENSE.txt
+
+Additional acknowledgements
+---------------------------
+
+Vice Viewer VI software, rpfexplorer
+https://github.com/rpfexplorer/ViceViewerVI
+
+MIT License
+
+Copyright (c) 2026 rpfexplorer
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+menyoo-dx12 by joeplenty, object research and part-list reference
+https://github.com/joeplenty/menyoo-dx12
+
+MIT License
+
+Copyright (c) 2026 joeplenty
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

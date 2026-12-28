@@ -1,5 +1,7 @@
+#include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
+#include "linux_worker_boot.hpp"
 #include "proc_maps_parser.hpp"
 
 #include <vise/profile.hpp>
@@ -269,7 +271,7 @@ void test_pdata_scanner_and_hash_extraction()
 {
     constexpr uint32_t image_size = 0x8000u;
     constexpr uint32_t pdata_rva = 0x1000u;
-    constexpr std::size_t entry_count = 9u;
+    constexpr std::size_t entry_count = 11u;
     constexpr uint32_t pdata_size =
         static_cast<uint32_t>(entry_count * sizeof(vise::linux_preload::PeRuntimeFunction));
 
@@ -390,13 +392,47 @@ void test_pdata_scanner_and_hash_extraction()
         write_rf(8u, rva8, rva8 + 0x20u);
     }
 
+    // Entries 9 and 10: a short non-native function A directly before native B. B's
+    // compare sits 36 bytes past A's start, inside the 64-byte search, so only A's own
+    // end stops A from taking B's hash.
+    constexpr uint32_t rva9 = 0x3400u;
+    constexpr uint32_t rva10 = rva9 + 0x20u;
+    constexpr uint64_t hash10 = 0x5A5A0000A5A51111ULL;
+    {
+        const uint8_t stub[] = {0x48u, 0x83u, 0xECu, 0x28u,
+                                0x83u, 0x79u, 0x10u, 0x00u, 0x78u, 0x10u, 0xC3u};
+        std::memcpy(img.data() + rva10, stub, sizeof(stub));
+        // Target = rva10 + 10 + 0x10
+        const std::size_t target = rva10 + 0x1Au;
+        img[target + 0u] = 0x48u;
+        img[target + 1u] = 0xB9u;
+        write_le<uint64_t>(img, target + 2u, hash10);
+        write_rf(9u, rva9, rva10);
+        write_rf(10u, rva10, rva10 + 0x30u);
+    }
+
     const auto discovered = vise::linux_preload::scan_pdata_natives(img);
-    EXPECT(discovered.size() == 4u);
-    if (discovered.size() == 4u) {
+    EXPECT(discovered.size() == 5u);
+    if (discovered.size() == 5u) {
         EXPECT(discovered[0].rva == rva0 && discovered[0].hash == hash0);
         EXPECT(discovered[1].rva == rva1 && discovered[1].hash == hash1);
         EXPECT(discovered[2].rva == rva2 && discovered[2].hash == hash2);
         EXPECT(discovered[3].rva == rva3 && discovered[3].hash == hash3);
+        EXPECT(discovered[4].rva == rva10 && discovered[4].hash == hash10);
+    }
+    // Without the function end, A would claim B's hash; with it, A is rejected.
+    {
+        const uint8_t* begin = img.data();
+        const uint8_t* end = begin + img.size();
+        uint64_t out_a = 0u;
+        EXPECT(vise::linux_preload::extract_gta6_native_hash_from_stub(
+            begin + rva9, begin, end, 0u, out_a));
+        EXPECT(out_a == hash10);
+        out_a = 0u;
+        EXPECT(!vise::linux_preload::extract_gta6_native_hash_from_stub(
+            begin + rva9, begin, end, 0u, out_a, begin + rva10));
+        EXPECT(!vise::linux_preload::extract_gta6_native_hash_from_stub(
+            begin + rva10, begin, end, 0u, out_a, begin + rva10));
     }
 
     // Expected-hash verification mode
@@ -1426,6 +1462,293 @@ void test_live_x64_inline_hook_lifecycle()
 
 #endif // defined(__linux__) && defined(__x86_64__)
 
+void test_hardening_regressions()
+{
+    // 1. LinuxInlineHook::install() rejects self-hook, overlapping detour inside
+    //    [target, target + patch_len), and 64-bit address wraparound.
+    {
+        vise::linux_preload::LinuxInlineHook hook;
+        std::array<uint8_t, 16> code{};
+        code.fill(0x90u);
+        const std::span<const uint8_t> expected8(code.data(), 8u);
+        std::string err;
+
+        // target == detour
+        EXPECT(!hook.install(code.data(), code.data(), expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+
+        // detour inside [target, target + patch_len)
+        err.clear();
+        EXPECT(!hook.install(code.data(), code.data() + 1u, expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+
+        err.clear();
+        EXPECT(!hook.install(code.data(), code.data() + 7u, expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+
+        // target address wraparound (UINT64_MAX - 4 + 8 wraps 64-bit address space)
+        err.clear();
+        void* const wrapping_target = reinterpret_cast<void*>(
+            static_cast<std::uintptr_t>(std::numeric_limits<uint64_t>::max() - 4u));
+        EXPECT(!hook.install(wrapping_target, code.data(), expected8, 8u, &err));
+        EXPECT(!err.empty());
+        EXPECT(!hook.installed());
+    }
+
+    // 2. find_near_rip_gap() handles high-address lo_bound saturation without wrapping.
+    {
+        const std::vector<vise::linux_preload::ProcMapEntry> empty_maps;
+        const uint64_t near_max = std::numeric_limits<uint64_t>::max() - 0x200ULL;
+        EXPECT(!vise::linux_preload::find_near_rip_gap(
+                    empty_maps, near_max, 4096u, 4096u, 0x100ULL)
+                    .has_value());
+    }
+
+    // 3. find_mapped_pe_in_maps() rejects a zero-base mapping even with valid PE64 bytes.
+    {
+        constexpr uint32_t img_size = 0x4000u;
+        constexpr uint32_t ts = 0x6AF783D4u;
+        const auto pe_bytes = build_synthetic_pe64(img_size, ts, 0x2000u, 24u);
+
+        vise::core::Profile profile{};
+        profile.build = "1.0.2.1";
+        profile.executable = "game_scarlett_master.exe";
+        profile.pe_image_size = img_size;
+        profile.coff_timestamp = ts;
+
+        const std::vector<vise::linux_preload::ProcMapEntry> zero_base_maps = {
+            vise::linux_preload::ProcMapEntry{
+                0u, img_size, true, false, true, true, 0u, 0u, 0u, 0u, ""},
+        };
+        SyntheticMemorySpace space{};
+        space.regions.push_back({0u, pe_bytes.data(), pe_bytes.size()});
+
+        EXPECT(!vise::linux_preload::find_mapped_pe_in_maps(
+                    zero_base_maps, profile, &SyntheticMemorySpace::read, &space)
+                    .has_value());
+    }
+
+    // 4. parse_pe64_pdata_directory() rejects .pdata RVA overlapping PE headers.
+    {
+        // Headers end at 0x80 + 4 + 20 + 240 = 0x188; placing .pdata at 0x100 overlaps headers.
+        const auto overlap_img = build_synthetic_pe64(0x4000u, 0x6AF783D4u, 0x100u, 24u);
+        EXPECT(!vise::linux_preload::parse_pe64_pdata_directory(overlap_img).has_value());
+        EXPECT(vise::linux_preload::scan_pdata_natives(overlap_img).empty());
+    }
+
+    // 5. scan_pdata_natives() skips RUNTIME_FUNCTION entries with inverted end_address
+    //    (end_address != 0 && end_address <= begin_address) while keeping valid entries.
+    {
+        constexpr uint32_t img_size = 0x6000u;
+        constexpr uint32_t pdata_rva = 0x1000u;
+        constexpr uint32_t pdata_size =
+            static_cast<uint32_t>(3u * sizeof(vise::linux_preload::PeRuntimeFunction));
+        auto img = build_synthetic_pe64(img_size, 0x6AF783D4u, pdata_rva, pdata_size);
+
+        const auto write_stub = [&](uint32_t rva, uint64_t hash) {
+            const uint8_t stub[] = {0x83u, 0x79u, 0x10u, 0x00u, 0x78u, 0x06u};
+            std::memcpy(img.data() + rva, stub, sizeof(stub));
+            img[rva + 12u] = 0x48u;
+            img[rva + 13u] = 0xB8u;
+            write_le<uint64_t>(img, rva + 14u, hash);
+        };
+
+        constexpr uint32_t bad_equal_rva = 0x2000u;
+        constexpr uint32_t bad_inverted_rva = 0x2100u;
+        constexpr uint32_t good_rva = 0x2200u;
+        constexpr uint64_t good_hash = 0xCAFEBABE11223344ULL;
+
+        write_stub(bad_equal_rva, 0x1111111111111111ULL);
+        write_stub(bad_inverted_rva, 0x2222222222222222ULL);
+        write_stub(good_rva, good_hash);
+
+        const std::array<vise::linux_preload::PeRuntimeFunction, 3> rfs{{
+            {bad_equal_rva, bad_equal_rva, 0x4000u},            // end == begin -> invalid
+            {bad_inverted_rva, bad_inverted_rva - 4u, 0x4000u}, // end < begin  -> invalid
+            {good_rva, good_rva + 0x20u, 0x4000u},              // valid
+        }};
+        std::memcpy(img.data() + pdata_rva, rfs.data(), sizeof(rfs));
+
+        const auto found = vise::linux_preload::scan_pdata_natives(img);
+        EXPECT(found.size() == 1u);
+        if (found.size() == 1u) {
+            EXPECT(found[0].rva == good_rva);
+            EXPECT(found[0].hash == good_hash);
+        }
+    }
+}
+
+// game_tick = frame in the Linux script-thread hook: one tick per game frame number, including
+// the first visit (ensuring the first tick records its frame so a second visit in that frame
+// does not tick again).
+void test_frame_tick_once_per_frame()
+{
+    using vise::linux_preload::frame_tick_due;
+    using vise::linux_preload::FrameTickState;
+    using vise::linux_preload::note_frame_tick;
+
+    FrameTickState st{};
+    // First visit: ticks at once, before the 1 ms gap, and records its frame.
+    EXPECT(frame_tick_due(true, 500u, st, false));
+    note_frame_tick(st, 500u);
+    // A second visit in that frame, past the gap and past the deadline: no tick.
+    EXPECT(!frame_tick_due(true, 500u, st, true));
+    // The next frame: ticks once the gap has passed, not before.
+    EXPECT(!frame_tick_due(false, 501u, st, false));
+    EXPECT(frame_tick_due(false, 501u, st, true));
+    note_frame_tick(st, 501u);
+    EXPECT(!frame_tick_due(false, 501u, st, true));
+    // The counter wrapping round is just another new frame.
+    note_frame_tick(st, 0xFFFFFFFFu);
+    EXPECT(frame_tick_due(false, 0u, st, true));
+    // No frame number (native missing or failed): the tick_interval deadline decides.
+    EXPECT(frame_tick_due(true, std::nullopt, st, true));
+    EXPECT(!frame_tick_due(false, std::nullopt, st, true));
+    // A tick without a frame number leaves the last known frame in place.
+    note_frame_tick(st, std::nullopt);
+    EXPECT(st.frame_known && st.last_frame == 0xFFFFFFFFu);
+}
+
+vise::linux_preload::PreloadBoot boot_of(bool disable,
+                                         bool eager_init,
+                                         bool eager_worker,
+                                         bool defer_worker,
+                                         bool defer_unshare,
+                                         bool pengvin,
+                                         bool helper = false,
+                                         bool comm_mismatch = false)
+{
+    vise::linux_preload::PreloadBootInput in;
+    in.disable = disable;
+    in.eager_init = eager_init;
+    in.eager_worker = eager_worker;
+    in.defer_worker = defer_worker;
+    in.defer_unshare = defer_unshare;
+    in.process_is_pengvin = pengvin;
+    in.process_is_helper = helper;
+    in.target_comm_mismatch = comm_mismatch;
+    return vise::linux_preload::decide_preload_boot(in);
+}
+
+void test_deferred_worker_boot_policy()
+{
+    using vise::linux_preload::DeferredWorkerGate;
+    using vise::linux_preload::PreloadBoot;
+    using vise::linux_preload::comm_list_allows;
+    using vise::linux_preload::comm_token_matches;
+    using vise::linux_preload::env_flag_one;
+    using vise::linux_preload::name_has_pengvin;
+    using vise::linux_preload::name_is_preload_helper;
+    using vise::linux_preload::path_basename;
+    using vise::linux_preload::unshare_triggers_deferred_worker;
+
+    EXPECT(env_flag_one("1"));
+    EXPECT(!env_flag_one(nullptr));
+    EXPECT(!env_flag_one(""));
+    EXPECT(!env_flag_one("0"));
+    EXPECT(!env_flag_one("12"));
+    EXPECT(!env_flag_one("true"));
+
+    EXPECT(name_has_pengvin("pengvin"));
+    EXPECT(name_has_pengvin("pengvin-linux"));
+    EXPECT(name_has_pengvin("PengVIn"));
+    EXPECT(name_has_pengvin("notpengvin"));
+    EXPECT(!name_has_pengvin("pengvi"));
+    EXPECT(!name_has_pengvin("xmem"));
+    EXPECT(!name_has_pengvin(""));
+
+    EXPECT(path_basename("pengvin") == "pengvin");
+    EXPECT(path_basename("/opt/PengVIn/pengvin") == "pengvin");
+    EXPECT(path_basename("/home/pengvin/bin/xmem") == "xmem");
+    EXPECT(path_basename("C:\\Games\\pengvin.exe") == "pengvin.exe");
+    EXPECT(!name_has_pengvin(path_basename("/home/pengvin/bin/xmem")));
+    EXPECT(name_has_pengvin(path_basename("/opt/PengVIn/target/release/pengvin")));
+    EXPECT(name_has_pengvin(path_basename("C:\\Games\\pengvin.exe")));
+
+    EXPECT(boot_of(true, false, false, false, false, false) == PreloadBoot::Disabled);
+    EXPECT(boot_of(true, true, true, true, true, true) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, true, false, false, false, false) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, false, true, false, false, false) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, true, false, true, true, true) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, false, true, true, false, true) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, false, false, false, false, false) == PreloadBoot::Deferred);
+    EXPECT(boot_of(false, false, false, true, false, false) == PreloadBoot::Deferred);
+    EXPECT(boot_of(false, false, false, false, true, false) == PreloadBoot::Deferred);
+    EXPECT(boot_of(false, false, false, false, false, true) == PreloadBoot::Deferred);
+    // Inherited LD_PRELOAD must stay dormant in bwrap/sh even if a wrapper
+    // exported an eager switch, and a comm allow-list beats eager too.
+    EXPECT(boot_of(false, true, true, false, false, true, true, false) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, true, false, false, false, false, false, true) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, false, false, false, false, true, true, false) == PreloadBoot::Disabled);
+
+    EXPECT(name_is_preload_helper("bwrap"));
+    EXPECT(name_is_preload_helper("BASH"));
+    EXPECT(name_is_preload_helper("sh"));
+    EXPECT(name_is_preload_helper("pengvin-launcher"));
+    EXPECT(name_is_preload_helper("ld-linux-x86-64.so.2"));
+    EXPECT(name_is_preload_helper("steam-runtime-sniper"));
+    EXPECT(!name_is_preload_helper("pengvin"));
+    EXPECT(!name_is_preload_helper("pengvin-linux"));
+    EXPECT(!name_is_preload_helper("xmem"));
+    EXPECT(!name_is_preload_helper("shutdown"));
+
+    EXPECT(comm_list_allows("", "pengvin"));
+    EXPECT(comm_list_allows("pengvin", "pengvin-linux"));
+    EXPECT(comm_list_allows("pengvin, xmem", "Xmem"));
+    EXPECT(comm_token_matches(" pengvin ", "PengVIn"));
+    EXPECT(!comm_list_allows("sh", "shutdown"));
+    EXPECT(!comm_list_allows("pengvin", "xmem"));
+
+    EXPECT(!unshare_triggers_deferred_worker(-1));
+    EXPECT(!unshare_triggers_deferred_worker(1));
+    EXPECT(unshare_triggers_deferred_worker(0));
+
+    DeferredWorkerGate gate;
+    EXPECT(!gate.pending());
+    EXPECT(!gate.in_bootstrap());
+    EXPECT(!gate.try_claim());
+    gate.arm();
+    EXPECT(gate.pending());
+    gate.enter_bootstrap();
+    EXPECT(gate.in_bootstrap());
+    EXPECT(!gate.try_claim());
+    EXPECT(gate.pending());
+    gate.leave_bootstrap();
+    EXPECT(!gate.in_bootstrap());
+    EXPECT(gate.try_claim());
+    EXPECT(!gate.pending());
+    EXPECT(!gate.try_claim());
+
+    gate.arm();
+    gate.disarm();
+    EXPECT(!gate.pending());
+    EXPECT(!gate.try_claim());
+
+    // A failed unshare must not claim the gate. The successful one claims it once,
+    // so the later pthread_create interposer does not start a second worker.
+    DeferredWorkerGate unshare_gate;
+    unshare_gate.arm();
+    if (unshare_triggers_deferred_worker(-1))
+        EXPECT(unshare_gate.try_claim());
+    EXPECT(unshare_gate.pending());
+    EXPECT(unshare_gate.try_claim());
+    EXPECT(!unshare_gate.pending());
+    EXPECT(!unshare_gate.try_claim());
+
+    DeferredWorkerGate depth_gate;
+    depth_gate.leave_bootstrap();
+    EXPECT(!depth_gate.in_bootstrap());
+    depth_gate.enter_bootstrap();
+    depth_gate.enter_bootstrap();
+    depth_gate.leave_bootstrap();
+    EXPECT(depth_gate.in_bootstrap());
+    depth_gate.leave_bootstrap();
+    EXPECT(!depth_gate.in_bootstrap());
+}
+
 } // namespace
 
 int main()
@@ -1438,6 +1761,9 @@ int main()
     test_pdata_scanner_edge_cases();
     test_inline_hook_edge_cases();
     test_inline_hook_atomic_trampoline_publication();
+    test_hardening_regressions();
+    test_frame_tick_once_per_frame();
+    test_deferred_worker_boot_policy();
 #if defined(__linux__) && defined(__x86_64__)
     test_live_x64_inline_hook_lifecycle();
 #endif

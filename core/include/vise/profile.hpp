@@ -107,6 +107,125 @@ struct TextLabelsHook {
     std::vector<LocatorStep> locate;
 };
 
+// What VISE::_ADD_TEXT_MESSAGE needs to add a message to a phone thread: the
+// engine's text message tables (`tables`, data: a pointer to them), the script
+// heap (`array_type`, the type every script array starts with; `heap_base`,
+// `young_base` and `card_table`, data: pointers the game's write barrier
+// reads; `heaps`, data: the heap objects), and the script runtime's functions
+// that make a heap the current one and give it back (`enter_heap`,
+// `leave_heap`), that take and give back the current heap's lock (`lock_heap`,
+// `unlock_heap`) and that make a new array or object (`new_array`,
+// `new_object`). Given only as code
+// patterns: `locate` (see vise/code_locator.hpp) needs a step named after each
+// field, and VISE fills the fields in from the running game.
+struct TextMessagesHook {
+    uint32_t tables = 0;
+    uint32_t array_type = 0;
+    uint32_t heap_base = 0;
+    uint32_t young_base = 0;
+    uint32_t card_table = 0;
+    uint32_t heaps = 0;
+    uint32_t enter_heap = 0;
+    uint32_t leave_heap = 0;
+    uint32_t new_array = 0;
+    uint32_t new_object = 0;
+    uint32_t lock_heap = 0;
+    uint32_t unlock_heap = 0;
+    std::vector<LocatorStep> locate;
+};
+
+// What VISE::_LOAD_OUTFIT_COLLECTION needs to load the look of an outfit
+// collection: the game function a collection's load ends in (`request`:
+// collection, owner, two callback delegates; returns whether the load was
+// taken). Given only as code patterns: `locate` (see vise/code_locator.hpp)
+// needs a step named `request`, and VISE fills the field in from the running
+// game.
+struct OutfitCollectionsHook {
+    uint32_t request = 0;
+    std::vector<LocatorStep> locate;
+};
+
+// What VISE::_REQUEST_MODEL_OUTFIT needs to load one of a ped model's
+// outfits: the game function that gives a model's list of outfits
+// (`outfits`), the one that makes the id of one of them (`outfit_id`), and the
+// one that asks for an outfit by its id (`request`: out, id, owner, context,
+// two callback delegates). Given only as code patterns: `locate` (see
+// vise/code_locator.hpp) needs steps of those three names, and VISE fills the
+// fields in from the running game.
+struct ModelOutfitsHook {
+    uint32_t outfits = 0;
+    uint32_t outfit_id = 0;
+    uint32_t request = 0;
+    std::vector<LocatorStep> locate;
+};
+
+// What VISE::_GET_OUTFIT_COLLECTION_ITEM needs to read an outfit collection's
+// items: the lock the game holds while it uses a collection record (`lock`,
+// data), the functions that take and drop that lock (`enter`, `leave`), and
+// the one that gives the record of a collection handle (`record`). Given only
+// as code patterns: `locate` (see vise/code_locator.hpp) needs steps of those
+// four names, and VISE fills the fields in from the running game.
+struct OutfitItemsHook {
+    uint32_t lock = 0;
+    uint32_t enter = 0;
+    uint32_t leave = 0;
+    uint32_t record = 0;
+    std::vector<LocatorStep> locate;
+};
+
+// What VISE::_CREATE_VEHICLE needs to put a vehicle in the world: the game
+// function its create queue takes requests through (`submit`: request,
+// callbacks, status; returns the request id). Given only as code patterns:
+// `locate` (see vise/code_locator.hpp) needs a step named `submit`, and VISE
+// fills the field in from the running game.
+struct VehicleCreateHook {
+    uint32_t submit = 0;
+    std::vector<LocatorStep> locate;
+};
+
+// The byte whose bit 0 asks the game's watchdog thread to stop (see
+// vise/game_watchdog.hpp). Given only as code patterns: `locate` (see
+// vise/code_locator.hpp) needs a step named "quit_flag", and VISE fills
+// `quit_flag` in from the running game. Located only when vise.ini sets
+// stop_game_watchdog.
+struct GameWatchdogHook {
+    uint32_t quit_flag = 0;
+    std::vector<LocatorStep> locate;
+};
+
+struct ObjectiveTextHook {
+    uint32_t native_lock = 0;
+    uint32_t lock = 0;
+    uint32_t unlock = 0;
+    uint32_t manager = 0;
+    uint32_t set_text = 0;
+    uint32_t print = 0;
+    uint32_t clear = 0;
+    std::vector<LocatorStep> locate;
+};
+
+// What VISE::_SET_TIMECYCLE_VAR_OVERRIDE, VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE
+// and VISE::_GET_TIMECYCLE_VAR need to hold a timecycle variable at a mod's
+// value: the game function that applies the timecycle modifiers each frame
+// (`update`, hooked with a vise::core::NearHook), the frame's array of
+// variables (`frame`, data), and the game's table of variable names (`names`,
+// data: a pointer to the table; `name_count`, data: its 16-bit entry count).
+// Given only as code patterns: `locate` (see vise/code_locator.hpp) needs a
+// step named after each field, and VISE fills the fields in from the running
+// game. `update_move_len` (5 to 16) is how many bytes at the start of `update`
+// move to the hook's trampoline: whole instructions with no RIP-relative
+// operand, which the "update" step's pattern must start with as literal bytes.
+// `update_prologue` is filled in with those bytes when the fields are.
+struct TimecycleVarsHook {
+    uint32_t update = 0;
+    uint32_t frame = 0;
+    uint32_t names = 0;
+    uint32_t name_count = 0;
+    uint32_t update_move_len = 0;
+    std::vector<uint8_t> update_prologue;
+    std::vector<LocatorStep> locate;
+};
+
 // A native handler to watch: VISE hooks it (vise::core::NearHook) and writes
 // each call's arguments, and the memory they point to, to vise.log. For
 // reverse engineering only; the call itself is not changed. `prologue` pins the
@@ -133,11 +252,20 @@ struct Profile {
     std::vector<std::string> approved_runner_builds;
     std::vector<std::string> capabilities;
     std::string notes;
+    std::vector<LocatorStep> ped_spawn;
     std::optional<ScriptTickHook> script_tick;
     std::optional<ScriptContextProbe> script_context;
     std::optional<HudHintHook> hud_hint;
     std::optional<InteractionTextHook> interaction_text;
     std::optional<TextLabelsHook> text_labels;
+    std::optional<TextMessagesHook> text_messages;
+    std::optional<OutfitCollectionsHook> outfit_collections;
+    std::optional<ModelOutfitsHook> model_outfits;
+    std::optional<OutfitItemsHook> outfit_items;
+    std::optional<VehicleCreateHook> vehicle_create;
+    std::optional<TimecycleVarsHook> timecycle_vars;
+    std::optional<GameWatchdogHook> game_watchdog;
+    std::optional<ObjectiveTextHook> objective_text;
     std::vector<NativeWatchHook> native_watch;
 };
 

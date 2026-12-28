@@ -2,7 +2,7 @@
 #include <vise.hpp>
 #include <vise_luau.h>
 
-#include "../../offline_plugin.hpp"
+#include <vise/offline_plugin.hpp>
 #include "luau_fixture.hpp"
 #include "tick_source.hpp"
 
@@ -826,10 +826,29 @@ bool natives()
               state.clock_seconds == 12 && state.clock_paused);
         CHECK(state.scalars_called && state.interface_called);
 
-        // Verify showcase trainer script loads and logs clock + coords on first tick.
+        // Verify showcase trainer script loads, logs clock + coords on first tick, then
+        // says its hotkeys stay off until its settings turn them on.
+        auto trainer_before = host.logs.info_count;
         CHECK(host.queue(trainer_source) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        CHECK(host.logs.info_count == trainer_before + 2);
+        CHECK(host.logs.last() ==
+              "vise_trainer: hotkeys off; set hotkeys = true at the top of vise_trainer.luau to use them");
+
+        // With hotkeys = true the first tick logs clock + coords only.
+        constexpr std::string_view hotkeys_off = "hotkeys = false";
+        std::string trainer_on = trainer_source;
+        const auto setting = trainer_on.find(hotkeys_off);
+        CHECK(setting != std::string::npos);
+        trainer_on.replace(setting, hotkeys_off.size(), "hotkeys = true");
+        trainer_before = host.logs.info_count;
+        CHECK(host.queue(trainer_on) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        // Reload runs the previous script's on_unload (one info line) before
+        // the new script's first tick logs the clock line.
+        CHECK(host.logs.info_count == trainer_before + 2);
         CHECK(host.logs.last() == "vise_trainer: clock=14:35 | pos=(123.50, -45.25, 18.75)");
 
         host.plugin.stop();
@@ -891,6 +910,18 @@ struct MockUiBridge {
         float thickness = 0.0f;
     };
 
+    struct DrawImageCall {
+        std::string path;
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        float a = 0.0f;
+    };
+
     bool window_open = true;
     int window_depth = 0;
     int begin_count = 0;
@@ -915,6 +946,7 @@ struct MockUiBridge {
     std::vector<RectCall> rects;
     std::vector<DrawTextCall> draw_texts;
     std::vector<LineCall> lines;
+    std::vector<DrawImageCall> images;
 
     void clear_frame()
     {
@@ -924,6 +956,7 @@ struct MockUiBridge {
         rects.clear();
         draw_texts.clear();
         lines.clear();
+        images.clear();
         separator_count = 0;
         same_line_count = 0;
     }
@@ -947,6 +980,7 @@ struct MockUiBridge {
         b.draw_rect = &MockUiBridge::draw_rect;
         b.draw_text = &MockUiBridge::draw_text;
         b.draw_line = &MockUiBridge::draw_line;
+        b.draw_image = &MockUiBridge::draw_image;
         return b;
     }
 
@@ -1071,6 +1105,14 @@ struct MockUiBridge {
         auto& self = *static_cast<MockUiBridge*>(ctx);
         self.lines.push_back({x1, y1, x2, y2, r, g, b, a, thickness});
     }
+
+    static int VISE_CALL draw_image(void* ctx, const char* path, float x, float y, float w,
+                                    float h, float r, float g, float b, float a)
+    {
+        auto& self = *static_cast<MockUiBridge*>(ctx);
+        self.images.push_back({path ? path : "", x, y, w, h, r, g, b, a});
+        return 1;
+    }
 };
 
 bool ui()
@@ -1177,6 +1219,8 @@ bool ui()
                 vise.ui.draw_rect(10, 20, 150, 40, 0.1, 0.1, 0.2, 0.8, 6.0)
                 vise.ui.draw_text(18, 28, "HUD OK", 1.0, 1.0, 1.0, 1.0)
                 vise.ui.draw_line(10, 62, 160, 62, 0.9, 0.2, 0.6, 1.0, 2.5)
+                local img_ok = vise.ui.draw_image("earnedit_icons/1.png", 12, 70, 32, 32, 1, 1, 1, 1)
+                if img_ok then vise.log("img=true") else vise.log("img=false") end
             end)
         )") == VISE_OK);
 
@@ -1194,6 +1238,9 @@ bool ui()
         CHECK(mock.rects.size() == 1u && mock.rects[0].rounding == 6.0f);
         CHECK(mock.draw_texts.size() == 1u && mock.draw_texts[0].text == "HUD OK");
         CHECK(mock.lines.size() == 1u && mock.lines[0].thickness == 2.5f);
+        CHECK(mock.images.size() == 1u && mock.images[0].path == "earnedit_icons/1.png" &&
+              mock.images[0].w == 32.0f);
+        CHECK(host.logs.last() == "img=true");
         CHECK(mock.window_depth == 0 && mock.color_depth == 0);
 
         // Overlay open: both on_menu and on_hud run.
@@ -1217,6 +1264,16 @@ bool ui()
 
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(host.logs.last() == "avail=true menu=1 hud=2 clicks=1");
+
+        // Without a draw_image entry point the call returns false.
+        mock.clear_frame();
+        auto no_image_bridge = bridge;
+        no_image_bridge.draw_image = nullptr;
+        CHECK(host.set_ui_bridge(&no_image_bridge) == VISE_OK);
+        CHECK(host.dispatch_ui(0) == VISE_OK);
+        CHECK(mock.images.empty());
+        CHECK(host.logs.last() == "img=false");
+        CHECK(host.set_ui_bridge(&bridge) == VISE_OK);
 
         // When begin_window returns 0 (collapsed), body is skipped but end_window still balances.
         mock.clear_frame();
@@ -1359,6 +1416,214 @@ bool ui()
 
         host.plugin.stop();
         host.core.set_native_registry(nullptr);
+    }
+
+    // Custom font sandbox, dedupe, optional draw_text font, and leaked push_font.
+    {
+        struct FontMock {
+            struct Slot {
+                std::string path;
+                float size = 0.0f;
+                uint32_t id = 0;
+            };
+            std::vector<Slot> slots;
+            int push_depth = 0;
+            int push_calls = 0;
+            int pop_calls = 0;
+            int depth_at_end_window = -1;
+            std::vector<uint32_t> drawn_fonts;
+            std::vector<std::string> plain_draws;
+
+            vise_luau_ui_bridge_v1 table() noexcept
+            {
+                vise_luau_ui_bridge_v1 b{};
+                b.size = sizeof(b);
+                b.ctx = this;
+                b.begin_window = &FontMock::begin_window;
+                b.end_window = &FontMock::end_window;
+                b.load_font = &FontMock::load_font;
+                b.push_font = &FontMock::push_font;
+                b.pop_font = &FontMock::pop_font;
+                b.measure_text = &FontMock::measure_text;
+                b.draw_text = &FontMock::draw_text;
+                b.draw_text_ex = &FontMock::draw_text_ex;
+                return b;
+            }
+
+            static int VISE_CALL begin_window(void*, const char*, float, float, float, float, uint32_t)
+            {
+                return 1;
+            }
+
+            static void VISE_CALL end_window(void* ctx)
+            {
+                auto& self = *static_cast<FontMock*>(ctx);
+                self.depth_at_end_window = self.push_depth;
+            }
+
+            static uint32_t VISE_CALL load_font(void* ctx, const char* path, float size_px)
+            {
+                auto& self = *static_cast<FontMock*>(ctx);
+                const float rounded = std::round(size_px * 2.0f) * 0.5f;
+                const std::string key = path != nullptr ? path : "";
+                for (const Slot& slot : self.slots) {
+                    if (slot.path == key && std::fabs(slot.size - rounded) < 0.01f)
+                        return slot.id;
+                }
+                Slot slot;
+                slot.path = key;
+                slot.size = rounded;
+                slot.id = static_cast<uint32_t>(self.slots.size() + 1u);
+                self.slots.push_back(slot);
+                return slot.id;
+            }
+
+            static int VISE_CALL push_font(void* ctx, uint32_t font_id)
+            {
+                auto& self = *static_cast<FontMock*>(ctx);
+                if (font_id == 0u || font_id > self.slots.size())
+                    return 0;
+                ++self.push_calls;
+                ++self.push_depth;
+                return 1;
+            }
+
+            static void VISE_CALL pop_font(void* ctx)
+            {
+                auto& self = *static_cast<FontMock*>(ctx);
+                ++self.pop_calls;
+                if (self.push_depth > 0)
+                    --self.push_depth;
+            }
+
+            static void VISE_CALL measure_text(void* ctx, const char*, uint32_t font_id,
+                                               float* out_w, float* out_h)
+            {
+                (void)ctx;
+                if (out_w != nullptr)
+                    *out_w = font_id == 0u ? 10.0f : 40.0f;
+                if (out_h != nullptr)
+                    *out_h = font_id == 0u ? 13.0f : 22.0f;
+            }
+
+            static void VISE_CALL draw_text(void* ctx, float, float, const char* text, float,
+                                            float, float, float)
+            {
+                static_cast<FontMock*>(ctx)->plain_draws.emplace_back(text != nullptr ? text : "");
+            }
+
+            static void VISE_CALL draw_text_ex(void* ctx, float, float, const char*, float, float,
+                                               float, float, uint32_t font_id)
+            {
+                static_cast<FontMock*>(ctx)->drawn_fonts.push_back(font_id);
+            }
+        };
+
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto root = std::filesystem::path(luau_watch_base) /
+                          ("fonts-" + std::to_string(nonce));
+        std::error_code ec;
+        std::filesystem::create_directories(root / "assets", ec);
+        CHECK(!ec);
+        {
+            std::ofstream ttf(root / "assets" / "Demo.ttf", std::ios::binary);
+            ttf << "otf-bytes";
+            std::ofstream empty_ttf(root / "assets" / "Empty.ttf", std::ios::binary);
+            std::ofstream png(root / "assets" / "Demo.png", std::ios::binary);
+            png << "png";
+            CHECK(ttf && empty_ttf && png);
+        }
+
+        const char* source = R"(
+            local top = vise.ui.load_font("assets/Demo.ttf", 22)
+            local bad_size = vise.ui.load_font("assets/Demo.ttf", 0)
+            local bad_dot = vise.ui.load_font("../Demo.ttf", 22)
+            local bad_abs = vise.ui.load_font("/tmp/nope.ttf", 22)
+            local bad_png = vise.ui.load_font("assets/Demo.png", 22)
+            local bad_miss = vise.ui.load_font("assets/missing.ttf", 22)
+            local bad_empty = vise.ui.load_font("assets/Empty.ttf", 22)
+            vise.log("top=" .. tostring(top))
+            vise.ui.on_hud(function()
+                local id = vise.ui.load_font("assets/Demo.ttf", 22)
+                local again = vise.ui.load_font("assets/Demo.ttf", 22.2)
+                local pushed = vise.ui.push_font(id)
+                vise.ui.window("FontScope", function()
+                    vise.ui.pop_font()
+                    vise.ui.push_font(id)
+                end)
+                vise.ui.push_font(id)
+                vise.ui.pop_font()
+                local w, h = vise.ui.measure_text("Hi", id)
+                local w0, h0 = vise.ui.measure_text("Hi")
+                vise.ui.draw_text(3, 4, "Hi", 1, 1, 1, 1, id)
+                vise.ui.draw_text(5, 6, "Def", 1, 1, 1, 1)
+                vise.log("id=" .. tostring(id) .. " again=" .. tostring(again) ..
+                    " push=" .. tostring(pushed) ..
+                    " w=" .. tostring(w) .. " h=" .. tostring(h) ..
+                    " w0=" .. tostring(w0) ..
+                    " bad=" .. tostring(bad_size) .. "," .. tostring(bad_dot) .. "," ..
+                    tostring(bad_abs) .. "," .. tostring(bad_png) .. "," .. tostring(bad_miss) ..
+                    "," .. tostring(bad_empty))
+            end)
+            vise.ui.on_hud(function()
+                local id = vise.ui.load_font("assets/Demo.ttf", 22)
+                vise.ui.push_font(id)
+                error("font boom")
+            end)
+        )";
+
+        {
+            std::ofstream script(root / "hud.luau", std::ios::binary);
+            script << source;
+            CHECK(!!script);
+        }
+
+        Host early;
+        CHECK(early.start() && early.watch_directory);
+        const auto utf8 = root.u8string();
+        const std::string path(utf8.begin(), utf8.end());
+        CHECK(early.watch_directory(vise::view(path)) == VISE_OK);
+        bool saw_nil = false;
+        for (int i = 0; i < 6 && !saw_nil; ++i) {
+            CHECK(early.core.dispatch(0.3) == VISE_OK);
+            saw_nil = early.logs.last() == "top=nil";
+        }
+        CHECK(saw_nil);
+        early.plugin.stop();
+
+        {
+            std::ofstream script(root / "hud.luau", std::ios::binary);
+            script << source << "\n";
+            CHECK(!!script);
+        }
+
+        Host late;
+        FontMock fonts;
+        CHECK(late.start() && late.watch_directory);
+        CHECK(late.watch_directory(vise::view(path)) == VISE_OK);
+        const auto bridge = fonts.table();
+        CHECK(late.set_ui_bridge(&bridge) == VISE_OK);
+        bool saw_top = false;
+        for (int i = 0; i < 8 && !saw_top; ++i) {
+            CHECK(late.core.dispatch(0.3) == VISE_OK);
+            const auto last = late.logs.last();
+            saw_top = last.starts_with("top=") && last != "top=nil";
+        }
+        CHECK(late.logs.last() == "top=1");
+        const unsigned prior_ui = late.logs.ui_failures;
+        CHECK(late.dispatch_ui(0) == VISE_OK);
+        CHECK(late.logs.ui_failures == prior_ui + 1u);
+        CHECK(late.logs.last().find("id=1 again=1 push=true") != std::string_view::npos);
+        CHECK(late.logs.last().find("w=40 h=22 w0=10") != std::string_view::npos);
+        CHECK(late.logs.last().find("bad=nil,nil,nil,nil,nil,nil") != std::string_view::npos);
+        CHECK(fonts.depth_at_end_window == 1);
+        CHECK(fonts.push_depth == 0);
+        CHECK(fonts.push_calls == fonts.pop_calls);
+        CHECK(fonts.drawn_fonts.size() == 1u && fonts.drawn_fonts[0] == 1u);
+        CHECK(fonts.plain_draws.size() == 1u && fonts.plain_draws[0] == "Def");
+        CHECK(fonts.slots.size() == 1u);
+        late.plugin.stop();
+        std::filesystem::remove_all(root, ec);
     }
 
     return true;

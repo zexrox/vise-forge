@@ -22,6 +22,11 @@ namespace vise_menu {
 struct RecentVehicleEntry {
     std::string model;
     std::string display_name;
+    uint32_t factory_preset = 0u;
+
+    [[nodiscard]] bool matches(std::string_view key, uint32_t preset) const noexcept {
+        return model == key && factory_preset == preset;
+    }
 };
 
 struct VehiclePreset {
@@ -99,19 +104,34 @@ inline constexpr std::array<const char*, 8> kVehicleDomainChoices = {{
 
 namespace detail {
 
-[[nodiscard]] inline std::string to_lower_trimmed(std::string_view s) {
+[[nodiscard]] inline std::string sanitize_text(std::string_view s, std::size_t max_len = 80u) {
+    std::string out;
+    out.reserve(std::min<std::size_t>(s.size(), max_len));
+    for (char c : s) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc < 0x20u || uc == 0x7Fu) {
+            continue;
+        }
+        out.push_back(c);
+        if (out.size() >= max_len) {
+            break;
+        }
+    }
     size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+    while (start < out.size() && std::isspace(static_cast<unsigned char>(out[start]))) {
         ++start;
     }
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+    size_t end = out.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(out[end - 1]))) {
         --end;
     }
-    std::string out;
-    out.reserve(end - start);
-    for (size_t i = start; i < end; ++i) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+    return out.substr(start, end - start);
+}
+
+[[nodiscard]] inline std::string to_lower_trimmed(std::string_view s) {
+    std::string out = sanitize_text(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return out;
 }
@@ -150,11 +170,13 @@ namespace detail {
             case '\n': out += "\\n";  break;
             case '\r': out += "\\r";  break;
             case '\t': out += "\\t";  break;
-            default:
-                if (static_cast<unsigned char>(c) >= 0x20u) {
+            default: {
+                const auto uc = static_cast<unsigned char>(c);
+                if (uc >= 0x20u && uc != 0x7Fu) {
                     out.push_back(c);
                 }
                 break;
+            }
         }
     }
     return out;
@@ -190,6 +212,8 @@ namespace detail {
 
 [[nodiscard]] inline VehiclePreset sanitize_vehicle_preset(VehiclePreset p) {
     p.model = detail::to_lower_trimmed(p.model);
+    p.display_name = detail::sanitize_text(p.display_name);
+    p.name = detail::sanitize_text(p.name);
     if (p.display_name.empty()) {
         p.display_name = p.model;
     }
@@ -336,9 +360,7 @@ public:
         if (key.empty()) {
             return false;
         }
-        const auto it = std::find(favorites_.begin(), favorites_.end(), key);
-        if (it != favorites_.end()) {
-            favorites_.erase(it);
+        if (std::erase(favorites_, key) != 0u) {
             return false;
         }
         if (favorites_.size() >= kMaxFavorites) {
@@ -364,22 +386,23 @@ public:
     }
 
     // Records a recently spawned vehicle at the front (most recent first),
-    // deduplicating by normalized model name and capping at kMaxRecentSpawns (10).
-    void record_recent_spawn(std::string_view model, std::string_view display_name = {}) {
+    // deduplicating by normalized model and factory preset, capped at kMaxRecentSpawns.
+    void record_recent_spawn(std::string_view model, std::string_view display_name = {},
+                             uint32_t factory_preset = 0u) {
         const std::string key = detail::to_lower_trimmed(model);
         if (key.empty()) {
             return;
         }
-        std::string label(display_name);
+        std::string label = detail::sanitize_text(display_name);
         if (label.empty()) {
             label = key;
         }
         const auto it = std::find_if(recent_spawns_.begin(), recent_spawns_.end(),
-                                     [&key](const RecentVehicleEntry& e) { return e.model == key; });
+                                     [&](const RecentVehicleEntry& e) { return e.matches(key, factory_preset); });
         if (it != recent_spawns_.end()) {
             recent_spawns_.erase(it);
         }
-        recent_spawns_.insert(recent_spawns_.begin(), RecentVehicleEntry{key, std::move(label)});
+        recent_spawns_.insert(recent_spawns_.begin(), RecentVehicleEntry{key, std::move(label), factory_preset});
         if (recent_spawns_.size() > kMaxRecentSpawns) {
             recent_spawns_.resize(kMaxRecentSpawns);
         }
@@ -463,8 +486,11 @@ public:
             const auto& r = recent_spawns_[i];
             os << "    {"
                << "\"model\": \"" << detail::escape_json_str(r.model) << "\", "
-               << "\"display_name\": \"" << detail::escape_json_str(r.display_name) << "\""
-               << "}";
+               << "\"display_name\": \"" << detail::escape_json_str(r.display_name) << "\"";
+            if (r.factory_preset != 0u) {
+                os << ", \"factory_preset\": " << r.factory_preset;
+            }
+            os << "}";
             if (i + 1 < recent_spawns_.size()) {
                 os << ",";
             }
@@ -550,20 +576,31 @@ public:
                 (void)detail::find_json_bool(obj, "nitrous", pr.nitrous);
                 double dval = 1.0;
                 if (detail::find_json_number(obj, "top_speed_mult", dval)) {
-                    pr.top_speed_mult = static_cast<float>(dval);
+                    (void)menu_settings_detail::try_double_to_float(dval, pr.top_speed_mult);
                 }
                 if (detail::find_json_number(obj, "lights_mode", dval)) {
-                    pr.lights_mode = static_cast<int>(dval);
+                    (void)menu_settings_detail::try_double_to_int(dval, pr.lights_mode);
                 }
                 (void)detail::find_json_bool(obj, "clean", pr.clean);
                 pr = sanitize_vehicle_preset(std::move(pr));
                 if (!pr.model.empty()) {
-                    parsed_presets.push_back(std::move(pr));
+                    const std::string key_name = detail::to_lower_trimmed(pr.name);
+                    bool replaced = false;
+                    for (auto& ex : parsed_presets) {
+                        if (detail::to_lower_trimmed(ex.name) == key_name) {
+                            ex = std::move(pr);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        parsed_presets.push_back(std::move(pr));
+                    }
                 }
             }
         }
 
-        // Parse "recent": [ { "model": "...", "display_name": "..." }, ... ]
+        // Older recent entries omit the optional factory preset.
         std::string_view rec_arr;
         const bool has_recent = menu_settings_detail::find_json_array(root, "recent", rec_arr);
         if (has_recent && rec_arr.size() >= 2u) {
@@ -593,11 +630,20 @@ public:
                     continue;
                 }
                 (void)detail::find_json_string(obj, "display_name", entry.display_name);
+                entry.display_name = detail::sanitize_text(entry.display_name);
                 if (entry.display_name.empty()) {
                     entry.display_name = entry.model;
                 }
+                double factory_preset = 0.0;
+                if (detail::find_json_number(obj, "factory_preset", factory_preset) &&
+                    factory_preset > 0.0 && factory_preset <= UINT32_MAX &&
+                    std::trunc(factory_preset) == factory_preset) {
+                    entry.factory_preset = static_cast<uint32_t>(factory_preset);
+                }
                 const bool dup = std::any_of(parsed_recent.begin(), parsed_recent.end(),
-                                             [&](const RecentVehicleEntry& e) { return e.model == entry.model; });
+                                             [&](const RecentVehicleEntry& e) {
+                                                 return e.matches(entry.model, entry.factory_preset);
+                                             });
                 if (!dup) {
                     parsed_recent.push_back(std::move(entry));
                 }

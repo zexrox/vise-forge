@@ -10,14 +10,19 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+
+#include "orig_chain.hpp"
+#include "pad_merge.hpp"
 
 namespace {
 
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pState);
 using XInputSetStateFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pVibration);
 using XInputGetCapabilitiesFn = DWORD(WINAPI*)(DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities);
+using XInputGetCapabilitiesExFn = DWORD(WINAPI*)(DWORD dwReserved, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities);
 using XInputEnableFn = void(WINAPI*)(BOOL enable);
 using XInputGetBatteryInformationFn = DWORD(WINAPI*)(DWORD dwUserIndex, BYTE devType, void* pBatteryInformation);
 using XInputGetKeystrokeFn = DWORD(WINAPI*)(DWORD dwUserIndex, DWORD dwReserved, void* pKeystroke);
@@ -27,6 +32,10 @@ using XInputGetAudioDeviceIdsFn = DWORD(WINAPI*)(
     UINT* pRenderCount,
     LPWSTR pCaptureDeviceId,
     UINT* pCaptureCount);
+using XInputWaitForGuideButtonFn = DWORD(WINAPI*)(DWORD dwUserIndex, DWORD dwFlags, void* pUnused);
+using XInputCancelGuideButtonWaitFn = DWORD(WINAPI*)(DWORD dwUserIndex);
+using XInputPowerOffControllerFn = DWORD(WINAPI*)(DWORD dwUserIndex);
+using XInputGetBaseBusInformationFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pBusInformation);
 
 struct CoreStatusInfo {
     std::uint32_t size;
@@ -86,20 +95,27 @@ struct RealXInput {
     XInputGetStateFn get_state_ex = nullptr;
     XInputSetStateFn set_state = nullptr;
     XInputGetCapabilitiesFn get_capabilities = nullptr;
+    XInputGetCapabilitiesExFn get_capabilities_ex = nullptr;
     XInputEnableFn enable = nullptr;
     XInputGetBatteryInformationFn get_battery_information = nullptr;
     XInputGetKeystrokeFn get_keystroke = nullptr;
     XInputGetAudioDeviceIdsFn get_audio_device_ids = nullptr;
+    XInputWaitForGuideButtonFn wait_for_guide_button = nullptr;
+    XInputCancelGuideButtonWaitFn cancel_guide_button_wait = nullptr;
+    XInputPowerOffControllerFn power_off_controller = nullptr;
+    XInputGetBaseBusInformationFn get_base_bus_information = nullptr;
 };
 
 HMODULE g_self_module = nullptr;
-HANDLE g_bootstrap_thread = nullptr;
 
-INIT_ONCE g_real_xinput_once = INIT_ONCE_STATIC_INIT;
+std::atomic<bool> g_real_xinput_ready{false};
+std::atomic_flag g_real_xinput_loading = ATOMIC_FLAG_INIT;
 RealXInput g_real_xinput{};
+std::atomic<std::uint32_t> g_chain_state{vise::xinput::kChainUnloaded};
 
 std::atomic<bool> g_detaching{false};
 std::atomic<std::uint16_t> g_suppress_button_mask{0u};
+std::atomic<std::uint16_t> g_compat_suppress_button_mask{0u};
 std::atomic<std::uint32_t> g_suppress_epoch{0u};
 std::atomic<bool> g_xinput_enabled{true};
 std::atomic<std::uint32_t> g_enable_epoch{0u};
@@ -118,6 +134,8 @@ SRWLOCK g_virtual_pad_lock = SRWLOCK_INIT;
 XInputGamepadRaw g_virtual_pad_state{};
 std::uint32_t g_virtual_pad_packet = 1u;
 std::atomic<bool> g_virtual_pad_enabled{false};
+// vise::xinput::virtual_pad_mode_*; written under g_virtual_pad_lock.
+std::atomic<std::uint32_t> g_virtual_pad_mode{vise::xinput::virtual_pad_mode_fallback};
 // Single atomic per slot: 0 = disconnected, non-zero = GetTickCount64() (>= 1) when last seen.
 std::atomic<std::uint64_t> g_physical_pad_last_seen_ms[kMaxXInputSlots]{0u, 0u, 0u, 0u};
 
@@ -127,15 +145,63 @@ Fn resolve_proc(HMODULE module, const char* name) noexcept
     if (module == nullptr) {
         return nullptr;
     }
-    return reinterpret_cast<Fn>(GetProcAddress(module, name));
+    const FARPROC address = GetProcAddress(module, name);
+    HMODULE owner = nullptr;
+    if (address != nullptr &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(address), &owner) && owner == g_self_module)
+        return nullptr; // An orig export may forward straight back to this proxy.
+    return reinterpret_cast<Fn>(address);
 }
 
-BOOL CALLBACK init_real_xinput(PINIT_ONCE, PVOID, PVOID*) noexcept
+FARPROC resolve_ordinal(HMODULE module, std::uint32_t ordinal) noexcept
+{
+    if (module == nullptr) {
+        return nullptr;
+    }
+    return resolve_proc<FARPROC>(
+        module, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(ordinal)));
+}
+
+void bind_real_xinput(HMODULE module) noexcept
+{
+    g_real_xinput.module = module;
+    g_real_xinput.get_state = resolve_proc<XInputGetStateFn>(module, "XInputGetState");
+    g_real_xinput.get_state_ex = reinterpret_cast<XInputGetStateFn>(resolve_ordinal(module, 100u));
+    g_real_xinput.wait_for_guide_button =
+        reinterpret_cast<XInputWaitForGuideButtonFn>(resolve_ordinal(module, 101u));
+    g_real_xinput.cancel_guide_button_wait =
+        reinterpret_cast<XInputCancelGuideButtonWaitFn>(resolve_ordinal(module, 102u));
+    g_real_xinput.power_off_controller =
+        reinterpret_cast<XInputPowerOffControllerFn>(resolve_ordinal(module, 103u));
+    g_real_xinput.get_base_bus_information =
+        reinterpret_cast<XInputGetBaseBusInformationFn>(resolve_ordinal(module, 104u));
+    g_real_xinput.get_capabilities_ex =
+        reinterpret_cast<XInputGetCapabilitiesExFn>(resolve_ordinal(module, 108u));
+    g_real_xinput.set_state = resolve_proc<XInputSetStateFn>(module, "XInputSetState");
+    g_real_xinput.get_capabilities = resolve_proc<XInputGetCapabilitiesFn>(module, "XInputGetCapabilities");
+    g_real_xinput.enable = resolve_proc<XInputEnableFn>(module, "XInputEnable");
+    g_real_xinput.get_battery_information =
+        resolve_proc<XInputGetBatteryInformationFn>(module, "XInputGetBatteryInformation");
+    g_real_xinput.get_keystroke = resolve_proc<XInputGetKeystrokeFn>(module, "XInputGetKeystroke");
+    g_real_xinput.get_audio_device_ids =
+        resolve_proc<XInputGetAudioDeviceIdsFn>(module, "XInputGetAudioDeviceIds");
+}
+
+void note_system32_chain() noexcept
+{
+    std::uint32_t expected = vise::xinput::kChainUnloaded;
+    g_chain_state.compare_exchange_strong(
+        expected, vise::xinput::kChainSystem32, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void load_system32_xinput() noexcept
 {
     wchar_t sys_dir[MAX_PATH] = {};
     const UINT dir_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
     if (dir_len == 0 || dir_len >= MAX_PATH) {
-        return TRUE;
+        return;
     }
 
     constexpr wchar_t kDllName[] = L"xinput1_4.dll";
@@ -155,34 +221,276 @@ BOOL CALLBACK init_real_xinput(PINIT_ONCE, PVOID, PVOID*) noexcept
 
     HMODULE module = LoadLibraryW(full_path);
     if (module == nullptr) {
-        return TRUE;
+        return;
     }
     if (module == g_self_module) {
         FreeLibrary(module);
+        return;
+    }
+    bind_real_xinput(module);
+    note_system32_chain();
+}
+
+void refuse_vise_orig() noexcept
+{
+    g_chain_state.store(vise::xinput::kChainRefusedVise, std::memory_order_release);
+    OutputDebugStringA(
+        "VISE xinput: refusing to chain xinput1_4_orig.dll because it is a VISE proxy "
+        "(or this module). Using C:\\Windows\\System32\\xinput1_4.dll.\n");
+}
+
+struct HeapBuffer {
+    void* ptr = nullptr;
+    ~HeapBuffer() { std::free(ptr); }
+};
+
+struct FileHandle {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ~FileHandle()
+    {
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+    }
+};
+
+bool same_file_identity(const wchar_t* left, const wchar_t* right) noexcept
+{
+    if (left == nullptr || right == nullptr) {
+        return false;
+    }
+    if (CompareStringOrdinal(left, -1, right, -1, TRUE) == CSTR_EQUAL) {
+        return true;
+    }
+    FileHandle a;
+    FileHandle b;
+    a.handle = CreateFileW(
+        left,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    b.handle = CreateFileW(
+        right,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (a.handle == INVALID_HANDLE_VALUE || b.handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION ia{};
+    BY_HANDLE_FILE_INFORMATION ib{};
+    if (!GetFileInformationByHandle(a.handle, &ia) || !GetFileInformationByHandle(b.handle, &ib)) {
+        return false;
+    }
+    return ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+        ia.nFileIndexHigh == ib.nFileIndexHigh &&
+        ia.nFileIndexLow == ib.nFileIndexLow;
+}
+
+// Sibling of this DLL. A drive root keeps its slash (C:\xinput1_4_orig.dll).
+bool build_sibling_orig_path(const wchar_t* self_path, wchar_t* out, std::size_t out_chars) noexcept
+{
+    if (self_path == nullptr || out == nullptr || out_chars < 20u) {
+        return false;
+    }
+    std::size_t len = 0;
+    while (self_path[len] != L'\0') {
+        ++len;
+        if (len >= 32768u) {
+            return false;
+        }
+    }
+    std::size_t sep = len;
+    while (sep > 0u) {
+        --sep;
+        if (self_path[sep] == L'\\' || self_path[sep] == L'/') {
+            break;
+        }
+        if (sep == 0u) {
+            return false;
+        }
+    }
+    if (self_path[sep] != L'\\' && self_path[sep] != L'/') {
+        return false;
+    }
+    std::size_t dir_len = sep;
+    const bool drive_root = (sep == 2u && self_path[1] == L':');
+    if (drive_root) {
+        dir_len = 3u;
+    }
+    constexpr wchar_t kOrigName[] = L"xinput1_4_orig.dll";
+    constexpr std::size_t kOrigChars = (sizeof(kOrigName) / sizeof(kOrigName[0])) - 1u;
+    const bool need_slash = !drive_root;
+    if (dir_len + (need_slash ? 1u : 0u) + kOrigChars + 1u > out_chars) {
+        return false;
+    }
+    for (std::size_t i = 0; i < dir_len; ++i) {
+        out[i] = self_path[i];
+    }
+    std::size_t pos = dir_len;
+    if (need_slash) {
+        out[pos++] = L'\\';
+    }
+    for (std::size_t i = 0; i <= kOrigChars; ++i) {
+        out[pos++] = kOrigName[i];
+    }
+    return true;
+}
+
+constexpr std::uint64_t kMaxOrigScanBytes = 32ull * 1024ull * 1024ull;
+
+// false means the image was not proven safe. The caller must not LoadLibrary it.
+bool read_orig_image(const wchar_t* path, std::uint8_t** out_bytes, std::size_t* out_size) noexcept
+{
+    if (out_bytes == nullptr || out_size == nullptr) {
+        return false;
+    }
+    *out_bytes = nullptr;
+    *out_size = 0;
+    FileHandle file;
+    file.handle = CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file.handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file.handle, &size) || size.QuadPart < 0 ||
+        static_cast<std::uint64_t>(size.QuadPart) > kMaxOrigScanBytes) {
+        return false;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(size.QuadPart);
+    auto* buffer = static_cast<std::uint8_t*>(std::malloc(bytes == 0u ? 1u : bytes));
+    if (buffer == nullptr) {
+        return false;
+    }
+    std::size_t got = 0;
+    while (got < bytes) {
+        const std::size_t remain = bytes - got;
+        const DWORD want = static_cast<DWORD>(remain > 0x100000u ? 0x100000u : remain);
+        DWORD chunk = 0;
+        if (!ReadFile(file.handle, buffer + got, want, &chunk, nullptr) || chunk == 0u) {
+            std::free(buffer);
+            return false;
+        }
+        got += chunk;
+    }
+    *out_bytes = buffer;
+    *out_size = bytes;
+    return true;
+}
+
+bool module_is_vise_xinput(HMODULE module) noexcept
+{
+    if (module == nullptr || module == g_self_module) {
+        return true;
+    }
+    for (std::size_t i = 0; i < vise::xinput::kViseXInputExportNameCount; ++i) {
+        if (GetProcAddress(module, vise::xinput::kViseXInputExportNames[i]) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+BOOL CALLBACK init_real_xinput(PINIT_ONCE, PVOID, PVOID*) noexcept
+{
+    constexpr DWORD kPathChars = 32768u;
+    HeapBuffer self_buf;
+    self_buf.ptr = std::malloc(static_cast<std::size_t>(kPathChars) * sizeof(wchar_t));
+    HeapBuffer orig_buf;
+    orig_buf.ptr = std::malloc(static_cast<std::size_t>(kPathChars) * sizeof(wchar_t));
+    auto* self_path = static_cast<wchar_t*>(self_buf.ptr);
+    auto* orig_path = static_cast<wchar_t*>(orig_buf.ptr);
+    const DWORD self_len = (self_path == nullptr)
+        ? 0u
+        : GetModuleFileNameW(g_self_module, self_path, kPathChars);
+    const bool have_self = self_path != nullptr && self_len > 0u && self_len < kPathChars;
+    bool orig_present = false;
+    if (have_self && orig_path != nullptr && build_sibling_orig_path(self_path, orig_path, kPathChars)) {
+        const DWORD attr = GetFileAttributesW(orig_path);
+        orig_present = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        if (orig_present && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            // A symlink is not a proven non-VISE image. Do not let DllMain run.
+            refuse_vise_orig();
+            load_system32_xinput();
+            return TRUE;
+        }
+    }
+
+    if (!orig_present) {
+        load_system32_xinput();
         return TRUE;
     }
 
-    g_real_xinput.module = module;
-    g_real_xinput.get_state = resolve_proc<XInputGetStateFn>(module, "XInputGetState");
-    g_real_xinput.get_state_ex = reinterpret_cast<XInputGetStateFn>(
-        GetProcAddress(module, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(100u))));
-    g_real_xinput.set_state = resolve_proc<XInputSetStateFn>(module, "XInputSetState");
-    g_real_xinput.get_capabilities = resolve_proc<XInputGetCapabilitiesFn>(module, "XInputGetCapabilities");
-    g_real_xinput.enable = resolve_proc<XInputEnableFn>(module, "XInputEnable");
-    g_real_xinput.get_battery_information =
-        resolve_proc<XInputGetBatteryInformationFn>(module, "XInputGetBatteryInformation");
-    g_real_xinput.get_keystroke = resolve_proc<XInputGetKeystrokeFn>(module, "XInputGetKeystroke");
-    g_real_xinput.get_audio_device_ids =
-        resolve_proc<XInputGetAudioDeviceIdsFn>(module, "XInputGetAudioDeviceIds");
+    if (have_self && same_file_identity(self_path, orig_path)) {
+        refuse_vise_orig();
+        load_system32_xinput();
+        return TRUE;
+    }
+
+    std::uint8_t* image = nullptr;
+    std::size_t image_size = 0;
+    const bool scanned = read_orig_image(orig_path, &image, &image_size);
+    const bool looks_vise = scanned && vise::xinput::image_is_vise_xinput(image, image_size);
+    std::free(image);
+    if (!scanned || looks_vise) {
+        refuse_vise_orig();
+        load_system32_xinput();
+        return TRUE;
+    }
+
+    HMODULE module = LoadLibraryExW(
+        orig_path,
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (module == nullptr) {
+        OutputDebugStringA(
+            "VISE xinput: xinput1_4_orig.dll failed to load. Using C:\\Windows\\System32\\xinput1_4.dll.\n");
+        load_system32_xinput();
+        return TRUE;
+    }
+    if (module_is_vise_xinput(module)) {
+        FreeLibrary(module);
+        refuse_vise_orig();
+        load_system32_xinput();
+        return TRUE;
+    }
+
+    bind_real_xinput(module);
+    g_chain_state.store(vise::xinput::kChainOrig, std::memory_order_release);
     return TRUE;
 }
 
-void ensure_real_xinput_loaded() noexcept
+bool ensure_real_xinput_loaded() noexcept
 {
     if (g_detaching.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
-    InitOnceExecuteOnce(&g_real_xinput_once, &init_real_xinput, nullptr, nullptr);
+    if (g_real_xinput_ready.load(std::memory_order_acquire))
+        return true;
+    // LoadLibrary(orig) runs foreign DllMain code. It may call this proxy, or
+    // another loader-lock owner may poll it while we load. Never wait here:
+    // either case would deadlock an InitOnce waiter against initialization.
+    if (g_real_xinput_loading.test_and_set(std::memory_order_acquire))
+        return false;
+    if (!g_real_xinput_ready.load(std::memory_order_acquire)) {
+        (void)init_real_xinput(nullptr, nullptr, nullptr);
+        g_real_xinput_ready.store(true, std::memory_order_release);
+    }
+    g_real_xinput_loading.clear(std::memory_order_release);
+    return true;
 }
 
 bool is_cmd_whitespace(wchar_t ch) noexcept
@@ -221,10 +529,23 @@ bool is_env_flag_enabled(const wchar_t* name) noexcept
     if (len >= kBufChars) {
         return true;
     }
-    if (equals_ascii_icase(buf, len, L"0") ||
-        equals_ascii_icase(buf, len, L"false") ||
-        equals_ascii_icase(buf, len, L"off") ||
-        equals_ascii_icase(buf, len, L"no")) {
+    std::size_t start = 0u;
+    std::size_t end = static_cast<std::size_t>(len);
+    while (start < end && is_cmd_whitespace(buf[start])) {
+        ++start;
+    }
+    while (end > start && is_cmd_whitespace(buf[end - 1u])) {
+        --end;
+    }
+    const std::size_t trimmed_len = end - start;
+    if (trimmed_len == 0u) {
+        return false;
+    }
+    const wchar_t* trimmed = buf + start;
+    if (equals_ascii_icase(trimmed, trimmed_len, L"0") ||
+        equals_ascii_icase(trimmed, trimmed_len, L"false") ||
+        equals_ascii_icase(trimmed, trimmed_len, L"off") ||
+        equals_ascii_icase(trimmed, trimmed_len, L"no")) {
         return false;
     }
     return true;
@@ -240,10 +561,13 @@ bool is_utility_subcommand_token(const wchar_t* token, std::size_t len) noexcept
 {
     static constexpr const wchar_t* kUtilityTokens[] = {
         L"shaders",
+        L"prepare-shaders",
         L"warm",
         L"translate",
         L"precache",
         L"replay",
+        L"nvprofile",
+        L"nv-profile",
         L"help",
         L"--help",
         L"-h",
@@ -389,15 +713,11 @@ std::wstring get_module_directory(HMODULE module)
     return path;
 }
 
-DWORD WINAPI bootstrap_thread_proc(LPVOID)
+void bootstrap_core()
 {
-    if (g_detaching.load(std::memory_order_acquire)) {
-        return 0;
-    }
-
     const std::wstring adapter_dir = get_module_directory(g_self_module);
     if (adapter_dir.empty()) {
-        return 0;
+        return;
     }
 
     std::wstring core_dll_path = adapter_dir;
@@ -406,21 +726,12 @@ DWORD WINAPI bootstrap_thread_proc(LPVOID)
     }
     core_dll_path.append(L"vise_core.dll");
 
-    if (g_detaching.load(std::memory_order_acquire)) {
-        return 0;
-    }
-
     HMODULE core_mod = LoadLibraryExW(
         core_dll_path.c_str(),
         nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (core_mod == nullptr) {
-        return 0;
-    }
-
-    if (g_detaching.load(std::memory_order_acquire)) {
-        FreeLibrary(core_mod);
-        return 0;
+        return;
     }
 
     const auto bootstrap_fn = resolve_proc<ViseCoreBootstrapFn>(core_mod, "vise_core_bootstrap");
@@ -431,20 +742,18 @@ DWORD WINAPI bootstrap_thread_proc(LPVOID)
     g_core_get_status.store(get_status_fn, std::memory_order_release);
     g_core_module.store(core_mod, std::memory_order_release);
 
-    if (g_detaching.load(std::memory_order_acquire)) {
-        HMODULE reclaimed = g_core_module.exchange(nullptr, std::memory_order_acq_rel);
-        if (reclaimed != nullptr) {
-            g_core_shutdown.store(nullptr, std::memory_order_release);
-            g_core_get_status.store(nullptr, std::memory_order_release);
-            FreeLibrary(reclaimed);
-        }
-        return 0;
-    }
-
     if (bootstrap_fn != nullptr) {
         bootstrap_fn(adapter_dir.c_str());
     }
-    return 0;
+}
+
+// The thread owns a reference to this DLL, taken in DllMain. A host that unloads
+// the proxy mid-boot therefore cannot unmap this code or reach the
+// DLL_PROCESS_DETACH teardown until the boot is done.
+DWORD WINAPI bootstrap_thread_proc(LPVOID)
+{
+    bootstrap_core();
+    FreeLibraryAndExitThread(g_self_module, 0);
 }
 
 std::uint64_t current_nonzero_tick_ms() noexcept
@@ -470,7 +779,8 @@ void apply_suppress_mask(XInputStateRaw* state) noexcept
     if (state == nullptr) {
         return;
     }
-    const std::uint16_t mask = g_suppress_button_mask.load(std::memory_order_acquire);
+    const std::uint16_t mask = g_suppress_button_mask.load(std::memory_order_acquire) |
+        g_compat_suppress_button_mask.load(std::memory_order_acquire);
     if (mask == kSuppressAllMask) {
         state->Gamepad = XInputGamepadRaw{};
     } else if (mask != 0u) {
@@ -479,11 +789,47 @@ void apply_suppress_mask(XInputStateRaw* state) noexcept
     }
 }
 
+// In merge mode, adds the enabled virtual pad to the real pad state read for
+// slot 0. Returns what to add to dwPacketNumber so that a change of the virtual
+// pad shows as a new packet, or 0 when nothing was merged.
+std::uint32_t merge_virtual_pad(XInputStateRaw* state, bool allow_guide) noexcept
+{
+    if (g_virtual_pad_mode.load(std::memory_order_acquire) != vise::xinput::virtual_pad_mode_merge ||
+        !g_virtual_pad_enabled.load(std::memory_order_acquire)) {
+        return 0u;
+    }
+
+    XInputGamepadRaw pad{};
+    std::uint32_t packet = 0u; // g_virtual_pad_packet is never 0
+    AcquireSRWLockShared(&g_virtual_pad_lock);
+    if (g_virtual_pad_enabled.load(std::memory_order_relaxed) &&
+        g_virtual_pad_mode.load(std::memory_order_relaxed) == vise::xinput::virtual_pad_mode_merge) {
+        pad = g_virtual_pad_state;
+        packet = g_virtual_pad_packet;
+    }
+    ReleaseSRWLockShared(&g_virtual_pad_lock);
+    if (packet == 0u) {
+        return 0u;
+    }
+
+    // While XInputEnable(FALSE) is in effect the real pad reads as neutral, and so
+    // does the virtual one.
+    if (g_xinput_enabled.load(std::memory_order_acquire)) {
+        if (!allow_guide) {
+            pad.wButtons = static_cast<std::uint16_t>(
+                pad.wButtons & static_cast<std::uint16_t>(~kXInputButtonGuide));
+        }
+        state->Gamepad = vise::xinput::merge_pads(state->Gamepad, pad);
+    }
+    return packet + g_enable_epoch.load(std::memory_order_acquire);
+}
+
 DWORD query_xinput_state_impl(
     XInputGetStateFn real_fn,
     DWORD dwUserIndex,
     void* pState,
-    bool allow_guide) noexcept
+    bool allow_guide,
+    bool suppress = true) noexcept
 {
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
@@ -503,8 +849,10 @@ DWORD query_xinput_state_impl(
 
     if (res == ERROR_SUCCESS) {
         auto* out_state = static_cast<XInputStateRaw*>(pState);
-        apply_suppress_mask(out_state);
-        out_state->dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire);
+        const std::uint32_t merged_packet = (dwUserIndex == 0u) ? merge_virtual_pad(out_state, allow_guide) : 0u;
+        if (suppress)
+            apply_suppress_mask(out_state);
+        out_state->dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire) + merged_packet;
         return ERROR_SUCCESS;
     }
 
@@ -527,7 +875,8 @@ DWORD query_xinput_state_impl(
                     out.Gamepad.wButtons = static_cast<std::uint16_t>(
                         out.Gamepad.wButtons & static_cast<std::uint16_t>(~kXInputButtonGuide));
                 }
-                apply_suppress_mask(&out);
+                if (suppress)
+                    apply_suppress_mask(&out);
             }
             out.dwPacketNumber += g_suppress_epoch.load(std::memory_order_acquire) +
                                   g_enable_epoch.load(std::memory_order_acquire);
@@ -548,7 +897,11 @@ DWORD WINAPI vise_proxy_XInputGetState(DWORD dwUserIndex, void* pState)
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     return query_xinput_state_impl(g_real_xinput.get_state, dwUserIndex, pState, false);
 }
 
@@ -557,11 +910,34 @@ DWORD WINAPI vise_proxy_XInputGetStateEx(DWORD dwUserIndex, void* pState)
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     XInputGetStateFn fn = (g_real_xinput.get_state_ex != nullptr)
         ? g_real_xinput.get_state_ex
         : g_real_xinput.get_state;
     return query_xinput_state_impl(fn, dwUserIndex, pState, true);
+}
+
+DWORD WINAPI vise_proxy_XInputGetCapabilitiesEx(DWORD dwReserved, DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (pCapabilities == nullptr) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    if (dwUserIndex >= kMaxXInputSlots) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_detaching.load(std::memory_order_acquire) || g_real_xinput.get_capabilities_ex == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return g_real_xinput.get_capabilities_ex(dwReserved, dwUserIndex, dwFlags, pCapabilities);
 }
 
 void WINAPI vise_proxy_set_suppress_mask(std::uint16_t mask)
@@ -577,6 +953,22 @@ std::uint32_t __cdecl vise_proxy_get_suppress_mask(void)
     return static_cast<std::uint32_t>(g_suppress_button_mask.load(std::memory_order_acquire));
 }
 
+void WINAPI vise_proxy_set_compat_suppress_mask(std::uint16_t mask)
+{
+    const auto previous = g_compat_suppress_button_mask.exchange(mask, std::memory_order_acq_rel);
+    if (previous != mask)
+        g_suppress_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+DWORD WINAPI vise_proxy_get_compat_state(DWORD index, void* state)
+{
+    if (g_detaching.load(std::memory_order_acquire))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    return query_xinput_state_impl(g_real_xinput.get_state, index, state, true, false);
+}
+
 DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
 {
     if (g_detaching.load(std::memory_order_acquire)) {
@@ -588,7 +980,8 @@ DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
     if (dwUserIndex >= kMaxXInputSlots) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
     if (g_real_xinput.get_state != nullptr) {
         const DWORD res = g_real_xinput.get_state(dwUserIndex, pState);
         record_physical_poll(dwUserIndex, res);
@@ -599,6 +992,9 @@ DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
 
 void __cdecl vise_proxy_set_virtual_pad(const XInputGamepadRaw* pad, std::int32_t enabled)
 {
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return;
+    }
     const bool enable_flag = (enabled != 0);
     XInputGamepadRaw next{};
     if (enable_flag && pad != nullptr) {
@@ -606,6 +1002,11 @@ void __cdecl vise_proxy_set_virtual_pad(const XInputGamepadRaw* pad, std::int32_
     }
 
     AcquireSRWLockExclusive(&g_virtual_pad_lock);
+    if (g_detaching.load(std::memory_order_acquire)) {
+        g_virtual_pad_enabled.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_virtual_pad_lock);
+        return;
+    }
     const bool prev_enabled = g_virtual_pad_enabled.load(std::memory_order_relaxed);
     const bool changed = (prev_enabled != enable_flag) ||
                          (std::memcmp(&g_virtual_pad_state, &next, sizeof(next)) != 0);
@@ -618,6 +1019,31 @@ void __cdecl vise_proxy_set_virtual_pad(const XInputGamepadRaw* pad, std::int32_
     }
     g_virtual_pad_enabled.store(enable_flag, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_virtual_pad_lock);
+}
+
+// Sets how the virtual pad combines with a real pad on slot 0. Returns 1, or 0
+// for an unknown mode (nothing changes).
+std::int32_t __cdecl vise_proxy_set_virtual_pad_mode(std::uint32_t mode)
+{
+    if (mode != vise::xinput::virtual_pad_mode_fallback && mode != vise::xinput::virtual_pad_mode_merge) {
+        return 0;
+    }
+    AcquireSRWLockExclusive(&g_virtual_pad_lock);
+    const std::uint32_t prev = g_virtual_pad_mode.exchange(mode, std::memory_order_acq_rel);
+    if (prev != mode) {
+        // What slot 0 reads may change with the mode: show it as a new packet.
+        ++g_virtual_pad_packet;
+        if (g_virtual_pad_packet == 0u) {
+            g_virtual_pad_packet = 1u;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_virtual_pad_lock);
+    return 1;
+}
+
+std::uint32_t __cdecl vise_proxy_get_virtual_pad_mode(void)
+{
+    return g_virtual_pad_mode.load(std::memory_order_acquire);
 }
 
 std::int32_t __cdecl vise_proxy_has_physical_pad(std::uint32_t user_index)
@@ -647,7 +1073,8 @@ DWORD WINAPI vise_proxy_XInputSetState(DWORD dwUserIndex, void* pVibration)
     if (dwUserIndex >= kMaxXInputSlots) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
     DWORD res = ERROR_DEVICE_NOT_CONNECTED;
     if (g_real_xinput.set_state != nullptr) {
         res = g_real_xinput.set_state(dwUserIndex, pVibration);
@@ -675,7 +1102,8 @@ DWORD WINAPI vise_proxy_XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, 
     if (dwUserIndex >= kMaxXInputSlots) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
     DWORD res = ERROR_DEVICE_NOT_CONNECTED;
     if (g_real_xinput.get_capabilities != nullptr) {
         res = g_real_xinput.get_capabilities(dwUserIndex, dwFlags, pCapabilities);
@@ -713,7 +1141,8 @@ void WINAPI vise_proxy_XInputEnable(BOOL enable)
     if (prev_enabled != next_enabled) {
         g_enable_epoch.fetch_add(1u, std::memory_order_release);
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return;
     if (g_real_xinput.enable != nullptr) {
         g_real_xinput.enable(enable);
     }
@@ -730,7 +1159,8 @@ DWORD WINAPI vise_proxy_XInputGetBatteryInformation(DWORD dwUserIndex, BYTE devT
     if (dwUserIndex >= kMaxXInputSlots) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
     if (g_real_xinput.get_battery_information != nullptr) {
         return g_real_xinput.get_battery_information(dwUserIndex, devType, pBatteryInformation);
     }
@@ -748,11 +1178,86 @@ DWORD WINAPI vise_proxy_XInputGetKeystroke(DWORD dwUserIndex, DWORD dwReserved, 
     if (dwUserIndex >= kMaxXInputSlots && dwUserIndex != kXUserIndexAny) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
     if (g_real_xinput.get_keystroke != nullptr) {
         return g_real_xinput.get_keystroke(dwUserIndex, dwReserved, pKeystroke);
     }
     return ERROR_DEVICE_NOT_CONNECTED;
+}
+
+DWORD WINAPI vise_proxy_XInputWaitForGuideButton(DWORD dwUserIndex, DWORD dwFlags, void* pUnused)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_real_xinput.wait_for_guide_button == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return g_real_xinput.wait_for_guide_button(dwUserIndex, dwFlags, pUnused);
+}
+
+DWORD WINAPI vise_proxy_XInputCancelGuideButtonWait(DWORD dwUserIndex)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_real_xinput.cancel_guide_button_wait == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return g_real_xinput.cancel_guide_button_wait(dwUserIndex);
+}
+
+DWORD WINAPI vise_proxy_XInputPowerOffController(DWORD dwUserIndex)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_real_xinput.power_off_controller == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return g_real_xinput.power_off_controller(dwUserIndex);
+}
+
+DWORD WINAPI vise_proxy_XInputGetBaseBusInformation(DWORD dwUserIndex, void* pBusInformation)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (g_real_xinput.get_base_bus_information == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return g_real_xinput.get_base_bus_information(dwUserIndex, pBusInformation);
+}
+
+const char* __cdecl vise_proxy_marker(void)
+{
+    // Both encodings stay in the image. A volatile read keeps MSVC from treating
+    // the wide literal as an unused constant and dropping it under /O2.
+    static const wchar_t kWideMarker[] = L"VISE_XINPUT";
+    static const char kNarrowMarker[] = "VISE_XINPUT";
+    const wchar_t head = *static_cast<const volatile wchar_t*>(kWideMarker);
+    if (head != L'V') {
+        return kNarrowMarker + 1;
+    }
+    return kNarrowMarker;
+}
+
+std::uint32_t __cdecl vise_proxy_get_chain_state(void)
+{
+    if (!g_detaching.load(std::memory_order_acquire)) {
+        if (!ensure_real_xinput_loaded())
+            return vise::xinput::kChainUnloaded;
+    }
+    return g_chain_state.load(std::memory_order_acquire);
 }
 
 DWORD WINAPI vise_proxy_XInputGetAudioDeviceIds(
@@ -768,7 +1273,8 @@ DWORD WINAPI vise_proxy_XInputGetAudioDeviceIds(
     if (dwUserIndex >= kMaxXInputSlots) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    ensure_real_xinput_loaded();
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
     if (g_real_xinput.get_audio_device_ids != nullptr) {
         return g_real_xinput.get_audio_device_ids(
             dwUserIndex,
@@ -786,7 +1292,16 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpv_reserved)
         g_self_module = hinst;
         DisableThreadLibraryCalls(hinst);
         if (!should_skip_core_bootstrap_env() && !should_skip_core_bootstrap(GetCommandLineW())) {
-            g_bootstrap_thread = CreateThread(nullptr, 0, &bootstrap_thread_proc, nullptr, 0, nullptr);
+            HMODULE thread_ref = nullptr;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                   reinterpret_cast<LPCWSTR>(&bootstrap_thread_proc), &thread_ref)) {
+                const HANDLE thread = CreateThread(nullptr, 0, &bootstrap_thread_proc, nullptr, 0, nullptr);
+                if (thread != nullptr) {
+                    CloseHandle(thread);
+                } else {
+                    FreeLibrary(thread_ref);
+                }
+            }
         }
         return TRUE;
     }
@@ -799,12 +1314,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpv_reserved)
         g_detaching.store(true, std::memory_order_release);
         g_virtual_pad_enabled.store(false, std::memory_order_release);
         g_suppress_button_mask.store(0u, std::memory_order_release);
-
-        if (g_bootstrap_thread != nullptr) {
-            WaitForSingleObject(g_bootstrap_thread, 50);
-            CloseHandle(g_bootstrap_thread);
-            g_bootstrap_thread = nullptr;
-        }
+        g_compat_suppress_button_mask.store(0u, std::memory_order_release);
 
         HMODULE core_mod = g_core_module.exchange(nullptr, std::memory_order_acq_rel);
         if (core_mod != nullptr) {

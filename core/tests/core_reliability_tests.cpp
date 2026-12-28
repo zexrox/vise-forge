@@ -1,17 +1,29 @@
+#include <vise/offline_core.hpp>
+#include <vise/plugin_worker.hpp>
 #include <vise/profile.hpp>
+#include <vise/script_hook_watchdog.hpp>
 #include <vise/script_tick_scheduler.hpp>
 
 #include "core_test_paths.hpp"
 
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <latch>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 extern "C" int vise_core_runtime_c11_header_check(void);
 
@@ -352,6 +364,8 @@ bool test_rich_pin_skips_non_pinned_and_dispatches_pinned()
     CHECK(sched.evaluate(t0 + ms(1), true, true, true, true) == ScriptTickDecision::dispatch_rich);
     pin.note_probed(t0 + ms(1), kRichThreadA, true);
     (void)sched.commit_dispatch(t0 + ms(1));
+    CHECK(pin.pinned == 0u);
+    pin.note_probed(t0 + ms(17), kRichThreadA, true);
     CHECK(pin.pinned == kRichThreadA);
     CHECK(pin.seen_valid);
     CHECK(pin.qualified_valid);
@@ -378,6 +392,52 @@ bool test_rich_pin_skips_non_pinned_and_dispatches_pinned()
     return true;
 }
 
+// The hook's lock-free fast path skips another thread's visit while
+// now < hold_deadline(); that must be exactly when observe() would turn the
+// visit away (due) or change nothing (not due).
+bool test_rich_pin_hold_deadline_matches_observe()
+{
+    auto sched = make_60hz_scheduler();
+    auto& pin = sched.rich_pin;
+    const auto interval = sched.tick_interval;
+    const auto window = RichThreadPin::fallback_window(interval);
+    CHECK(pin.hold_deadline(interval) == TimePoint::min());
+
+    const TimePoint t0 = TimePoint{} + ms(5000);
+    pin.note_probed(t0 - ms(16), kRichThreadA, true);
+    CHECK(pin.pinned == 0u);
+    CHECK(pin.hold_deadline(interval) == TimePoint::min());
+    pin.note_probed(t0, kRichThreadA, true);
+    CHECK(pin.pinned == kRichThreadA);
+    CHECK(pin.hold_deadline(interval) == t0 + window);
+
+    // The pinned thread's own not-due visits move last_seen on; the deadline
+    // follows the older of the two stamps; a clean probe renews both.
+    CHECK(pin.observe(t0 + ms(5), interval, kRichThreadA, false) == RichThreadPin::Gate::proceed);
+    CHECK(pin.hold_deadline(interval) == t0 + window);
+    pin.note_probed(t0 + ms(20), kRichThreadA, true);
+    CHECK(pin.hold_deadline(interval) == t0 + ms(20) + window);
+
+    const TimePoint deadline = pin.hold_deadline(interval);
+    const RichThreadPin::Duration offsets[] = {ms(-1), us(-1), us(0), us(1)};
+    for (const auto offset : offsets) {
+        const TimePoint at = deadline + offset;
+        auto copy = pin;
+        CHECK(copy.held(at, interval) == (at < deadline));
+        const auto gate = copy.observe(at, interval, kAmbientThread, true);
+        CHECK((gate == RichThreadPin::Gate::skip) == (at < deadline));
+        auto quiet = pin;
+        CHECK(quiet.observe(at, interval, kAmbientThread, false) == RichThreadPin::Gate::proceed);
+        CHECK(quiet.pinned == pin.pinned);
+        CHECK(quiet.hold_deadline(interval) == deadline);
+    }
+
+    pin.note_probed(t0 + ms(40), kRichThreadA, false);
+    CHECK(pin.pinned == 0u);
+    CHECK(pin.hold_deadline(interval) == TimePoint::min());
+    return true;
+}
+
 bool test_rich_pin_fallback_reacquires()
 {
     auto sched = make_60hz_scheduler();
@@ -388,6 +448,7 @@ bool test_rich_pin_fallback_reacquires()
     CHECK(window >= interval * RichThreadPin::kFallbackIntervals);
 
     const TimePoint t0 = TimePoint{} + ms(2000);
+    pin.note_probed(t0 - ms(16), kRichThreadA, true);
     pin.note_probed(t0, kRichThreadA, true);
 
     const TimePoint inside = t0 + window - ms(1);
@@ -401,11 +462,22 @@ bool test_rich_pin_fallback_reacquires()
     CHECK(!pin.qualified_valid);
 
     CHECK(sched.evaluate(expired, true, true, true, true) == ScriptTickDecision::dispatch_rich);
-    pin.note_probed(expired, kRichThreadB, true);
+    pin.note_probed(expired, kRichThreadB, true, 100u);
     (void)sched.commit_dispatch(expired);
-    CHECK(pin.pinned == kRichThreadB);
-    CHECK(pin.observe(expired + ms(1), interval, kRichThreadA, true) == RichThreadPin::Gate::skip);
-    CHECK(pin.observe(expired + ms(1), interval, kRichThreadB, true) == RichThreadPin::Gate::proceed);
+    CHECK(pin.pinned == 0u);
+    // The title can visit the same startup script twice in one frame.
+    pin.note_probed(expired + ms(2), kRichThreadB, true, 100u);
+    CHECK(pin.pinned == 0u);
+
+    constexpr uintptr_t stable = 0xD400u;
+    const TimePoint next_frame = expired + ms(17);
+    pin.note_probed(next_frame, stable, true, 101u);
+    CHECK(pin.pinned == 0u);
+    const TimePoint confirmed = next_frame + ms(17);
+    pin.note_probed(confirmed, stable, true, 102u);
+    CHECK(pin.pinned == stable);
+    CHECK(pin.observe(confirmed + ms(1), interval, kRichThreadB, true) == RichThreadPin::Gate::skip);
+    CHECK(pin.observe(confirmed + ms(1), interval, stable, true) == RichThreadPin::Gate::proceed);
     return true;
 }
 
@@ -419,17 +491,21 @@ bool test_rich_pin_clears_when_no_longer_rich_or_context_fails()
 
     // Reused address, or the script lost ped/obj/veh: the due probe of that
     // one pointer clears the pin before any other thread is considered.
+    pin.note_probed(t0 - ms(16), kRichThreadA, true);
     pin.note_probed(t0, kRichThreadA, true);
     CHECK(pin.observe(t0 + ms(16), interval, kRichThreadA, true) == RichThreadPin::Gate::proceed);
     pin.note_probed(t0 + ms(16), kRichThreadA, false);
     CHECK(pin.pinned == 0u);
     CHECK(pin.observe(t0 + ms(16), interval, kRichThreadB, true) == RichThreadPin::Gate::proceed);
     pin.note_probed(t0 + ms(16), kRichThreadB, true);
+    pin.note_probed(t0 + ms(32), kRichThreadB, true);
     CHECK(pin.pinned == kRichThreadB);
 
     // script_context misses must not refresh qualification. Not-due visits keep
     // the thread "seen" but the pin still dies at the fallback window.
     const TimePoint q = t0 + ms(100);
+    CHECK(pin.observe(q - ms(16), interval, kRichThreadA, true) == RichThreadPin::Gate::proceed);
+    pin.note_probed(q - ms(16), kRichThreadA, true);
     pin.note_probed(q, kRichThreadA, true);
     CHECK(pin.pinned == kRichThreadA);
     const TimePoint almost = q + window - ms(1);
@@ -449,7 +525,8 @@ bool test_rich_pin_clears_when_no_longer_rich_or_context_fails()
 
     // A not-due visit at the deadline drops the pin on its own.
     pin.note_probed(expired + ms(5), kRichThreadA, true);
-    CHECK(pin.observe(expired + ms(5) + window, interval, kRichThreadA, false) ==
+    pin.note_probed(expired + ms(21), kRichThreadA, true);
+    CHECK(pin.observe(expired + ms(21) + window, interval, kRichThreadA, false) ==
           RichThreadPin::Gate::proceed);
     CHECK(pin.pinned == 0u);
     return true;
@@ -460,6 +537,7 @@ bool test_rich_pin_reset_clears()
     auto sched = make_60hz_scheduler();
     const auto interval = sched.tick_interval;
     const TimePoint t0 = TimePoint{} + ms(4000);
+    sched.rich_pin.note_probed(t0 - ms(16), kRichThreadA, true);
     sched.rich_pin.note_probed(t0, kRichThreadA, true);
     CHECK(sched.rich_pin.pinned == kRichThreadA);
 
@@ -472,6 +550,7 @@ bool test_rich_pin_reset_clears()
 
     sched.rich_pin.note_probed(t0 + ms(2), kRichThreadB, true);
     sched.rich_pin.reset();
+    sched.rich_pin.note_probed(t0 + ms(18), kRichThreadB, true);
     CHECK(sched.rich_pin.pinned == 0u);
     CHECK(!sched.rich_pin.qualified_valid);
     return true;
@@ -499,6 +578,7 @@ bool test_rich_pin_fallback_window_bounds()
     // Live pin behavior with non-positive tick_interval still respects the 50ms floor window.
     RichThreadPin pin{};
     const TimePoint t0 = TimePoint{} + ms(5000);
+    pin.note_probed(t0 - ms(16), kRichThreadA, true);
     pin.note_probed(t0, kRichThreadA, true);
     CHECK(pin.held(t0 + ms(49), ms(-20)));
     CHECK(pin.observe(t0 + ms(49), ms(-20), kAmbientThread, true) == RichThreadPin::Gate::skip);
@@ -520,6 +600,7 @@ bool test_rich_pin_edge_cases()
     CHECK(!pin.seen_valid);
     CHECK(!pin.qualified_valid);
 
+    pin.note_probed(t0 - ms(16), kRichThreadA, true);
     pin.note_probed(t0, kRichThreadA, true);
     pin.note_probed(t0 + ms(1), 0u, true);
     CHECK(pin.pinned == kRichThreadA);
@@ -539,14 +620,23 @@ bool test_rich_pin_edge_cases()
     CHECK(pin.held(t0 + ms(10), interval));
     CHECK(pin.observe(t0 + ms(10), interval, kAmbientThread, true) == RichThreadPin::Gate::skip);
 
-    // Direct handoff to another rich thread updates all stamps atomically.
+    // A failed probe or context check breaks that thread's streak of clean visits.
+    // Once confirmed, a handoff updates both pin timestamps.
     pin.note_probed(t0 + ms(30), kRichThreadB, true);
+    pin.note_probed(t0 + ms(46), kRichThreadB, false);
+    pin.note_probed(t0 + ms(62), kRichThreadB, true);
+    CHECK(pin.pinned == kRichThreadA);
+    pin.note_context_blocked(t0 + ms(78), interval, kRichThreadB);
+    pin.note_probed(t0 + ms(94), kRichThreadB, true);
+    CHECK(pin.pinned == kRichThreadA);
+    pin.note_probed(t0 + ms(110), kRichThreadB, true);
     CHECK(pin.pinned == kRichThreadB);
-    CHECK(pin.last_seen == t0 + ms(30));
-    CHECK(pin.last_qualified == t0 + ms(30));
+    CHECK(pin.last_seen == t0 + ms(110));
+    CHECK(pin.last_qualified == t0 + ms(110));
 
     // Near-max TimePoint must not overflow in aged() / held() / observe().
     const TimePoint near_max = TimePoint::max() - ms(10);
+    pin.note_probed(near_max - ms(16), kRichThreadA, true);
     pin.note_probed(near_max, kRichThreadA, true);
     CHECK(pin.held(TimePoint::max(), interval));
     CHECK(pin.observe(TimePoint::max(), interval, kAmbientThread, true) ==
@@ -616,6 +706,7 @@ bool test_scheduler_veh_only_and_partial_task_matrix()
     // and clears its pin on the due probe.
     const TimePoint t5 = t4 + ms(40);
     CHECK(sched.evaluate(t5, true, true, true, true) == ScriptTickDecision::dispatch_rich);
+    sched.rich_pin.note_probed(t5 - ms(16), kRichThreadA, true);
     sched.rich_pin.note_probed(t5, kRichThreadA, true);
     (void)sched.commit_dispatch(t5);
     CHECK(sched.rich_pin.pinned == kRichThreadA);
@@ -839,6 +930,26 @@ bool test_profile_directory_skips_schemas_without_warnings()
     return true;
 }
 
+bool test_scheduler_commit_extreme_timestamp_overflow()
+{
+    ScriptTickScheduler sched = make_60hz_scheduler();
+
+    // Forward overflow: TimePoint::min() -> TimePoint{} and TimePoint::max()
+    // must not trigger signed duration overflow and must clamp to 0.25s.
+    CHECK(sched.commit_dispatch(TimePoint::min()) == 0.001);
+    CHECK(sched.commit_dispatch(TimePoint{}) == 0.25);
+
+    sched.reset(ms(16));
+    CHECK(sched.commit_dispatch(TimePoint::min()) == 0.001);
+    CHECK(sched.commit_dispatch(TimePoint::max()) == 0.25);
+    CHECK(sched.next_tick == TimePoint::max());
+
+    // Backward underflow: TimePoint::max() -> TimePoint::min() must not
+    // overflow signed subtraction and must clamp to 0.001s.
+    CHECK(sched.commit_dispatch(TimePoint::min()) == 0.001);
+    return true;
+}
+
 bool test_repo_profiles_directory_clean()
 {
     const auto profiles_path = std::filesystem::path(repo_profiles_dir);
@@ -848,6 +959,521 @@ bool test_repo_profiles_directory_clean()
     CHECK(!loaded.native_map_paths.empty());
     CHECK(!loaded.skipped_schema_paths.empty());
     CHECK(loaded.failures.empty());
+    return true;
+}
+
+struct PerfPluginState {
+    uint64_t calls = 0;
+    vise_handle_t tick_handle{};
+};
+
+void VISE_CALL perf_test_tick_a(void* user, double) noexcept
+{
+    auto* st = static_cast<PerfPluginState*>(user);
+    ++st->calls;
+}
+
+void VISE_CALL perf_test_tick_b(void* user, double) noexcept
+{
+    auto* st = static_cast<PerfPluginState*>(user);
+    ++st->calls;
+    volatile uint32_t acc = 0;
+    for (uint32_t i = 0; i < 4000u; ++i)
+        acc = acc + i;
+    (void)acc;
+}
+
+PerfPluginState g_perf_state_a{};
+PerfPluginState g_perf_state_b{};
+
+vise_status_t VISE_CALL perf_entry_a(const vise_host_api_v1* host,
+                                     vise_plugin_info_v1* info) noexcept
+{
+    info->size = sizeof(*info);
+    info->abi_major = VISE_ABI_MAJOR;
+    info->abi_minor = VISE_ABI_MINOR;
+    info->name = {"perf-alpha", 10};
+    info->version = {"1.0.0", 5};
+    return host->register_tick(host->ctx, perf_test_tick_a, &g_perf_state_a,
+                               &g_perf_state_a.tick_handle);
+}
+
+vise_status_t VISE_CALL perf_entry_b(const vise_host_api_v1* host,
+                                     vise_plugin_info_v1* info) noexcept
+{
+    info->size = sizeof(*info);
+    info->abi_major = VISE_ABI_MAJOR;
+    info->abi_minor = VISE_ABI_MINOR;
+    info->name = {"perf-beta", 9};
+    info->version = {"1.0.0", 5};
+    return host->register_tick(host->ctx, perf_test_tick_b, &g_perf_state_b,
+                               &g_perf_state_b.tick_handle);
+}
+
+bool test_core_plugin_tick_perf()
+{
+    g_perf_state_a = {};
+    g_perf_state_b = {};
+    vise::offline::Core core;
+    vise::offline::Core::Plugin plugin_a(core);
+    vise::offline::Core::Plugin plugin_b(core);
+    CHECK(plugin_a.start(perf_entry_a) == VISE_OK);
+    CHECK(plugin_b.start(perf_entry_b) == VISE_OK);
+
+    for (int i = 0; i < 5; ++i)
+        CHECK(core.dispatch(0.016) == VISE_OK);
+
+    CHECK(g_perf_state_a.calls == 5u);
+    CHECK(g_perf_state_b.calls == 5u);
+
+    const auto stats = core.plugin_tick_perf();
+    CHECK(stats.size() == 2u);
+    CHECK(stats[0].name == "perf-alpha");
+    CHECK(stats[1].name == "perf-beta");
+    for (const auto& entry : stats) {
+        CHECK(entry.ticks == 5u);
+        CHECK(entry.last_ms >= 0.0);
+        CHECK(entry.avg_ms >= 0.0);
+        CHECK(entry.max_ms >= entry.last_ms);
+        CHECK(entry.total_ms >= entry.max_ms);
+    }
+
+    core.reset_plugin_tick_perf();
+    const auto cleared = core.plugin_tick_perf();
+    CHECK(cleared.size() == 2u);
+    for (const auto& entry : cleared) {
+        CHECK(entry.ticks == 0u);
+        CHECK(entry.last_ms == 0.0);
+        CHECK(entry.avg_ms == 0.0);
+        CHECK(entry.max_ms == 0.0);
+        CHECK(entry.total_ms == 0.0);
+    }
+
+    plugin_b.stop();
+    plugin_a.stop();
+    CHECK(core.plugin_tick_perf().empty());
+    return true;
+}
+
+// Feeds `frames` rich script-thread visits spaced `frame_us` apart, each shifted by a
+// repeating jitter pattern, and returns how many of them dispatched a tick.
+int count_rich_ticks(ScriptTickScheduler& sched, int frames, int64_t frame_us)
+{
+    static constexpr int64_t kJitterUs[] = {0, -400, 300, -150, 450, -300, 100, -450};
+    const TimePoint base = TimePoint{} + ms(1000);
+    int ticks = 0;
+    for (int i = 0; i < frames; ++i) {
+        const int64_t jitter = kJitterUs[static_cast<std::size_t>(i) % std::size(kJitterUs)];
+        const TimePoint now = base + std::chrono::microseconds(i * frame_us + jitter);
+        if (sched.evaluate(now, true, true, true) == ScriptTickDecision::dispatch_rich) {
+            (void)sched.commit_dispatch(now);
+            ++ticks;
+        }
+    }
+    return ticks;
+}
+
+bool test_scheduler_frame_jitter_at_tick_rate()
+{
+    // tick_hz 60 with the game at 60 fps and frame times jittering by under half a
+    // millisecond: every frame must tick. Requiring a full interval since the last
+    // tick skipped about one frame in four here.
+    auto sched = make_60hz_scheduler();
+    CHECK(count_rich_ticks(sched, 600, 16667) == 600);
+
+    // A frame that comes a little early still ticks; the deadline after it stays on
+    // the cadence instead of moving with the early tick.
+    auto s2 = make_60hz_scheduler();
+    const TimePoint t0 = TimePoint{} + ms(1000);
+    CHECK(s2.evaluate(t0, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s2.commit_dispatch(t0);
+    CHECK(s2.evaluate(t0 + us(16000), true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s2.commit_dispatch(t0 + us(16000));
+    CHECK(s2.next_tick > t0 + us(33300) && s2.next_tick < t0 + us(33400));
+
+    // A frame 6 ms late, then the next one on time: both tick (the late one does not
+    // move the cadence), and they are still more than half an interval apart.
+    auto s3 = make_60hz_scheduler();
+    CHECK(s3.evaluate(t0, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s3.commit_dispatch(t0);
+    const TimePoint late6 = t0 + us(16667 + 6000);
+    CHECK(s3.evaluate(late6, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s3.commit_dispatch(late6);
+    CHECK(s3.evaluate(t0 + us(33333), true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s3.commit_dispatch(t0 + us(33333));
+    // Ticks never become due within half an interval of the last one.
+    CHECK(s3.evaluate(t0 + us(33333 + 8000), true, true, true) == ScriptTickDecision::not_due);
+
+    // A tick well past its deadline (a hitch) restarts the cadence from that tick,
+    // so the next one is a full interval later rather than a catch-up tick at once.
+    const TimePoint late = t0 + us(33333 + 12000);
+    CHECK(s2.evaluate(late, true, true, true) == ScriptTickDecision::dispatch_rich);
+    (void)s2.commit_dispatch(late);
+    CHECK(s2.evaluate(late + ms(8), true, true, true) == ScriptTickDecision::not_due);
+    CHECK(s2.next_tick > late + us(16600) && s2.next_tick < late + us(16700));
+    return true;
+}
+
+bool test_scheduler_rate_cap_with_slack()
+{
+    // Game at 120 fps, tick_hz 60: every other frame ticks, never more.
+    auto sched = make_60hz_scheduler();
+    const int at_120 = count_rich_ticks(sched, 1200, 8333);
+    CHECK(at_120 >= 595 && at_120 <= 601);
+
+    // Script threads visited every 1 ms for 10 s: the average stays at tick_hz.
+    auto s2 = make_60hz_scheduler();
+    const int at_1000 = count_rich_ticks(s2, 10000, 1000);
+    CHECK(at_1000 >= 595 && at_1000 <= 601);
+
+    // Game slower than tick_hz (40 fps): every frame ticks, no catch-up bursts.
+    auto s3 = make_60hz_scheduler();
+    CHECK(count_rich_ticks(s3, 400, 25000) == 400);
+    return true;
+}
+
+// Mirrors the script-thread hook's use of the scheduler for one visit of `thread`
+// (`rich`: the thread holds ped, object and vehicle tasks). Returns whether it ticked.
+// `frame` is the game's frame number when the hook could read it (game_tick = frame).
+bool hook_visit(ScriptTickScheduler& sched, TimePoint now, uintptr_t thread, bool rich,
+                std::optional<uint32_t> frame = std::nullopt)
+{
+    const bool frame_visit = sched.is_frame_visit(now, thread);
+    const bool due = sched.is_due(now) || frame_visit;
+    const auto gate = sched.rich_pin.observe(now, sched.tick_interval, thread, due);
+    if (gate != RichThreadPin::Gate::proceed || !due)
+        return false;
+    if (sched.every_frame && frame.has_value() && sched.ticked_in_frame(*frame))
+        return false;
+    const auto decision = sched.evaluate(now, true, rich, rich, rich, frame_visit);
+    sched.rich_pin.note_probed(now, thread, decision == ScriptTickDecision::dispatch_rich && rich,
+                              frame);
+    if (!is_dispatch_decision(decision))
+        return false;
+    (void)sched.commit_dispatch(now);
+    if (frame.has_value())
+        sched.note_tick_frame(*frame);
+    return true;
+}
+
+// `frames` game frames `frame_us` apart: an ambient script thread runs first, the
+// rich gameplay thread 1 ms later. Counts ticks, and those the ambient thread got.
+struct FrameRun {
+    int ticks = 0;
+    int ambient_ticks = 0;
+};
+FrameRun run_frames(ScriptTickScheduler& sched, TimePoint start, int frames, int64_t frame_us)
+{
+    constexpr uintptr_t kAmbient = 0x1000u;
+    constexpr uintptr_t kRich = 0x2000u;
+    FrameRun run{};
+    for (int i = 0; i < frames; ++i) {
+        const TimePoint f = start + us(i * frame_us);
+        if (hook_visit(sched, f, kAmbient, false)) {
+            ++run.ticks;
+            ++run.ambient_ticks;
+        }
+        if (hook_visit(sched, f + ms(1), kRich, true))
+            ++run.ticks;
+    }
+    return run;
+}
+
+bool test_scheduler_every_frame_follows_game_rate()
+{
+    const TimePoint t0 = TimePoint{} + ms(1000);
+    for (const int64_t frame_us : {16667, 8333, 6944, 4167}) {  // 60, 120, 144, 240 fps
+        auto sched = make_60hz_scheduler();
+        sched.every_frame = true;
+        const int frames = static_cast<int>(10'000'000 / frame_us);  // 10 s
+        const auto run = run_frames(sched, t0, frames, frame_us);
+        // The first frame or two find and pin the rich thread; every frame after ticks,
+        // always on the rich thread.
+        CHECK(run.ticks >= frames - 2 && run.ticks <= frames);
+        CHECK(run.ambient_ticks == 0);
+    }
+
+    // game_tick = fixed at 120 fps: no more than tick_hz.
+    auto fixed = make_60hz_scheduler();
+    const auto run = run_frames(fixed, t0, 1200, 8333);
+    CHECK(run.ticks <= 601);
+    return true;
+}
+
+bool test_scheduler_every_frame_guards()
+{
+    constexpr uintptr_t kRich = 0x2000u;
+    constexpr uintptr_t kAmbient = 0x1000u;
+    auto sched = make_60hz_scheduler();
+    sched.every_frame = true;
+    const TimePoint t0 = TimePoint{} + ms(1000);
+    (void)run_frames(sched, t0, 10, 8333);
+    CHECK(sched.rich_pin.pinned == kRich);
+
+    // The pinned thread entered twice within a millisecond: one tick.
+    const TimePoint f = t0 + us(10 * 8333);
+    CHECK(hook_visit(sched, f, kRich, true));
+    CHECK(!hook_visit(sched, f + us(200), kRich, true));
+
+    // In game, the pinned thread is entered twice in some frames, sometimes just over
+    // 1 ms apart: past kMinFrameGap, so only the game's frame number stops a second tick.
+    const TimePoint f2 = f + us(8333);
+    CHECK(hook_visit(sched, f2, kRich, true, 500u));
+    CHECK(!hook_visit(sched, f2 + us(1500), kRich, true, 500u));
+    CHECK(hook_visit(sched, f2 + us(8333), kRich, true, 501u));
+
+    // A frame visit of the pinned thread that is no longer rich does not tick
+    // early, drops the pin, and starts no deferral.
+    const TimePoint g = f2 + us(2 * 8333);
+    CHECK(!hook_visit(sched, g, kRich, false));
+    CHECK(sched.rich_pin.pinned == 0u);
+    CHECK(!sched.deferring);
+
+    // Loading screen: the rich thread is gone for 300 ms. The tick_interval path
+    // keeps ticking on what is there (deferral fallback), then the rich thread is
+    // pinned again and every frame ticks.
+    auto s2 = make_60hz_scheduler();
+    s2.every_frame = true;
+    (void)run_frames(s2, t0, 10, 8333);
+    int loading_ticks = 0;
+    TimePoint now = t0 + us(10 * 8333);
+    for (int i = 0; i < 36; ++i, now += us(8333)) {
+        if (hook_visit(s2, now, kAmbient, false))
+            ++loading_ticks;
+    }
+    CHECK(loading_ticks >= 2);
+    const auto back = run_frames(s2, now, 120, 8333);
+    CHECK(back.ticks >= 115);
+    CHECK(s2.rich_pin.pinned == kRich);
+    return true;
+}
+
+bool test_script_hook_watchdog_entered_during_boot()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    using Decision = Watchdog::Decision;
+    const TimePoint installed = TimePoint{} + ms(100);
+    const auto deadline = installed + Watchdog::grace_period;
+    std::atomic<uint64_t> hook_entries{0u};
+    Watchdog watchdog(hook_entries, installed);
+    CHECK(watchdog.next_check() == deadline);
+    CHECK(watchdog.poll(deadline - ms(1)) == Decision::waiting);
+
+    // The detour ran, but its resource-container gate never let a tick through.
+    hook_entries.fetch_add(1u, std::memory_order_relaxed);
+    CHECK(watchdog.poll(deadline - ms(1)) == Decision::retired);
+    CHECK(watchdog.poll(deadline + std::chrono::hours(1)) == Decision::retired);
+    CHECK(watchdog.next_check() == TimePoint::max());
+    return true;
+}
+
+bool test_script_hook_watchdog_starts_once()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    using Decision = Watchdog::Decision;
+    const TimePoint installed = TimePoint{} + ms(100);
+    const auto deadline = installed + Watchdog::grace_period;
+    std::atomic<uint64_t> hook_entries{0u};
+    std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
+    Watchdog watchdog(hook_entries, installed);
+    int ticks = 0;
+    const auto tick = [&] { ++ticks; };
+    CHECK(watchdog.poll(deadline - ms(1)) == Decision::waiting);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(ticks == 0);
+    CHECK(watchdog.poll(deadline) == Decision::start_fallback);
+    CHECK(watchdog.next_check() == TimePoint::max());
+    CHECK(watchdog.poll(deadline) == Decision::fallback_running);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(watchdog.poll(deadline + ms(1)) == Decision::fallback_running);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(ticks == 2);
+
+    // Entry between the worker's scheduling decision and dispatch cancels it.
+    hook_entries.fetch_add(1u, std::memory_order_relaxed);
+    watchdog.dispatch_if_unentered(dispatch_lock, tick);
+    CHECK(ticks == 2);
+    CHECK(watchdog.poll(deadline + ms(2)) == Decision::retired);
+    CHECK(watchdog.poll(deadline + std::chrono::hours(1)) == Decision::retired);
+    return true;
+}
+
+bool test_script_hook_watchdog_handoff_in_flight()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    const TimePoint installed{};
+    std::atomic<uint64_t> hook_entries{0u};
+    std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
+    Watchdog watchdog(hook_entries, installed);
+    CHECK(watchdog.poll(installed + Watchdog::grace_period) == Watchdog::Decision::start_fallback);
+
+    std::latch inside_worker(1);
+    std::latch hook_visited(1);
+    int worker_ticks = 0;
+    std::thread worker([&] {
+        watchdog.dispatch_if_unentered(dispatch_lock, [&] {
+            inside_worker.count_down();
+            hook_visited.wait();
+            ++worker_ticks;
+        });
+    });
+    inside_worker.wait();
+
+    // The real hook records entry first and tries the same dispatch lock.
+    hook_entries.fetch_add(1u, std::memory_order_relaxed);
+    const bool hook_acquired = !dispatch_lock.test_and_set(std::memory_order_acquire);
+    if (hook_acquired)
+        dispatch_lock.clear(std::memory_order_release);
+    hook_visited.count_down();
+    worker.join();
+
+    CHECK(!hook_acquired);
+    CHECK(worker_ticks == 1);
+    // Once the in-flight worker tick drains, the hook owns dispatch again.
+    CHECK(!dispatch_lock.test_and_set(std::memory_order_acquire));
+    dispatch_lock.clear(std::memory_order_release);
+    watchdog.dispatch_if_unentered(dispatch_lock, [&] { ++worker_ticks; });
+    CHECK(worker_ticks == 1);
+    CHECK(watchdog.poll(installed + Watchdog::grace_period) == Watchdog::Decision::retired);
+    return true;
+}
+
+bool test_plugin_worker_watchdog_wakes_and_retires()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    std::atomic<uint64_t> hook_entries{0u};
+    // Inject an elapsed grace period so the real worker wait path is exercised
+    // with plugin watching disabled and without a 20-second test delay.
+    Watchdog watchdog(hook_entries, Clock::now() - Watchdog::grace_period);
+    vise::offline::Core core;
+    vise::offline::PluginManager manager(core);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stop = false;
+    std::vector<std::filesystem::path> requests;
+    uint64_t ticks = 0u;
+    uint64_t total = 0u;
+    static int starts = 0;
+    starts = 0;
+    std::thread worker([&] {
+        total = vise::offline::run_plugin_worker(
+            manager, {mutex, cv, stop, requests}, false, false, ms(1),
+            [&](double, uint64_t) {
+                std::lock_guard lock(mutex);
+                ++ticks;
+                hook_entries.fetch_add(1u, std::memory_order_relaxed);
+                cv.notify_all();
+            }, [](auto) {}, [] {}, &watchdog, [] { ++starts; });
+    });
+    std::unique_lock lock(mutex);
+    const bool started = cv.wait_for(lock, std::chrono::seconds(2), [&] { return ticks != 0u; });
+    const bool repeated = cv.wait_for(lock, ms(50), [&] { return ticks > 1u; });
+    stop = true;
+    lock.unlock();
+    cv.notify_all();
+    worker.join();
+
+    CHECK(started);
+    CHECK(!repeated);
+    CHECK(ticks == 1u);
+    CHECK(total == 1u);
+    CHECK(starts == 1);
+    return true;
+}
+
+void fiber_pool_probe(void* user)
+{
+    auto* runs = static_cast<int*>(user);
+    for (;;) {
+        ++*runs;
+        if (vise::core::FiberScheduler::yield_ms(0.0) != VISE_OK)
+            return;
+    }
+}
+
+bool test_fiber_pool_above_16()
+{
+    using vise::core::FiberScheduler;
+    static_assert(FiberScheduler::max_fibers == 128u);
+
+#if defined(_WIN32) || defined(__linux__)
+    FiberScheduler scheduler;
+    constexpr std::size_t kBatch = 64u;
+    static_assert(kBatch > 16u);
+    static_assert(kBatch < FiberScheduler::max_fibers);
+
+    std::array<int, FiberScheduler::max_fibers> runs{};
+    std::array<vise_handle_t, FiberScheduler::max_fibers> handles{};
+    for (std::size_t i = 0; i < kBatch; ++i) {
+        CHECK(scheduler.spawn(fiber_pool_probe, &runs[i], &handles[i]) == VISE_OK);
+        CHECK(vise_handle_valid(handles[i]));
+    }
+    CHECK(scheduler.active_count() == kBatch);
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    for (std::size_t i = 0; i < kBatch; ++i)
+        CHECK(runs[i] == 1);
+
+    for (std::size_t i = kBatch; i < FiberScheduler::max_fibers; ++i) {
+        CHECK(scheduler.spawn(fiber_pool_probe, &runs[i], &handles[i]) == VISE_OK);
+        CHECK(vise_handle_valid(handles[i]));
+    }
+    CHECK(scheduler.active_count() == FiberScheduler::max_fibers);
+
+    vise_handle_t overflow{9u, 9u};
+    CHECK(scheduler.spawn(fiber_pool_probe, &runs[0], &overflow) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(overflow.id == 0u);
+    CHECK(overflow.generation == 0u);
+    CHECK(scheduler.active_count() == FiberScheduler::max_fibers);
+
+    CHECK(scheduler.tick(0.0) == VISE_OK);
+    for (std::size_t i = 0; i < FiberScheduler::max_fibers; ++i)
+        CHECK(runs[i] == (i < kBatch ? 2 : 1));
+    CHECK(scheduler.active_count() == FiberScheduler::max_fibers);
+
+    scheduler.clear();
+    CHECK(scheduler.active_count() == 0u);
+#else
+    FiberScheduler scheduler;
+    vise_handle_t handle{1u, 1u};
+    int runs = 0;
+    CHECK(scheduler.spawn(fiber_pool_probe, &runs, &handle) == VISE_ERR_NOT_SUPPORTED);
+    CHECK(handle.id == 0u);
+    CHECK(handle.generation == 0u);
+    CHECK(scheduler.active_count() == 0u);
+#endif
+    return true;
+}
+
+bool test_plugin_worker_watchdog_stops_without_fallback()
+{
+    using Watchdog = vise::core::ScriptHookWatchdog;
+    for (const bool entered : {false, true}) {
+        std::atomic<uint64_t> hook_entries{entered ? 1u : 0u};
+        // Shutdown during the grace period, or after the deadline with an
+        // observed hook. Both paths must wake a worker with watching disabled.
+        Watchdog watchdog(hook_entries,
+                          entered ? Clock::now() - Watchdog::grace_period : Clock::now());
+        vise::offline::Core core;
+        vise::offline::PluginManager manager(core);
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool stop = false;
+        std::vector<std::filesystem::path> requests;
+        uint64_t total = 0u;
+        std::thread worker([&] {
+            total = vise::offline::run_plugin_worker(
+                manager, {mutex, cv, stop, requests}, false, false, ms(1),
+                [](double, uint64_t) {}, [](auto) {}, [] {}, &watchdog);
+        });
+        std::this_thread::sleep_for(ms(20));
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        worker.join();
+        CHECK(total == 0u);
+    }
     return true;
 }
 
@@ -865,6 +1491,10 @@ int main()
         {"scheduler_60fps", test_scheduler_60fps},
         {"scheduler_20fps", test_scheduler_20fps},
         {"scheduler_5fps", test_scheduler_5fps},
+        {"scheduler_frame_jitter_at_tick_rate", test_scheduler_frame_jitter_at_tick_rate},
+        {"scheduler_rate_cap_with_slack", test_scheduler_rate_cap_with_slack},
+        {"scheduler_every_frame_follows_game_rate", test_scheduler_every_frame_follows_game_rate},
+        {"scheduler_every_frame_guards", test_scheduler_every_frame_guards},
         {"scheduler_ped_only_deferral", test_scheduler_ped_only_deferral},
         {"scheduler_veh_task_preference", test_scheduler_veh_task_preference},
         {"scheduler_main_menu_time_fallback", test_scheduler_main_menu_time_fallback},
@@ -873,6 +1503,7 @@ int main()
         {"rich_pin_skips_non_pinned_and_dispatches_pinned",
          test_rich_pin_skips_non_pinned_and_dispatches_pinned},
         {"rich_pin_fallback_reacquires", test_rich_pin_fallback_reacquires},
+        {"rich_pin_hold_deadline_matches_observe", test_rich_pin_hold_deadline_matches_observe},
         {"rich_pin_clears_when_no_longer_rich_or_context_fails",
          test_rich_pin_clears_when_no_longer_rich_or_context_fails},
         {"rich_pin_reset_clears", test_rich_pin_reset_clears},
@@ -883,10 +1514,19 @@ int main()
         {"scheduler_threshold_and_counter_edge_cases",
          test_scheduler_threshold_and_counter_edge_cases},
         {"scheduler_commit_and_reset_invariants", test_scheduler_commit_and_reset_invariants},
+        {"scheduler_commit_extreme_timestamp_overflow",
+         test_scheduler_commit_extreme_timestamp_overflow},
+        {"script_hook_watchdog_entered_during_boot", test_script_hook_watchdog_entered_during_boot},
+        {"script_hook_watchdog_starts_once", test_script_hook_watchdog_starts_once},
+        {"script_hook_watchdog_handoff_in_flight", test_script_hook_watchdog_handoff_in_flight},
+        {"plugin_worker_watchdog_wakes_and_retires", test_plugin_worker_watchdog_wakes_and_retires},
+        {"plugin_worker_watchdog_stops_without_fallback", test_plugin_worker_watchdog_stops_without_fallback},
         {"profile_schema_filename_helpers", test_profile_schema_filename_helpers},
         {"profile_directory_skips_schemas_without_warnings",
          test_profile_directory_skips_schemas_without_warnings},
         {"repo_profiles_directory_clean", test_repo_profiles_directory_clean},
+        {"core_plugin_tick_perf", test_core_plugin_tick_perf},
+        {"fiber_pool_above_16", test_fiber_pool_above_16},
     };
 
     int failed = 0;

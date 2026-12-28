@@ -42,7 +42,7 @@ See the [offline Vehicle Spawner benchmark](ADDON_BENCHMARK.md) for synthetic li
 
 ## Reproduce the local profiles
 
-Use Python 3.12, PowerShell and a trusted, authorized local Git checkout of [VISE](https://github.com/letilav0/VISE) containing commit 764aecefc931fa30550fa62450709a759dd66bb7.
+Use Python 3.12, PowerShell and a trusted, authorized local Git checkout of [VISE](https://github.com/letilav0/VISE) containing commit 331c34c436040ece900668ce9da5e3d89cd6210f.
 
 ~~~powershell
 python tools/import_profiles.py $LocalViseCheckout

@@ -133,8 +133,17 @@ namespace loadout_detail {
         p.pos_y = 0.0f;
         p.pos_z = 0.0f;
         p.heading_rad = 0.0f;
-    } else if (!std::isfinite(p.heading_rad)) {
-        p.heading_rad = 0.0f;
+    } else {
+        p.pos_x = std::clamp(p.pos_x, -50000.0f, 50000.0f);
+        p.pos_y = std::clamp(p.pos_y, -50000.0f, 50000.0f);
+        p.pos_z = std::clamp(p.pos_z, -50000.0f, 50000.0f);
+        if (!std::isfinite(p.heading_rad)) {
+            p.heading_rad = 0.0f;
+        } else {
+            constexpr float kTwoPi = 6.28318530717958647692f;
+            float wrapped = std::fmod(p.heading_rad, kTwoPi);
+            p.heading_rad = (!std::isfinite(wrapped) || wrapped == -0.0f) ? 0.0f : wrapped;
+        }
     }
     return p;
 }
@@ -241,7 +250,7 @@ public:
         const std::size_t count = std::min<std::size_t>(presets_.size(), kMaxPresets);
         for (std::size_t i = 0u; i < count; ++i) {
             const LoadoutPreset p = sanitize_loadout_preset(presets_[i]);
-            char num_buf[256]{};
+            char num_buf[512]{};
             std::snprintf(num_buf, sizeof(num_buf),
                           "\"paint_primary_mod_hash\": %u, "
                           "\"paint_secondary_mod_hash\": %u, "
@@ -342,36 +351,40 @@ public:
             (void)menu_settings_detail::find_json_bool(obj, "no_reload", p.no_reload);
             (void)menu_settings_detail::find_json_bool(obj, "has_position", p.has_position);
 
-            auto is_valid_u32_number = [](double v) noexcept {
-                return std::isfinite(v) && v >= 0.0 && v <= static_cast<double>(UINT32_MAX);
-            };
             double dval = 0.0;
-            if (menu_settings_detail::find_json_number(obj, "paint_primary_mod_hash", dval) &&
-                is_valid_u32_number(dval)) {
-                p.paint_primary_mod_hash = static_cast<uint32_t>(dval);
+            if (menu_settings_detail::find_json_number(obj, "paint_primary_mod_hash", dval)) {
+                (void)menu_settings_detail::try_double_to_u32(dval, p.paint_primary_mod_hash);
             }
-            if (menu_settings_detail::find_json_number(obj, "paint_secondary_mod_hash", dval) &&
-                is_valid_u32_number(dval)) {
-                p.paint_secondary_mod_hash = static_cast<uint32_t>(dval);
+            if (menu_settings_detail::find_json_number(obj, "paint_secondary_mod_hash", dval)) {
+                (void)menu_settings_detail::try_double_to_u32(dval, p.paint_secondary_mod_hash);
             }
             if (menu_settings_detail::find_json_number(obj, "fast_run_mult", dval)) {
-                p.fast_run_mult = static_cast<float>(dval);
+                (void)menu_settings_detail::try_double_to_float(dval, p.fast_run_mult);
             }
-            if (menu_settings_detail::find_json_number(obj, "primary_weapon_hash", dval) &&
-                is_valid_u32_number(dval)) {
-                p.primary_weapon_hash = static_cast<uint32_t>(dval);
+            if (menu_settings_detail::find_json_number(obj, "primary_weapon_hash", dval)) {
+                (void)menu_settings_detail::try_double_to_u32(dval, p.primary_weapon_hash);
             }
-            if (menu_settings_detail::find_json_number(obj, "pos_x", dval)) {
-                p.pos_x = static_cast<float>(dval);
+            bool valid_pos = true;
+            if (menu_settings_detail::find_json_number(obj, "pos_x", dval) &&
+                !menu_settings_detail::try_double_to_float(dval, p.pos_x)) {
+                valid_pos = false;
             }
-            if (menu_settings_detail::find_json_number(obj, "pos_y", dval)) {
-                p.pos_y = static_cast<float>(dval);
+            if (menu_settings_detail::find_json_number(obj, "pos_y", dval) &&
+                !menu_settings_detail::try_double_to_float(dval, p.pos_y)) {
+                valid_pos = false;
             }
-            if (menu_settings_detail::find_json_number(obj, "pos_z", dval)) {
-                p.pos_z = static_cast<float>(dval);
+            if (menu_settings_detail::find_json_number(obj, "pos_z", dval) &&
+                !menu_settings_detail::try_double_to_float(dval, p.pos_z)) {
+                valid_pos = false;
             }
-            if (menu_settings_detail::find_json_number(obj, "heading_rad", dval)) {
-                p.heading_rad = static_cast<float>(dval);
+            if (!valid_pos) {
+                p.has_position = false;
+                p.pos_x = 0.0f;
+                p.pos_y = 0.0f;
+                p.pos_z = 0.0f;
+                p.heading_rad = 0.0f;
+            } else if (menu_settings_detail::find_json_number(obj, "heading_rad", dval)) {
+                (void)menu_settings_detail::try_double_to_float(dval, p.heading_rad);
             }
 
             p = sanitize_loadout_preset(std::move(p));

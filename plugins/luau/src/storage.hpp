@@ -18,6 +18,7 @@ inline constexpr std::size_t max_storage_key_bytes = 128u;
 inline constexpr std::size_t max_storage_stem_bytes = 64u;
 inline constexpr std::size_t max_data_depth = 8u;
 inline constexpr std::size_t max_data_nodes = 512u;
+inline constexpr std::size_t max_storage_value_nodes = 1024u;
 inline constexpr std::size_t max_data_string_bytes = 16u * 1024u;
 inline constexpr std::size_t max_event_string_bytes = 4u * 1024u;
 
@@ -65,6 +66,9 @@ std::optional<std::filesystem::path> resolve_storage_path(
 
 // Validates a storage key name (non-empty, bounded, no NUL bytes).
 bool is_valid_storage_key(std::string_view key) noexcept;
+// True when a string in `value` (a value or a table key, at any depth) holds a NUL byte. The
+// storage file cannot hold those: its loader refuses \u0000, so they are never written.
+bool contains_nul_string(const DataValue& value) noexcept;
 
 // Resolves `%LOCALAPPDATA%\VISE` on Windows (or `<temp>/VISE` fallback / non-Windows),
 // matching vise-menu's PluginMenuRegistry JSON bridge directory.
@@ -92,6 +96,11 @@ public:
     bool disk_backed() const noexcept { return !file_path_.empty(); }
     std::size_t max_bytes() const noexcept { return max_bytes_; }
     void set_max_bytes(std::size_t max_bytes) noexcept;
+
+    // A candidate VM runs against a private in-memory copy. Publish only after
+    // initialization succeeds, with at most one atomic file replacement.
+    ScriptStorage stage() const;
+    bool commit(ScriptStorage&& staged) noexcept;
 
     // Loads entries from file_path_ if present on disk. Returns true if missing or valid JSON;
     // returns false (and leaves store empty) if the existing file is corrupt, symlinked, or oversized.

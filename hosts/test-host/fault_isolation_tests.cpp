@@ -2,9 +2,9 @@
 #include <vise.hpp>
 
 #include "fault_isolation_config.hpp"
-#include "../offline_module.hpp"
-#include "../offline_plugin.hpp"
-#include "../offline_plugin_manager.hpp"
+#include <vise/offline_module.hpp>
+#include <vise/offline_plugin.hpp>
+#include <vise/offline_plugin_manager.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -135,6 +135,103 @@ void VISE_CALL faulting_shutdown_callback(const vise_host_api_v1*)
     trigger_bad_read_at(0x60u);
 }
 
+void VISE_CALL faulting_event_callback(void*, vise_str_view_t, vise_str_view_t)
+{
+    trigger_bad_read_at(0x50u);
+}
+
+vise_status_t VISE_CALL event_fault_plugin_init(const vise_host_api_v1* host,
+                                                vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "event-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t ev_handle{};
+    return api.subscribe_event("fault:boom", faulting_event_callback, nullptr, &ev_handle);
+}
+
+int healthy_event_hits = 0;
+
+void VISE_CALL healthy_event_callback(void*, vise_str_view_t, vise_str_view_t) noexcept
+{
+    ++healthy_event_hits;
+}
+
+vise_status_t VISE_CALL healthy_event_plugin_init(const vise_host_api_v1* host,
+                                                  vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "event-healthy-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t ev_handle{};
+    return api.subscribe_event("fault:boom", healthy_event_callback, nullptr, &ev_handle);
+}
+
+void VISE_CALL faulting_script_callback(void*)
+{
+    trigger_bad_read_at(0x54u);
+}
+
+vise_status_t VISE_CALL script_fault_plugin_init(const vise_host_api_v1* host,
+                                                 vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "script-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t h{};
+    return api.register_script(faulting_script_callback, nullptr, &h);
+}
+
+void VISE_CALL faulting_hud_callback(void*, const vise_draw_api_v1*)
+{
+    trigger_bad_read_at(0x58u);
+}
+
+vise_status_t VISE_CALL hud_fault_plugin_init(const vise_host_api_v1* host,
+                                              vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "hud-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t h{};
+    return api.register_hud(faulting_hud_callback, nullptr, &h);
+}
+
+void VISE_CALL faulting_key_callback(void*, uint32_t, int32_t, uint32_t)
+{
+    trigger_bad_read_at(0x5Cu);
+}
+
+vise_status_t VISE_CALL key_fault_plugin_init(const vise_host_api_v1* host,
+                                              vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (const auto status = api.check(); status != VISE_OK)
+        return status;
+    if (const auto status = vise::fill_info(info, "key-fault-inline", "0.1.0", "VISE");
+        status != VISE_OK)
+        return status;
+
+    vise_handle_t h{};
+    return api.register_key(faulting_key_callback, nullptr, &h);
+}
+
 int test_fault_during_ui_and_shutdown()
 {
     CapturedLogs logs;
@@ -186,9 +283,132 @@ int test_fault_during_ui_and_shutdown()
         return fail("core did not log rich formatted shutdown fault telemetry");
     }
 
+    // Event callback fault must quarantine the faulting plugin while subsequent
+    // subscribers still receive the event.
+    healthy_event_hits = 0;
+    Core::Plugin ev_fault_plugin(core);
+    Core::Plugin ev_healthy_plugin(core);
+    if (ev_fault_plugin.start(event_fault_plugin_init, nullptr) != VISE_OK ||
+        ev_healthy_plugin.start(healthy_event_plugin_init, nullptr) != VISE_OK ||
+        core.event_subscription_count() != 2u) {
+        return fail("event fault isolation plugins did not start cleanly");
+    }
+    if (core.emit_event("fault:boom", "{}") != VISE_OK || core.dispatch(0.016) != VISE_OK)
+        return fail("core.dispatch failed during event fault isolation test");
+
+    if (!ev_fault_plugin.faulted() ||
+        ev_fault_plugin.info() != nullptr ||
+        ev_fault_plugin.last_fault().exception_code != 0xC0000005u ||
+        !ev_fault_plugin.last_fault().has_access_info ||
+        ev_fault_plugin.last_fault().fault_addr != 0x50u ||
+        healthy_event_hits != 1 ||
+        ev_healthy_plugin.info() == nullptr ||
+        core.event_subscription_count() != 1u) {
+        return fail("event fault isolation did not quarantine faulting subscriber or preserve healthy peer");
+    }
+    if (!has_error_log(logs, "plugin event faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000050", "+0x")) {
+        return fail("core did not log rich formatted event fault telemetry");
+    }
+    ev_healthy_plugin.stop();
+
+    // Script fiber, HUD draw, and keyboard callback faults must all isolate & quarantine.
+    Core::Plugin script_fault_plugin(core);
+    if (script_fault_plugin.start(script_fault_plugin_init, nullptr) != VISE_OK ||
+        core.script_count() != 1u) {
+        return fail("script-fault-inline did not start cleanly");
+    }
+    if (core.dispatch(0.016) != VISE_OK || !script_fault_plugin.faulted() ||
+        script_fault_plugin.info() != nullptr || core.script_count() != 0u ||
+        script_fault_plugin.last_fault().fault_addr != 0x54u ||
+        !has_error_log(logs, "plugin script fiber faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000054", "+0x")) {
+        return fail("script fiber fault isolation did not quarantine cleanly");
+    }
+
+    Core::Plugin hud_fault_plugin(core);
+    if (hud_fault_plugin.start(hud_fault_plugin_init, nullptr) != VISE_OK ||
+        core.hud_count() != 1u) {
+        return fail("hud-fault-inline did not start cleanly");
+    }
+    vise_draw_api_v1 fake_draw{};
+    fake_draw.size = sizeof(fake_draw);
+    if (core.dispatch_hud(&fake_draw) != VISE_OK || core.hud_count() != 0u ||
+        core.dispatch(0.016) != VISE_OK || !hud_fault_plugin.faulted() ||
+        hud_fault_plugin.info() != nullptr || hud_fault_plugin.last_fault().fault_addr != 0x58u ||
+        !has_error_log(logs, "plugin hud faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x0000000000000058", "+0x")) {
+        return fail("hud fault isolation did not quarantine cleanly");
+    }
+
+    Core::Plugin key_fault_plugin(core);
+    if (key_fault_plugin.start(key_fault_plugin_init, nullptr) != VISE_OK ||
+        core.key_count() != 1u) {
+        return fail("key-fault-inline did not start cleanly");
+    }
+    if (core.dispatch_key(0x70u, true, VISE_KEY_MOD_NONE) != VISE_OK || core.key_count() != 0u ||
+        core.dispatch(0.016) != VISE_OK || !key_fault_plugin.faulted() ||
+        key_fault_plugin.info() != nullptr || key_fault_plugin.last_fault().fault_addr != 0x5Cu ||
+        !has_error_log(logs, "plugin key faulted: EXCEPTION_ACCESS_VIOLATION",
+                       "reading 0x000000000000005C", "+0x")) {
+        return fail("keyboard fault isolation did not quarantine cleanly");
+    }
+
     // Core must remain healthy for subsequent dispatches.
     if (core.dispatch(0.016) != VISE_OK || core.dispatch_ui() != VISE_OK)
         return fail("core was not healthy after UI and shutdown faults");
+    return 0;
+}
+
+struct NestedGuardState {
+    vise::core::FaultReport inner_report{};
+    bool outer_should_fault = false;
+};
+
+void nested_inner_fault_fn(void*)
+{
+    trigger_bad_read_at(0x48u);
+}
+
+void nested_outer_fn(void* user)
+{
+    auto& state = *static_cast<NestedGuardState*>(user);
+    state.inner_report = vise::core::invoke_guarded(nested_inner_fault_fn, nullptr);
+    if (state.outer_should_fault)
+        trigger_bad_read_at(0x60u);
+}
+
+int test_nested_invoke_guarded_isolation()
+{
+    // Inner fault must be caught without disturbing the outer guarded frame.
+    {
+        NestedGuardState state{};
+        state.outer_should_fault = false;
+        const auto outer = vise::core::invoke_guarded(nested_outer_fn, &state);
+        if (outer.faulted ||
+            !state.inner_report.faulted ||
+            state.inner_report.exception_code != 0xC0000005u ||
+            !state.inner_report.has_access_info ||
+            state.inner_report.fault_addr != 0x48u) {
+            return fail("nested inner fault corrupted outer invoke_guarded frame");
+        }
+    }
+
+    // After an inner fault unwinds cleanly, a subsequent outer fault must still be caught.
+    {
+        NestedGuardState state{};
+        state.outer_should_fault = true;
+        const auto outer = vise::core::invoke_guarded(nested_outer_fn, &state);
+        if (!state.inner_report.faulted ||
+            state.inner_report.fault_addr != 0x48u ||
+            !outer.faulted ||
+            outer.exception_code != 0xC0000005u ||
+            !outer.has_access_info ||
+            outer.fault_addr != 0x60u) {
+            return fail("outer invoke_guarded did not catch fault after inner guarded fault");
+        }
+    }
+
     return 0;
 }
 #endif
@@ -404,6 +624,8 @@ int main()
         return status;
 #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
     if (const int status = test_fault_during_ui_and_shutdown(); status != 0)
+        return status;
+    if (const int status = test_nested_invoke_guarded_isolation(); status != 0)
         return status;
 #endif
 

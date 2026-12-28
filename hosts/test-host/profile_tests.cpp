@@ -5,11 +5,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -18,7 +25,9 @@ using vise::core::Profile;
 using vise::core::ProfileError;
 using vise::core::ProfileMatchStatus;
 using vise::core::inspect_pe_header;
+using vise::core::is_json_schema_document;
 using vise::core::load_profile_file;
+using vise::core::load_profiles_from_directory;
 using vise::core::match_profile;
 using vise::core::parse_profile_json;
 
@@ -128,6 +137,42 @@ bool test_load_sample_profile()
     CHECK(p.text_labels->locate.size() == 7u);
     CHECK(p.text_labels->locate.front().name == "exists");
     CHECK(p.text_labels->locate.back().name == "get_words");
+    CHECK(p.text_messages.has_value());
+    CHECK(p.text_messages->new_array == 0u);
+    CHECK(p.text_messages->locate.size() == 16u);
+    CHECK(p.text_messages->locate.front().name == "array_of");
+    CHECK(p.text_messages->locate.back().name == "tables");
+    CHECK(p.outfit_collections.has_value());
+    CHECK(p.outfit_collections->request == 0u);
+    CHECK(p.outfit_collections->locate.size() == 1u);
+    CHECK(p.outfit_collections->locate.front().name == "request");
+    CHECK(p.model_outfits.has_value());
+    CHECK(p.model_outfits->outfits == 0u && p.model_outfits->request == 0u);
+    CHECK(p.model_outfits->locate.size() == 5u);
+    CHECK(p.model_outfits->locate.front().name == "from_model");
+    CHECK(p.model_outfits->locate.back().name == "request");
+    CHECK(p.outfit_items.has_value());
+    CHECK(p.outfit_items->lock == 0u && p.outfit_items->record == 0u);
+    CHECK(p.outfit_items->locate.size() == 5u);
+    CHECK(p.outfit_items->locate.front().name == "request");
+    CHECK(p.outfit_items->locate.back().name == "leave");
+    CHECK(p.vehicle_create.has_value());
+    CHECK(p.vehicle_create->submit == 0u);
+    CHECK(p.vehicle_create->locate.size() == 1u);
+    CHECK(p.vehicle_create->locate.front().name == "submit");
+    CHECK(p.timecycle_vars.has_value());
+    CHECK(p.timecycle_vars->update == 0u);
+    CHECK(p.timecycle_vars->update_move_len == 6u);
+    CHECK(p.timecycle_vars->locate.size() == 7u);
+    CHECK(p.timecycle_vars->locate.front().name == "update");
+    CHECK(p.timecycle_vars->locate.back().name == "name_count");
+    CHECK(p.game_watchdog.has_value());
+    CHECK(p.game_watchdog->quit_flag == 0u);
+    CHECK(p.game_watchdog->locate.size() == 2u);
+    CHECK(p.game_watchdog->locate.front().name == "quit_check");
+    CHECK(p.game_watchdog->locate.back().name == "quit_flag");
+    CHECK(p.game_watchdog->locate.back().from == "quit_check");
+    CHECK(p.game_watchdog->locate.back().rel32 == 2u);
     CHECK(p.native_watch.empty());
 
     const auto missing = load_profile_file(path.parent_path() / "does-not-exist-profile.json");
@@ -478,6 +523,135 @@ bool test_parse_full_optional_fields()
     CHECK(with_labels(R"({"locate": []})").error == ProfileError::invalid_field);
     CHECK(with_labels(R"([1])").error == ProfileError::invalid_field);
 
+    // hooks.text_messages: code patterns only, a step for each of the twelve
+    // address fields.
+    CHECK(!empty_hooks.profile.text_messages.has_value());
+    const auto with_messages = [](std::string_view messages_json) {
+        std::string json = R"json({
+            "schema": "vise.profile.v1",
+            "build": "2.0.0.5",
+            "executable": "game_test.exe",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "pe_image_size": 4096,
+            "coff_timestamp": "0x0000123a",
+            "validation": {"identity": "unverified", "integration": "not_verified"},
+            "host": {"adapter": null, "approved_runner_builds": []},
+            "capabilities": [],
+            "hooks": {"text_messages": )json";
+        json += messages_json;
+        json += "}}";
+        return parse_profile_json(json);
+    };
+    static constexpr const char* message_fields[] = {
+        "tables",     "array_type", "heap_base", "young_base", "card_table", "heaps",
+        "enter_heap", "leave_heap", "new_array", "lock_heap",  "unlock_heap", "new_object"};
+    const auto message_steps = [](std::string_view skip) {
+        std::string steps = R"({"name": "h", "scan": "56 57 53 48"})";
+        for (const char* field : message_fields) {
+            if (field != skip)
+                steps += std::string(R"(, {"name": ")") + field + R"(", "from": "h", "rel32": 1})";
+        }
+        return steps;
+    };
+    const auto located_messages = with_messages(R"({"locate": [)" + message_steps("") + "]}");
+    CHECK(located_messages.error == ProfileError::none);
+    CHECK(located_messages.profile.text_messages.has_value());
+    CHECK(located_messages.profile.text_messages->locate.size() == 13u);
+    CHECK(located_messages.profile.text_messages->new_array == 0u);
+    CHECK(!located_messages.profile.text_labels.has_value());
+    for (const char* field : message_fields) {
+        CHECK(with_messages(R"({"locate": [)" + message_steps(field) + "]}").error ==
+              ProfileError::missing_field);
+    }
+    CHECK(with_messages("{}").error == ProfileError::missing_field);
+    CHECK(with_messages(R"({"new_array": "0x10"})").error == ProfileError::unknown_field);
+    CHECK(with_messages(R"({"locate": [)" + message_steps("") + R"(], "code_checks": []})").error ==
+          ProfileError::unknown_field);
+    CHECK(with_messages(R"({"locate": []})").error == ProfileError::invalid_field);
+    CHECK(with_messages(R"([1])").error == ProfileError::invalid_field);
+
+    // hooks.game_watchdog: code patterns only, with a step named quit_flag.
+    CHECK(!empty_hooks.profile.game_watchdog.has_value());
+    const auto with_watchdog = [](std::string_view watchdog_json) {
+        std::string json = R"json({
+            "schema": "vise.profile.v1",
+            "build": "2.0.0.6",
+            "executable": "game_test.exe",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "pe_image_size": 4096,
+            "coff_timestamp": "0x0000123a",
+            "validation": {"identity": "unverified", "integration": "not_verified"},
+            "host": {"adapter": null, "approved_runner_builds": []},
+            "capabilities": [],
+            "hooks": {"game_watchdog": )json";
+        json += watchdog_json;
+        json += "}}";
+        return parse_profile_json(json);
+    };
+    const std::string watchdog_steps =
+        R"({"name": "check", "scan": "8A 05 ?? ?? ?? ?? A8 01"}, )"
+        R"({"name": "quit_flag", "from": "check", "rel32": 2})";
+    const auto located_watchdog = with_watchdog(R"({"locate": [)" + watchdog_steps + "]}");
+    CHECK(located_watchdog.error == ProfileError::none);
+    CHECK(located_watchdog.profile.game_watchdog.has_value());
+    CHECK(located_watchdog.profile.game_watchdog->locate.size() == 2u);
+    CHECK(located_watchdog.profile.game_watchdog->quit_flag == 0u);
+    CHECK(!located_watchdog.profile.text_messages.has_value());
+    CHECK(with_watchdog(R"({"locate": [{"name": "check", "scan": "8A 05 ?? ?? ?? ?? A8 01"}]})")
+              .error == ProfileError::missing_field);
+    CHECK(with_watchdog("{}").error == ProfileError::missing_field);
+    CHECK(with_watchdog(R"({"quit_flag": "0x10"})").error == ProfileError::unknown_field);
+    CHECK(with_watchdog(R"({"locate": [)" + watchdog_steps + R"(], "code_checks": []})").error ==
+          ProfileError::unknown_field);
+    CHECK(with_watchdog(R"({"locate": []})").error == ProfileError::invalid_field);
+    CHECK(with_watchdog(R"([1])").error == ProfileError::invalid_field);
+
+    // hooks.timecycle_vars: locate with update, frame, names and name_count,
+    // and update_move_len 5-16.
+    CHECK(!empty_hooks.profile.timecycle_vars.has_value());
+    const auto with_timecycle = [](std::string_view timecycle_json) {
+        std::string json = R"json({
+            "schema": "vise.profile.v1",
+            "build": "2.0.0.3",
+            "executable": "game_test.exe",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "pe_image_size": 4096,
+            "coff_timestamp": "0x0000123a",
+            "validation": {"identity": "unverified", "integration": "not_verified"},
+            "host": {"adapter": null, "approved_runner_builds": []},
+            "capabilities": [],
+            "hooks": {"timecycle_vars": )json";
+        json += timecycle_json;
+        json += "}}";
+        return parse_profile_json(json);
+    };
+    const std::string timecycle_steps =
+        R"({"name": "update", "scan": "41 57 41 56 41 54 56 57"},
+           {"name": "frame", "scan": "4C 8D 0D ?? ?? ?? ?? 90"},
+           {"name": "names", "from": "frame", "rel32": "0x3"},
+           {"name": "name_count", "from": "frame", "offset": "0x8"})";
+    const auto timecycle =
+        with_timecycle(R"({"update_move_len": 6, "locate": [)" + timecycle_steps + "]}");
+    CHECK(timecycle.error == ProfileError::none);
+    CHECK(timecycle.profile.timecycle_vars.has_value());
+    CHECK(timecycle.profile.timecycle_vars->update_move_len == 6u);
+    CHECK(timecycle.profile.timecycle_vars->locate.size() == 4u);
+    CHECK(with_timecycle(R"({"locate": [)" + timecycle_steps + "]}").error ==
+          ProfileError::missing_field);
+    CHECK(with_timecycle(R"({"update_move_len": 6})").error == ProfileError::missing_field);
+    CHECK(with_timecycle(R"({"update_move_len": 4, "locate": [)" + timecycle_steps + "]}").error ==
+          ProfileError::invalid_field);
+    CHECK(with_timecycle(R"({"update_move_len": 17, "locate": [)" + timecycle_steps + "]}").error ==
+          ProfileError::invalid_field);
+    CHECK(with_timecycle(R"({"update_move_len": "6", "locate": [)" + timecycle_steps + "]}")
+              .error == ProfileError::invalid_field);
+    CHECK(with_timecycle(R"({"update_move_len": 6, "x": 1, "locate": [)" + timecycle_steps + "]}")
+              .error == ProfileError::unknown_field);
+    CHECK(with_timecycle(
+              R"({"update_move_len": 6, "locate": [{"name": "update", "scan": "41 57 41 56 41 54"}]})")
+              .error == ProfileError::missing_field);
+    CHECK(with_timecycle(R"([1])").error == ProfileError::invalid_field);
+
     // hooks.native_watch: name, rva, 8-64 prologue bytes, move_len 5-16.
     CHECK(empty_hooks.profile.native_watch.empty());
     const auto with_watch = [](std::string_view watch_json) {
@@ -690,8 +864,9 @@ bool test_reject_invalid_profiles()
         "capabilities": []
     })json").error == ProfileError::invalid_field);
 
-    // Bad coff_timestamp (missing prefix, non-hex, uppercase prefix, 32-bit overflow).
-    for (std::string_view bad_ts : {"6AF783D4", "0X6AF783D4", "0x", "0xZZZZ", "0x100000000"}) {
+    // Bad coff_timestamp (missing prefix, non-hex, uppercase prefix, 32-bit overflow, overlong zero-padded).
+    for (std::string_view bad_ts : {"6AF783D4", "0X6AF783D4", "0x", "0xZZZZ", "0x100000000",
+                                    "0x000000001", "0x0000000000000001"}) {
         const std::string doc =
             "{\"schema\":\"vise.profile.v1\",\"build\":\"1.0.2.1\",\"executable\":\"game.exe\","
             "\"sha256\":\"e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993\","
@@ -973,6 +1148,159 @@ bool test_match_profile()
     return true;
 }
 
+bool test_hardening_regressions()
+{
+    static constexpr std::string_view kValidProfileJson = R"json({
+        "schema": "vise.profile.v1",
+        "build": "1.0.2.1",
+        "executable": "game.exe",
+        "sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+        "pe_image_size": 184995840,
+        "coff_timestamp": "0x6AF783D4",
+        "validation": {"identity": "local_file_verified", "integration": "not_verified"},
+        "host": {"adapter": null, "approved_runner_builds": []},
+        "capabilities": []
+    })json";
+
+    static constexpr std::string_view kSchemaJson = R"json({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "VISE Profile Schema",
+        "type": "object"
+    })json";
+
+    // 1. UTF-8 BOM tolerance for both profile JSON and JSON schema detection.
+    {
+        const std::string bom_profile = std::string("\xEF\xBB\xBF") + std::string(kValidProfileJson);
+        const auto parsed = parse_profile_json(bom_profile);
+        CHECK(parsed.error == ProfileError::none);
+        CHECK(parsed.profile.build == "1.0.2.1");
+        CHECK(parsed.profile.pe_image_size == 184995840u);
+
+        const std::string bom_schema = std::string("\xEF\xBB\xBF") + std::string(kSchemaJson);
+        CHECK(is_json_schema_document(bom_schema));
+    }
+
+    // 2. JSON value count limit protects against dense node amplification under the 1 MiB byte cap.
+    {
+        std::string huge_array;
+        huge_array.reserve(150000u);
+        huge_array.push_back('[');
+        for (std::size_t i = 0; i < 70000u; ++i) {
+            if (i > 0u)
+                huge_array.push_back(',');
+            huge_array.push_back('0');
+        }
+        huge_array.push_back(']');
+        const auto res = parse_profile_json(huge_array);
+        CHECK(res.error == ProfileError::json_syntax);
+        CHECK(res.message.find("limit") != std::string::npos);
+    }
+
+    // 3. Large object duplicate-key detection runs quickly via hash set.
+    {
+        std::string large_obj = "{";
+        large_obj.reserve(32768u);
+        for (std::size_t i = 0; i < 2000u; ++i) {
+            if (i > 0u)
+                large_obj.push_back(',');
+            large_obj += "\"k" + std::to_string(i) + "\":1";
+        }
+        large_obj += ",\"k1000\":2}";
+        const auto res = parse_profile_json(large_obj);
+        CHECK(res.error == ProfileError::json_syntax);
+        CHECK(res.message.find("duplicate") != std::string::npos);
+    }
+
+    // 4. Reject zero SizeOfImage in inspect_pe_header.
+    {
+        const auto zero_img = make_synthetic_pe(0x8664u, 0x020Bu, 0x6AF783D4u, 0u);
+        CHECK(!inspect_pe_header(zero_img).has_value());
+    }
+
+    // 5. File & directory loader hardening: BOM files, oversized files, symlinks, and POSIX FIFOs.
+    {
+        struct ScopedTempDir {
+            std::filesystem::path dir;
+            ~ScopedTempDir() noexcept
+            {
+                if (!dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            }
+        };
+
+        std::error_code ec;
+        const auto base = std::filesystem::temp_directory_path(ec);
+        CHECK(!ec);
+        const auto stamp =
+            static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+        ScopedTempDir tmp{};
+        for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+            const auto candidate =
+                base / ("vise-profile-harden-" + std::to_string(stamp) + "-" + std::to_string(attempt));
+            std::error_code mkdir_ec;
+            if (std::filesystem::create_directory(candidate, mkdir_ec) && !mkdir_ec) {
+                tmp.dir = candidate;
+                break;
+            }
+        }
+        CHECK(!tmp.dir.empty());
+
+        const auto bom_profile_path = tmp.dir / "1.0.2.1.json";
+        {
+            std::ofstream out(bom_profile_path, std::ios::binary);
+            CHECK(out.is_open());
+            out << "\xEF\xBB\xBF" << kValidProfileJson;
+        }
+
+        const auto bom_schema_path = tmp.dir / "custom_schema.json";
+        {
+            std::ofstream out(bom_schema_path, std::ios::binary);
+            CHECK(out.is_open());
+            out << "\xEF\xBB\xBF" << kSchemaJson;
+        }
+
+        // Oversized file (> 1 MiB) fails cleanly with io_error.
+        const auto oversized_path = tmp.dir / "oversized.txt";
+        {
+            std::ofstream out(oversized_path, std::ios::binary);
+            CHECK(out.is_open());
+            const std::string chunk(4096u, ' ');
+            for (std::size_t i = 0; i < 257u; ++i)
+                out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        }
+        const auto oversized_res = load_profile_file(oversized_path);
+        CHECK(oversized_res.error == ProfileError::io_error);
+
+        // Symlink to a valid profile must be rejected by load_profile_file and skipped by directory loader.
+        const auto symlink_path = tmp.dir / "alias.json";
+        std::error_code sym_ec;
+        std::filesystem::create_symlink(bom_profile_path, symlink_path, sym_ec);
+        if (!sym_ec) {
+            const auto sym_res = load_profile_file(symlink_path);
+            CHECK(sym_res.error == ProfileError::io_error);
+        }
+
+#if !defined(_WIN32)
+        // POSIX named pipe (FIFO) must fail immediately without blocking.
+        const auto fifo_path = tmp.dir / "hang.json";
+        CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+        const auto fifo_res = load_profile_file(fifo_path);
+        CHECK(fifo_res.error == ProfileError::io_error);
+#endif
+
+        const auto dir_res = load_profiles_from_directory(tmp.dir);
+        CHECK(dir_res.directory_available);
+        CHECK(dir_res.profiles.size() == 1u);
+        CHECK(dir_res.profiles[0].profile.build == "1.0.2.1");
+        CHECK(dir_res.skipped_schema_paths.size() == 1u);
+        CHECK(dir_res.failures.empty());
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -986,6 +1314,8 @@ int main()
     if (!test_inspect_pe_header())
         return 1;
     if (!test_match_profile())
+        return 1;
+    if (!test_hardening_regressions())
         return 1;
 
     std::puts("VISE profile tests passed");

@@ -14,7 +14,7 @@ The public C declaration lives in [vise_startup_vfs.h](../sdk/include/vise_start
 | VISE_VFS_ACTIVE | Provider active |
 | VISE_VFS_UNAVAILABLE | Startup installation unavailable |
 
-This optional interface and the host dispatcher have different responsibilities. A successful notification does not prove installation, model registration or gameplay. See [integration](ARCHITECTURE.md) and [profile preparation](BUILD.md).
+This optional interface and the host dispatcher have different responsibilities. A successful notification does not prove installation, model registration or gameplay. See [integration](FORGE_ARCHITECTURE.md) and [profile preparation](BUILD.md).
 
 ## Read-only capability probe
 
