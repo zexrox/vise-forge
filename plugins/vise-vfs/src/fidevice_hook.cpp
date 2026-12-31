@@ -264,7 +264,8 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
                 const bool ready = action == PatchTargetAction::Materialize
                     ? materialize_target(index, patches, original, filename)
                     : action != PatchTargetAction::ForceStock && index->has_active_overrides();
-                if (ready && index->has_override(filename, true)) {
+                const auto check = read_only ? VfsIndex::Check::readable : VfsIndex::Check::indexed;
+                if (ready && index->has_override(filename, true, check)) {
                     return g_hook.loose_device.as_device();
                 }
             }

@@ -10,7 +10,7 @@ scripts and `vise.ini`) works as in a normal VISE install.
 ## Install
 
 1. Extract the whole `VISE-Kelvaroq-<version>-windows-x64.zip` folder to a
-   permanent place, for example `C:\Vidya\Kelvaroq\vise-kelvaroq\`.
+   permanent place, for example `Example\Kelvaroq\vise-kelvaroq\`.
    Keep every file together: the hook looks for `vise_core.dll`, `vise.ini`,
    `profiles/`, `plugins/`, `scripts/` and `mods/` beside itself.
    Do **not** copy these files into the game's folder.

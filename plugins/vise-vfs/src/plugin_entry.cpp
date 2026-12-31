@@ -47,6 +47,7 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+#  include "vehicle_catalogue.hpp"
 #  include "native_probe_1021.hpp"
 #  include <fstream>
 #endif
@@ -253,6 +254,7 @@ struct VfsRuntime {
     std::filesystem::path stream_dir;
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
+    vise_vfs::VehicleCatalogue catalogue{};
     vise_vfs::XmlPatchStore patch_store{};
     vise_vfs::FiDeviceHook hook{};
     MetaPathTracer meta_tracer{};
@@ -533,6 +535,11 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
 }
 
 void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats& st, const char* reason) {
+    if (st.scan_failed) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] " + std::string(reason) +
+                ": interrupted directory scan, discarded stream entries. Check access and rescan.");
+        return;
+    }
     const auto u8_root = rt.stream_dir.u8string();
     const std::string root_str(reinterpret_cast<const char*>(u8_root.data()), u8_root.size());
 
@@ -613,6 +620,11 @@ void log_stream_sync_summary(VfsRuntime& rt, const vise_vfs::StreamSyncSummary& 
 }
 
 void format_scan_summary(VfsRuntime& rt, const vise_vfs::ScanStats& st, const char* reason) {
+    if (st.scan_failed) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] " + std::string(reason) +
+                ": interrupted directory scan, discarded loose overrides. Check access and rescan.");
+        return;
+    }
     const auto u8_root = rt.mods_dir.u8string();
     const std::string root_str(reinterpret_cast<const char*>(u8_root.data()), u8_root.size());
 
@@ -1149,6 +1161,20 @@ void on_meta_path(const char* filename, void* user) noexcept {
     }
     try {
         rt->meta_tracer.observe(filename);
+#if defined(_WIN64)
+        // The title can open startup files before the first script tick flushes
+        // the optional path log. A lookup is not proof of a successful open.
+        if (filename && rt->catalogue.active()) {
+            std::string key;
+            if (vise_vfs::normalize_vfs_path(filename, key) &&
+                (key == vise_vfs::VehicleCatalogue::target ||
+                 key == vise_vfs::VehicleCatalogue::handling ||
+                 key == vise_vfs::VehicleCatalogue::compiled ||
+                 key == "common:/changesets/ccs_core_vehicle_nonrpf.meta")) {
+                log_hook_event(*rt, VISE_LOG_INFO, "[vise-vfs] vehicle startup lookup " + key);
+            }
+        }
+#endif
     } catch (...) {
     }
 }
@@ -1289,7 +1315,7 @@ bool try_install_stream_hook(VfsRuntime& rt, bool is_init, uint64_t retry_tick) 
     }
     std::string detail;
     const auto res = rt.stream_hook.install(
-        title_base(rt), &rt.stream_index, &on_stream_event, &rt, &detail);
+        title_base(rt), &rt.stream_index, &on_stream_event, &rt, &detail, rt.catalogue.stream_path());
     if (res == vise_vfs::StreamHookInstallResult::Installed) {
         rt.stream_sync_needed.store(true, std::memory_order_release);
         rt.menu_stats_dirty.store(true, std::memory_order_release);
@@ -1475,6 +1501,8 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         }
         const auto st = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
+        if (!rt->catalogue.bind(rt->index))
+            log_msg(rt->host, VISE_LOG_ERROR, "[vise-vfs] cannot restore the verified vehicle catalogue");
         format_scan_summary(*rt, st, "hot-rescan");
         scan_xml_patches(*rt);
         register_preset_menu_toggles(*rt);
@@ -1574,6 +1602,8 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
 
 } // namespace
 
+extern "C" VISE_PLUGIN_EXPORT int VISE_CALL ViseForgeStreamCatalogue1() { return 1; }
+
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     std::unique_ptr<VfsRuntime> rt;
     try {
@@ -1604,6 +1634,13 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->config = vise_vfs::load_config_file(rt->plugin_dir / "vise-vfs.ini", &found_cfg);
         }
 
+        // The QA launcher may opt into the existing virtual path trace
+        // without changing the exact, verified player configuration.
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0) > 1 &&
+            GetEnvironmentVariableW(L"VISE_FORGE_TRACE_METADATA", nullptr, 0) > 1) {
+            rt->config.log_meta_paths = true;
+        }
+
         const std::filesystem::path mods_rel = utf8_to_path(rt->config.mods_dir);
         rt->mods_dir = mods_rel.is_absolute() ? mods_rel : (rt->base_dir / mods_rel);
 
@@ -1623,6 +1660,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         const auto scan_stats = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides);
+        if (!rt->catalogue.initialize(rt->index)) {
+            log_msg(rt->host, VISE_LOG_ERROR, "[vise-vfs] rejected private vehicle catalogue");
+            return VISE_ERR_INTERNAL;
+        }
+        if (rt->catalogue.active())
+            log_msg(rt->host, VISE_LOG_INFO, "[vise-vfs] verified private vehicle catalogue stream ready");
         format_scan_summary(*rt, scan_stats, "initial scan");
         scan_xml_patches(*rt);
 
@@ -1717,11 +1760,9 @@ extern "C" VISE_PLUGIN_EXPORT vise_vfs_startup_result VISE_CALL
 vise_vfs_on_filesystem_ready_v1(void) {
     try {
         std::lock_guard lifetime(lifecycle_mutex);
-        if (g_rt == nullptr) {
-            return VISE_VFS_NO_RUNTIME;
-        }
+        if (!g_rt) return VISE_VFS_NO_RUNTIME;
         if (!g_rt->index.has_active_overrides()) {
-            return VISE_VFS_NO_OVERRIDES;
+            return g_rt->index.stats().scan_failed ? VISE_VFS_UNAVAILABLE : VISE_VFS_NO_OVERRIDES;
         }
         try_install_hook(*g_rt, false);
         return g_rt->hook.installed() ? VISE_VFS_ACTIVE : VISE_VFS_UNAVAILABLE;

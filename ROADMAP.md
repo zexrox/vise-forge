@@ -1,5 +1,15 @@
 # Roadmap
 
+## Runtime progress · forge.19
+
+| Area | Implemented | Evidence still needed |
+| --- | --- | --- |
+| Startup | Direct inventory, VFS catalogue binding, stock fallback | More native pairings and interrupted-session teardown |
+| Spawning | Task result, area selection, guarded older lookup | Repeated stock spawn traces and ownership after exit |
+| Presentation | Scoped lamp scan, per-profile settings, optional synthesis | Frame times, glass damage and audio across donors |
+
+The earlier milestones below refer to their specific builds.
+
 Vise Forge owns the host adapter, startup lifecycle and in-game add-on management. Vehicle Forge owns Studio, the compiler and package preparation. Coordinate changes to the session index, runtime and runner contracts in both projects. [Vehicle Forge roadmap](https://github.com/zexrox/vehicle-forge/blob/main/ROADMAP.md) · [Contributor guide](CONTRIBUTING.md)
 
 [Open issues](https://github.com/zexrox/vise-forge/issues) · [Open P0 issues](https://github.com/zexrox/vise-forge/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22priority%3A%20P0%22)

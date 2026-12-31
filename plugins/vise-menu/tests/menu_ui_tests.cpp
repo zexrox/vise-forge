@@ -7,6 +7,8 @@
 #include "../src/menu_banner.hpp"
 #include "../src/menu_ui.hpp"
 #include "../src/natives.hpp"
+#include "../src/inspection_pose.hpp"
+#include "../src/corona_scan.hpp"
 #include "../src/object_ped_catalog.hpp"
 #include "../src/plugin_menu_registry.hpp"
 #include "../src/saved_locations.hpp"
@@ -30,6 +32,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <string>
 #include <thread>
@@ -5056,6 +5059,223 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
             trainer.on_script_tick(0.016);
         }
 
+        // Two successive owners can share the first half of a handle.
+        // Operator choices must stay with their complete vehicle identity.
+        {
+            const vise::NativeHandle first = mock.veh;
+            const vise::NativeHandle second{first.lo, first.hi + 1};
+            const auto checked = [&](const char* title) {
+                const auto current = trainer.build_page("veh_extras");
+                const auto* row = find_row(current, title);
+                CHECK(row != nullptr);
+                return row && row->bool_val;
+            };
+            const auto* left = find_row(extras, "Light Group: Left Indicator");
+            const auto* daytime = find_row(extras, "Light Group: DRL / Parking");
+            const auto* release = find_row(extras, "Release All Light Overrides");
+            const auto* beam = find_row(extras, "High Beams / Fullbeam");
+            const auto* regular = find_row(extras, "Headlights Mode");
+            const auto vehicle_menu = trainer.build_page("vehicle");
+            const auto* shortcut = find_row(vehicle_menu, "Headlights");
+            CHECK(left && daytime && release && beam && regular && shortcut);
+            if (left && daytime && release && beam && regular && shortcut) {
+                // A request made on foot never acquires the next car's controls.
+                mock.in_vehicle = false;
+                trainer.on_script_tick(0.016);
+                for (const char* title : {"High Beams / Fullbeam", "Left Turn Signal",
+                                          "Right Turn Signal", "Light Group: DRL / Parking"}) {
+                    const auto* row = find_row(extras, title);
+                    CHECK(row && row->on_toggle);
+                    if (row && row->on_toggle) row->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    CHECK(!checked(title));
+                }
+                mock.in_vehicle = true;
+                trainer.on_script_tick(0.016);
+                CHECK(!checked("Light Group: DRL / Parking"));
+                const auto main_switch = [&](int expected) {
+                    const auto page = trainer.build_page("veh_extras");
+                    const auto* mode = find_row(page, "Headlights Mode");
+                    CHECK(mode && mode->choice_index == expected);
+                };
+                constexpr auto main_group = scarlett::kLightGroupHeadlights;
+                constexpr auto beam_group = scarlett::kLightGroupFullbeam;
+                constexpr auto drl_group = scarlett::kLightGroupAuxDrl;
+                constexpr auto hold = natives::hash::SET_LIGHTS_STATE;
+                constexpr auto give_back = natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE;
+                const auto check_held = [&](bool low, bool high) {
+                    CHECK(count_group(hold, main_group, low) == 1);
+                    CHECK(count_group(hold, beam_group, high) == 1);
+                    CHECK(count_group(hold, main_group, !low) == 0);
+                    CHECK(count_group(hold, beam_group, !high) == 0);
+                    CHECK(count_group(hold, drl_group, 0) + count_group(hold, drl_group, 1) == 0);
+                    CHECK(!find_last(give_back));
+                    CHECK(checked("Light Group: Headlights") == low);
+                    CHECK(checked("Light Group: High Beams") == high);
+                };
+                for (const auto* row : {regular, shortcut}) {
+                    // High beams require the same main switch as a high-beam preset.
+                    mock.calls.clear();
+                    row->on_choice(0);
+                    trainer.on_script_tick(0.016);
+                    main_switch(0);
+                    check_held(false, false);
+                    mock.calls.clear();
+                    beam->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    const auto* on = find_last(natives::hash::SET_VEHICLE_LIGHTS);
+                    const auto* high = find_last(natives::hash::SET_VEHICLE_FULLBEAM);
+                    CHECK(on && high && on < high && on->args[2] == 2u && high->args[2] == 1u);
+                    main_switch(1);
+                    check_held(true, true);
+                    CHECK(checked("High Beams / Fullbeam"));
+
+                    // Dipping the beams leaves the main switch alone. An explicit
+                    // Off remains Off even if the UI sends a delayed beam release.
+                    mock.calls.clear();
+                    beam->on_toggle(false);
+                    trainer.on_script_tick(0.016);
+                    main_switch(1);
+                    check_held(true, false);
+                    CHECK(!checked("High Beams / Fullbeam"));
+                    CHECK(!find_last(natives::hash::SET_VEHICLE_LIGHTS));
+                    const auto* dipped = find_last(natives::hash::SET_VEHICLE_FULLBEAM);
+                    CHECK(dipped && dipped->args[2] == 0u);
+                    beam->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    row->on_choice(0);
+                    trainer.on_script_tick(0.016);
+                    mock.calls.clear();
+                    beam->on_toggle(false);
+                    trainer.on_script_tick(0.016);
+                    main_switch(0);
+                    CHECK(!checked("High Beams / Fullbeam"));
+                    CHECK(!find_last(natives::hash::SET_VEHICLE_LIGHTS));
+
+                    beam->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    CHECK(checked("High Beams / Fullbeam"));
+                    row->on_choice(1);
+                    trainer.on_script_tick(0.016);
+                    CHECK(!checked("High Beams / Fullbeam"));
+                }
+                // Off and low are held overrides. Only an explicit return to Auto
+                // hands them back. Neither command owns the separate DRL group.
+                const auto* low_group = find_row(extras, "Light Group: Headlights");
+                const auto* high_group = find_row(extras, "Light Group: High Beams");
+                const auto* automatic = find_row(extras, "Automatic Headlights");
+                const auto* quick_auto = find_row(vehicle_menu, "Automatic Headlights");
+                CHECK(low_group && high_group && automatic && quick_auto);
+                if (low_group && high_group && automatic && quick_auto) {
+                    daytime->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    mock.calls.clear();
+                    low_group->on_toggle(false);
+                    trainer.on_script_tick(0.016);
+                    check_held(false, false);
+                    main_switch(0);
+                    mock.calls.clear();
+                    quick_auto->on_activate();
+                    trainer.on_script_tick(0.016);
+                    CHECK(count_group(give_back, main_group, 0) == 1);
+                    CHECK(count_group(give_back, beam_group, 0) == 1);
+                    CHECK(count_group(give_back, drl_group, 0) == 0);
+                    CHECK(!find_last(hold));
+                    CHECK(checked("Light Group: DRL / Parking"));
+                    mock.calls.clear();
+                    automatic->on_activate();
+                    trainer.on_script_tick(0.016);
+                    CHECK(!find_last(give_back) && !find_last(hold));
+
+                    mock.calls.clear();
+                    high_group->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    check_held(true, true);
+                    CHECK(checked("High Beams / Fullbeam"));
+                    mock.calls.clear();
+                    high_group->on_toggle(false);
+                    trainer.on_script_tick(0.016);
+                    check_held(true, false);
+                    CHECK(!checked("High Beams / Fullbeam"));
+                    mock.calls.clear();
+                    for (int i = 0; i < 180; ++i) trainer.on_script_tick(1.0 / 60.0);
+                    CHECK(!find_last(give_back) && !find_last(hold));
+                    CHECK(!find_last(natives::hash::SET_VEHICLE_FULLBEAM));
+                    CHECK(!find_last(natives::hash::SET_VEHICLE_LIGHTS));
+
+                    automatic->on_activate();
+                    trainer.on_script_tick(0.016);
+                    CHECK(count_group(give_back, main_group, 0) == 1);
+                    CHECK(count_group(give_back, beam_group, 0) == 1);
+                    CHECK(!find_last(hold));
+                    CHECK(!checked("Light Group: Headlights"));
+                    CHECK(checked("Light Group: DRL / Parking"));
+                    auto page = trainer.build_page("veh_extras");
+                    assign_menu_row_ids(page, "veh_extras");
+                    const auto* state = find_row(page, "Automatic Headlights");
+                    CHECK(state && state->right_text == "Auto" && state->id == "veh_extras/automatic_headlights");
+                    daytime->on_toggle(false);
+                    trainer.on_script_tick(0.016);
+                }
+                left->on_toggle(true);
+                beam->on_toggle(true);
+                trainer.on_script_tick(0.016);
+                mock.veh = second;
+                trainer.on_script_tick(0.016);
+                CHECK(!checked("Light Group: Left Indicator"));
+                CHECK(!checked("High Beams / Fullbeam"));
+                daytime->on_toggle(true);
+                hazard_row->on_toggle(true);
+                trainer.on_script_tick(0.016);
+                mock.calls.clear();
+                const auto* signal_l = find_row(extras, "Left Turn Signal");
+                const auto* signal_r = find_row(extras, "Right Turn Signal");
+                CHECK(signal_l && signal_r);
+                if (signal_l && signal_r) {
+                    signal_l->on_toggle(true);
+                    signal_r->on_toggle(true);
+                    trainer.on_script_tick(0.016);
+                    signal_r->on_toggle(false);
+                    trainer.on_script_tick(0.016);
+                    CHECK(checked("Left Turn Signal"));
+                    CHECK(!checked("Right Turn Signal"));
+                    CHECK(count_signal(0u, 0u) == 0);
+                    CHECK(count_signal(1u, 0u) == 0);
+                }
+                mock.calls.clear();
+                hazard_row->on_toggle(false);
+                trainer.on_script_tick(0.016);
+                CHECK(count_signal(1u, 1u) == 1);
+                CHECK(count_signal(0u, 0u) == 1);
+                if (signal_l) signal_l->on_toggle(false);
+                trainer.on_script_tick(0.016);
+                CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kLeftGroup, 0u) == 1);
+                CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kRightGroup, 0u) == 1);
+                mock.veh = first;
+                trainer.on_script_tick(0.016);
+                CHECK(checked("Light Group: Left Indicator"));
+                CHECK(checked("High Beams / Fullbeam"));
+                CHECK(!checked("Light Group: DRL / Parking"));
+                regular->on_choice(1);
+                trainer.on_script_tick(0.016);
+                mock.veh = second;
+                trainer.on_script_tick(0.016);
+                mock.calls.clear();
+                release->on_activate();
+                trainer.on_script_tick(0.016);
+                CHECK(!checked("Light Group: DRL / Parking"));
+                CHECK(count_group(give_back, main_group, 0) == 0);
+                CHECK(count_group(give_back, beam_group, 0) == 0);
+                mock.veh = first;
+                CHECK(count_group(give_back, main_group, 0) == 1);
+                CHECK(count_group(give_back, beam_group, 0) == 1);
+                CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kLeftGroup, 0u) == 1);
+                CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kRightGroup, 0u) == 0);
+                trainer.on_script_tick(0.016);
+                CHECK(!checked("Light Group: Left Indicator"));
+            }
+        }
+
         // Release All Light Overrides also switches the hazards off, so the indicator groups
         // are not re-held behind the "Released" message.
         {
@@ -5157,6 +5377,12 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
                   c_rp->args[0] == mock.veh.lo && c_rp->args[1] == mock.veh.hi);
         }
 
+        // An explicitly dark headlight pair is still owned and must be released.
+        lg_head->on_toggle(true);
+        trainer.on_script_tick(0.016);
+        lg_head->on_toggle(false);
+        trainer.on_script_tick(0.016);
+
         // (c) shutdown_restore() cleanly disables active Hazard Lights & Brake Light override!
         //     A Left Turn Signal set in the same car is handed back too, not re-lit.
         find_row(extras, "Left Turn Signal")->on_toggle(true);
@@ -5171,6 +5397,11 @@ void test_paints_rpm_hazards_light_groups_and_plates() {
             CHECK(count_signal(1u, 0u) == 1 && count_signal(0u, 0u) == 1);
             CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kLeftGroup, 0u) == 1);
             CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, kRightGroup, 0u) == 1);
+
+            CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, scarlett::kLightGroupHeadlights, 0u) == 1);
+            CHECK(count_group(natives::hash::SET_LIGHTS_TO_CONTROL_INPUT_STATE, scarlett::kLightGroupFullbeam, 0u) == 1);
+            CHECK(count_group(natives::hash::SET_LIGHTS_STATE, scarlett::kLightGroupHeadlights, 0u) == 0);
+            CHECK(count_group(natives::hash::SET_LIGHTS_STATE, scarlett::kLightGroupFullbeam, 0u) == 0);
 
             const auto* c_brk_off = find_last(natives::hash::SET_LIGHTS_STATE);
             CHECK(c_brk_off != nullptr && c_brk_off->arg_count == 6u &&
@@ -9117,6 +9348,33 @@ struct TrainerTestAccess {
         pending.timing.next_poll = 0.0;
         pending.model_name = "tempesta";
         pending.display_name = "Tempesta";
+    }
+
+    static void seed_import_route(Trainer& trainer, vise::NativeHandle owner, vise::NativeHandle vehicle,
+                                  uint64_t model, std::optional<bool> seat) {
+        seed_spawn_result(trainer, owner, vehicle);
+        auto& pending = trainer.pending_spawn_;
+        pending.model_hash = model;
+        pending.model_name = "route_probe";
+        pending.display_name = "Route Probe";
+        pending.addon_seat = seat;
+        if (!vehicle.valid()) pending.phase = Trainer::SpawnPhase::WaitingModel;
+        trainer.vehicle_.spawn_inside = false;
+        trainer.vehicle_.delete_previous_spawn = false;
+        trainer.vehicle_.remove_trackers_on_spawn = false;
+    }
+
+    static bool admit_lights(Trainer& trainer, vise::NativeHandle vehicle,
+                             std::optional<uint64_t> model = std::nullopt) {
+        return trainer.admit_addon_lights(vehicle, model).model != 0;
+    }
+
+    static bool light_retry(Trainer& trainer, vise::NativeHandle vehicle) {
+        return trainer.admit_addon_lights(vehicle).retry;
+    }
+
+    static vise::NativeHandle last_explicit_addon(const Trainer& trainer) {
+        return trainer.addon_.handle;
     }
 
     static void seed_morphed_state(Trainer& trainer,
@@ -15195,7 +15453,102 @@ void test_menu_audit_fixes() {
     }
 }
 
-void test_vehicle_handling_and_spawn_options() {
+void test_joint_sample() {
+    using namespace vise_menu::inspection;
+    struct JointReader {
+        enum class Mode { exact, live, error, short_read, large, nonfinite, different_frame, no_joint, no_api };
+        Mode mode = Mode::exact;
+        int frames = 0;
+        int seen = 0;
+        static vise_status_t VISE_CALL caps(void* ctx, vise_str_view_t name, int32_t* out) {
+            *out = std::string_view(name.data, name.len) == "natives" &&
+                   static_cast<JointReader*>(ctx)->mode != Mode::no_api;
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL invoke(void* ctx, uint64_t op, vise_native_ctx_v1* nc) {
+            using namespace vise::natives::ENTITY;
+            auto& m = *static_cast<JointReader*>(ctx);
+            nc->return_count = m.mode == Mode::live ? VISE_NATIVE_MAX_RETURNS : 1u;
+            if (op == vise::natives::MISC::GET_FRAME_COUNT) {
+                CHECK(nc->arg_count == 0);
+                ++m.frames;
+                nc->returns[0] = m.mode == Mode::different_frame && m.frames > 1 ? 322u : 321u;
+                return VISE_OK;
+            }
+            CHECK(nc->args[0] == 101 && nc->args[1] == 87);
+            if (op == GET_ENTITY_BONE_INDEX_BY_NAME) {
+                CHECK(nc->arg_count == 3);
+                const auto key = nc->args[2];
+                int id = -1;
+                if (key == vise::game::joaat32("chassis")) id = 0;
+                if (key == vise::game::joaat32("window_lf")) id = 10;
+                if (key == vise::game::joaat32("indicator_lm") ||
+                    key == vise::game::joaat32("indicator_lm1")) id = 17;
+                nc->returns[0] = static_cast<uint32_t>(m.mode == Mode::no_joint ? -1 : id);
+                return VISE_OK;
+            }
+            const auto idx = nc->args[2];
+            CHECK(idx == 0 || idx == 10 || idx == 17);
+            const bool rot = op == _GET_WORLD_ROTATION_OF_ENTITY_BONE ||
+                             op == _GET_LAST_DRAWN_ROTATION_OF_ENTITY_BONE;
+            const bool draw = op == _GET_LAST_DRAWN_POSITION_OF_ENTITY_BONE ||
+                              op == _GET_LAST_DRAWN_ROTATION_OF_ENTITY_BONE;
+            CHECK(rot || op == GET_WORLD_POSITION_OF_ENTITY_BONE || op == _GET_LAST_DRAWN_POSITION_OF_ENTITY_BONE);
+            CHECK(nc->arg_count == (rot ? 5u : 3u));
+            if (rot) CHECK(nc->args[3] == 0 && nc->args[4] == 0);
+            ++m.seen;
+            vise::Vec3 v{rot ? -2.0f : 1.5f, draw ? -5.0f : 2.0f, 3.0f};
+            if (m.mode != Mode::live) nc->return_count = 2;
+            if (idx == 17 && rot && draw) {
+                if (m.mode == Mode::error) return VISE_ERR_UNAVAILABLE;
+                if (m.mode == Mode::nonfinite) v.z = std::numeric_limits<float>::infinity();
+                if (m.mode == Mode::short_read) nc->return_count = 1;
+                if (m.mode == Mode::large) nc->return_count = VISE_NATIVE_MAX_RETURNS + 1;
+            }
+            vise::NativeCall result{};
+            result.push_vec3(v);
+            nc->returns[0] = result.ctx.args[0];
+            nc->returns[1] = result.ctx.args[1];
+            return VISE_OK;
+        }
+    } reader;
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &reader;
+    host.query_capability = &JointReader::caps;
+    host.invoke_native = &JointReader::invoke;
+    using M = JointReader::Mode;
+    const auto& group = joint_groups.front();
+    std::vector<std::string> lines;
+    auto record = [&](uint32_t frame, const JointPose& pose) {
+        char line[512]{};
+        CHECK(format_pose(line, frame, group, pose));
+        lines.emplace_back(line);
+    };
+    CHECK(!sample_joints(vise::Host{&host}, {}, group, record));
+    CHECK(reader.frames == 0 && lines.empty());
+    for (auto mode : {M::exact, M::live, M::error, M::short_read, M::large,
+                      M::nonfinite, M::different_frame, M::no_joint, M::no_api}) {
+        reader = JointReader{mode};
+        lines.clear();
+        const bool ok = sample_joints(vise::Host{&host}, {101,87}, group, record);
+        if (mode == M::live || mode == M::exact) {
+            CHECK(ok && reader.frames == 2 && reader.seen == 12 && lines.size() == 3);
+            if (lines.size() == 3) {
+                CHECK(lines[1] == "[vise-menu] QA joint frame=321 group=lf name=window_lf index=10 "
+                                  "pos=1.500000,2.000000,3.000000 rot=-2.000000,2.000000,3.000000 "
+                                  "draw=1.500000,-5.000000,3.000000 angles=-2.000000,-5.000000,3.000000");
+                CHECK(lines[2].find("name=indicator_lm index=17") != std::string::npos);
+            }
+        } else {
+            CHECK(!ok && lines.empty());
+        }
+    }
+}
+
+void test_vehicle_handling_and_spawn_options(bool routes_only = false) {
     using namespace vise_menu;
 
     struct CallRec {
@@ -15253,6 +15606,8 @@ void test_vehicle_handling_and_spawn_options() {
                 ret_bool(st->active_veh.valid());
             } else if (hash == natives::hash::GET_VEHICLE_PED_IS_USING) {
                 ret_handle(st->active_veh);
+            } else if (hash == natives::hash::HAS_MODEL_LOADED) {
+                ret_bool(true);
             } else if (hash == natives::hash::DOES_ENTITY_EXIST) {
                 const vise::NativeHandle h{nc->args[0], nc->args[1]};
                 if (h.lo == st->ped.lo && h.hi == st->ped.hi) ret_bool(true);
@@ -15309,6 +15664,99 @@ void test_vehicle_handling_and_spawn_options() {
         }
         return nullptr;
     };
+
+    if (routes_only) {
+        // session_models() is immutable for a session. Run this fixture in its own process.
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / ("vise-lamp-routes-" + std::to_string(GetCurrentProcessId()));
+        if (!fs::create_directory(root)) {
+            CHECK(false);
+            return;
+        }
+        const auto dir = root / "VehicleForge";
+        const auto manifest = dir / "session/resources.tsv";
+        fs::create_directories(manifest.parent_path());
+        const std::string id = "route_probe";
+        const auto installed = natives::model_hash64(id);
+        const auto other = natives::model_hash64("unregistered_probe");
+        {
+            std::ofstream index(dir / "addons.tsv");
+            index << id << '\t' << std::hex << std::setfill('0') << std::setw(16) << installed
+                  << "\tRoute Probe\n";
+            std::ofstream resources(manifest);
+            resources << std::hex << std::setfill('0');
+            for (const auto& stem : {id, id + "_hi", id + "_mid"})
+                resources << stem << ".zft\t" << std::setw(16) << natives::model_hash64(stem) << '\n';
+            resources << id << "_vehicleinfostr.zmt\t" << std::setw(8)
+                      << natives::joaat32(id + "_vehicleinfostr") << '\n';
+            CHECK(index.flush() && resources.flush());
+        }
+        SetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", nullptr);
+        CHECK(SetEnvironmentVariableW(L"VISE_FORGE_SESSION_RESOURCES", manifest.c_str()));
+        CHECK(SetEnvironmentVariableW(L"VISE_FORGE_PROFILE_ROOT", root.c_str()));
+        Trainer trainer{};
+        trainer.set_favorites_file_path(root / "favorites.json");
+        trainer.set_settings_file_path(root / "settings.json");
+        trainer.attach_host(&host);
+        mock.model = installed;
+        mock.veh_b.lo = mock.veh_a.lo; // A reused low word must not alias an existing instance.
+        auto spawn = [&](vise::NativeHandle vehicle, uint64_t requested, std::optional<bool> seat) {
+            mock.calls.clear();
+            TrainerTestAccess::seed_import_route(trainer, mock.ped, vehicle, requested, seat);
+            trainer.on_script_tick(0.016);
+        };
+        auto model_checks = [&](vise::NativeHandle vehicle) {
+            return std::count_if(mock.calls.begin(), mock.calls.end(), [&](const CallRec& c) {
+                return c.hash == natives::hash::GET_ENTITY_MODEL && c.argc == 2 &&
+                       c.args[0] == vehicle.lo && c.args[1] == vehicle.hi;
+            });
+        };
+        spawn({}, installed, false);
+        CHECK(count_calls(natives::hash::GET_MODEL_DIMENSIONS) == 1);
+        spawn({}, installed, std::nullopt);
+        CHECK(count_calls(natives::hash::GET_MODEL_DIMENSIONS) == 1);
+        spawn(mock.veh_a, installed, false);
+        CHECK(model_checks(mock.veh_a) == 1);
+        CHECK(count_calls(natives::hash::TASK_WARP_PED_INTO_VEHICLE) == 0);
+        // History, name, clone, favorites and garage do not request an explicit add-on seat.
+        spawn(mock.veh_b, installed, std::nullopt);
+        CHECK(model_checks(mock.veh_b) == 1);
+        CHECK(model_checks(mock.veh_a) == 0);
+        CHECK(count_calls(natives::hash::TASK_WARP_PED_INTO_VEHICLE) == 0);
+        const auto last = TrainerTestAccess::last_explicit_addon(trainer);
+        CHECK(last.lo == mock.veh_a.lo && last.hi == mock.veh_a.hi);
+        mock.calls.clear();
+        for (int i = 0; i < 80; ++i) trainer.on_script_tick(0.016);
+        CHECK(model_checks(mock.veh_a) == 0 && model_checks(mock.veh_b) == 0);
+        CHECK(TrainerTestAccess::admit_lights(trainer, mock.veh_a));
+        CHECK(TrainerTestAccess::admit_lights(trainer, mock.veh_b, installed));
+        CHECK(!TrainerTestAccess::admit_lights(trainer, mock.veh_b, other));
+        CHECK(!TrainerTestAccess::admit_lights(trainer, {}, installed));
+        mock.veh_b_exists = false;
+        CHECK(!TrainerTestAccess::admit_lights(trainer, mock.veh_b, installed));
+        mock.veh_b_exists = true;
+        mock.model = other;
+        CHECK(!TrainerTestAccess::admit_lights(trainer, mock.veh_b, installed));
+        CHECK(!TrainerTestAccess::admit_lights(trainer, mock.veh_b));
+        CHECK(!TrainerTestAccess::light_retry(trainer, mock.veh_b)); // stock is terminal
+        mock.model = 0;
+        trainer.on_script_tick(0.016);
+        CHECK(TrainerTestAccess::light_retry(trainer, mock.veh_b)); // no model yet
+        mock.model = installed;
+        trainer.on_script_tick(0.016);
+        CHECK(TrainerTestAccess::light_retry(trainer, mock.veh_b)); // no live pool offline
+        CHECK(!TrainerTestAccess::light_retry(trainer, {}));
+        mock.model = other;
+        spawn(mock.veh_b, other, std::nullopt);
+        CHECK(model_checks(mock.veh_b) == 0);
+        mock.model = installed;
+        spawn(mock.veh_a, installed, true);
+        CHECK(count_calls(natives::hash::TASK_WARP_PED_INTO_VEHICLE) == 1);
+        CHECK(model_checks(mock.veh_a) == 1);
+        trainer.detach_host();
+        fs::remove_all(root);
+        return;
+    }
 
     const auto wave4_tmp = std::filesystem::temp_directory_path();
     const auto wave4_favs = wave4_tmp / L"vise_menu_wave4_favs.json";
@@ -16429,6 +16877,10 @@ void test_world_chaos_menu() {
 int run_hover_preview_tests();
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--addon-light-routes") {
+        test_vehicle_handling_and_spawn_options(true);
+        return g_failures ? 1 : 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--benchmark-addons")
         return vise_menu::tests::benchmark_addons(argv[2]);
     // No PE at this address. The runtime must use Core's patched image directly.
@@ -16495,6 +16947,7 @@ int main(int argc, char** argv) {
     test_toggle_keys_do_not_collide();
     test_menu_layout_scales_with_ui_scale_and_resolution();
     test_handling_submenu_and_i18n_ui_rendering();
+    test_joint_sample();
     test_vehicle_handling_and_spawn_options();
     test_story_flow_page_gate_and_pass();
     test_playstation_hints_and_controller_diagnostics();

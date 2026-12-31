@@ -2,7 +2,7 @@
 
 `game_scarlett_master.exe`, build `1.0.2.1`. RVAs are title-image RVAs (8 hex digits). Machine-readable summary: [psin-vfs-path-mapping-1.0.2.1.json](psin-vfs-path-mapping-1.0.2.1.json).
 
-The external offset map is `D:\Temp\gta6-decoded-xmls\vfs_path_map.json`. It is scratch. It is not part of this tree.
+The external offset map is `decoded-xmls\vfs_path_map.json`. It is scratch. It is not part of this tree.
 
 ## Tune path builder
 

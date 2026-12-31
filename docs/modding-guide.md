@@ -675,7 +675,7 @@ Stop background work and unregister external callbacks from `vise_plugin_shutdow
 Start with [`vise-manage doctor`](installer-cli.md) to check binaries, `vise.ini`, profiles, PE64/ELF64 `vise_plugin_init` exports, script caps, and `vise.log` warnings/errors in one pass:
 
 ```powershell
-.\scripts\vise-manage.ps1 doctor --target "F:\gta6\ReVIctory"
+.\scripts\vise-manage.ps1 doctor --target "Runner\ReVIctory"
 ```
 
 ### Cross-Platform Plugin Fault Isolation & Crash Telemetry

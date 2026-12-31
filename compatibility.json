@@ -1,13 +1,24 @@
 {
   "product": "Vise Forge",
-  "version": "0.1.0-dev.1",
-  "companion": "0.1.0-dev.1",
-  "startupAbi": 1,
+  "version": "0.9.10-forge.19",
+  "companion": "0.1.0-alpha.1",
+  "startupAbi": 0,
   "localPackageSchema": 1,
   "handlingRevision": 2,
   "gameBuild": "1.0.2.1",
   "platform": "windows-x64",
-  "runnerFamilies": ["LARP City", "Vodka 0.7.2"],
-  "nativeAcceptance": "pending",
-  "distribution": "withheld"
+  "runnerFamilies": [
+    "VODKA",
+    "LARP More Better",
+    "Darner",
+    "VODKA Continued",
+    "PascalVODKA",
+    "Suspect",
+    "Tequila",
+    "LARP City"
+  ],
+  "nativeAcceptance": "profile-specific",
+  "distribution": "windows-x64-preview",
+  "optionalLegacyStartupAbi": 1,
+  "compatibilityEvidence": "README.md#runner-compatibility"
 }

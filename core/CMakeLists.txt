@@ -169,7 +169,7 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         vise::offline_core
         vise::compat_vicehook_headers
         vise::luau_host_api
-        winhttp
+        winhttp bcrypt
     )
     if(VISE_ENABLE_IMGUI_OVERLAY)
         target_sources(vise_core_dll PRIVATE src/pause_input.cpp)

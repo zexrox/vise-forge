@@ -99,24 +99,34 @@ using SdlGetGamepadButtonFn = bool (*)(void* gamepad, int button);
 using SdlGetGamepadAxisFn = int16_t (*)(void* gamepad, int axis);
 using SdlFreeFn = void (*)(void* mem);
 
+// Tester distribution, 2026-12-29. Use the actual Windows system directory.
+static HMODULE load_system_library(const wchar_t* name) noexcept {
+    wchar_t file[MAX_PATH + 64]{};
+    const UINT n = GetSystemDirectoryW(file, MAX_PATH);
+    if (!n || n >= MAX_PATH || lstrlenW(name) >= 63) return nullptr;
+    if (file[n - 1] != L'\\') file[n] = L'\\';
+    lstrcatW(file, name);
+    return LoadLibraryW(file);
+}
+
 class PadReader {
 public:
     void load() noexcept
     {
         constexpr const wchar_t* kXInputDlls[] = {
-            L"C:\\Windows\\System32\\xinput1_4.dll",
-            L"C:\\Windows\\System32\\xinput1_3.dll",
-            L"C:\\Windows\\System32\\xinput9_1_0.dll",
+            L"xinput1_4.dll",
+            L"xinput1_3.dll",
+            L"xinput9_1_0.dll",
         };
         for (const wchar_t* dll : kXInputDlls) {
-            if (HMODULE h = LoadLibraryW(dll)) {
+            if (HMODULE h = load_system_library(dll)) {
                 if (auto p = reinterpret_cast<XInputGetStateFn>(GetProcAddress(h, "XInputGetState"))) {
                     xinput_ = p;
                     break;
                 }
             }
         }
-        if (HMODULE h = LoadLibraryW(L"C:\\Windows\\System32\\winmm.dll")) {
+        if (HMODULE h = load_system_library(L"winmm.dll")) {
             joy_ = reinterpret_cast<JoyGetPosExFn>(GetProcAddress(h, "joyGetPosEx"));
         }
         try_bind_sdl3();

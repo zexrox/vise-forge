@@ -20,7 +20,7 @@ A full-file search (all 120,181,760 bytes, every section) found none of these li
 
 ASCII and UTF-16 searches found no `UiSocialMediaPhoneApp`, `UiSocial`, `Snapmatic`, `SocialMedia`, or `FeedPost`. `.text` is `0x1000`..`0x5F40966`. `.rdata` is `0x05F41000`..`0x067E1C0C`. There is no vtable, field-descriptor array, or constructor immediate for this class in either section.
 
-`0xAFA03EAF` is the case-sensitive JOAAT of the ASCII name `UiSocialMediaPhoneApp`. The folded JOAAT of that same name is `0x6AF807D5`. `D:\Temp\gta6-decoded-xmls\joaat_dict.json` has neither hash, and it has no string `UiSocialMediaPhoneApp`. `0x09D28E26` did not match that name or the other social-app name candidates tried against the same JOAAT. It is a class-descriptor hash, same role as messenger `0xCBA665B2`, and like that hash it lives on the script-built descriptor rather than in this exe.
+`0xAFA03EAF` is the case-sensitive JOAAT of the ASCII name `UiSocialMediaPhoneApp`. The folded JOAAT of that same name is `0x6AF807D5`. `decoded-xmls\joaat_dict.json` has neither hash, and it has no string `UiSocialMediaPhoneApp`. `0x09D28E26` did not match that name or the other social-app name candidates tried against the same JOAAT. It is a class-descriptor hash, same role as messenger `0xCBA665B2`, and like that hash it lives on the script-built descriptor rather than in this exe.
 
 ### What the exe does have: the mission/social catalog
 

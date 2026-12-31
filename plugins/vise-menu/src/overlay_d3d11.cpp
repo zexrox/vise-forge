@@ -1146,12 +1146,20 @@ void ensure_click_through_styles(HWND hwnd, bool use_noredirection_bitmap) noexc
     }
 }
 
-bool file_exists_ansi(const char* path) noexcept {
-    if (!path || path[0] == '\0') {
-        return false;
-    }
-    const DWORD attrs = GetFileAttributesA(path);
-    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+// Tester distribution, 2026-12-29. ImGui's Windows file API takes UTF-8.
+std::string installed_font_path(const char* face) {
+    wchar_t windows[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    std::wstring path(windows, n);
+    path += L"\\Fonts\\";
+    for (; *face; ++face) path += static_cast<wchar_t>(*face);
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    char utf8[4 * (MAX_PATH + 64)]{};
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.c_str(), -1,
+                             utf8, static_cast<int>(sizeof utf8), nullptr, nullptr)) return {};
+    return utf8;
 }
 
 ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
@@ -1171,8 +1179,9 @@ ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t 
     cfg.PixelSnapH = true;
 
     for (std::size_t i = 0; i < count; ++i) {
-        if (file_exists_ansi(candidates[i])) {
-            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kOverlayGlyphRanges)) {
+        const auto file = installed_font_path(candidates[i]);
+        if (!file.empty()) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(file.c_str(), size_px, &cfg, kOverlayGlyphRanges)) {
                 return f;
             }
         }
@@ -1194,8 +1203,9 @@ ImFont* load_title_font(ImGuiIO& io, const char* const* candidates, std::size_t 
     cfg.PixelSnapH = false;
 
     for (std::size_t i = 0; i < count; ++i) {
-        if (file_exists_ansi(candidates[i])) {
-            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kTitleAsciiRanges)) {
+        const auto file = installed_font_path(candidates[i]);
+        if (!file.empty()) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(file.c_str(), size_px, &cfg, kTitleAsciiRanges)) {
                 return f;
             }
         }
@@ -1219,8 +1229,9 @@ void merge_cjk_fallback_font(ImGuiIO& io,
     cfg.PixelSnapH = true;
 
     for (std::size_t i = 0; i < count; ++i) {
-        if (file_exists_ansi(candidates[i])) {
-            if (io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, glyph_ranges) != nullptr) {
+        const auto file = installed_font_path(candidates[i]);
+        if (!file.empty()) {
+            if (io.Fonts->AddFontFromFileTTF(file.c_str(), size_px, &cfg, glyph_ranges) != nullptr) {
                 return;
             }
         }
@@ -1237,36 +1248,36 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
     io.Fonts->TexDesiredWidth = include_full_cjk ? 4096 : 2048;
 
     static constexpr const char* kBodyFonts[] = {
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
+        "segoeui.ttf",
+        "arial.ttf",
     };
     static constexpr const char* kBoldFonts[] = {
-        "C:\\Windows\\Fonts\\segoeuib.ttf",
-        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "segoeuib.ttf",
+        "arialbd.ttf",
     };
     static constexpr const char* kTitleFonts[] = {
-        "C:\\Windows\\Fonts\\georgiaz.ttf",
-        "C:\\Windows\\Fonts\\georgiab.ttf",
-        "C:\\Windows\\Fonts\\timesbi.ttf",
+        "georgiaz.ttf",
+        "georgiab.ttf",
+        "timesbi.ttf",
     };
     static constexpr const char* kKoreanBodyFonts[] = {
-        "C:\\Windows\\Fonts\\malgun.ttf",
+        "malgun.ttf",
     };
     static constexpr const char* kKoreanBoldFonts[] = {
-        "C:\\Windows\\Fonts\\malgunbd.ttf",
-        "C:\\Windows\\Fonts\\malgun.ttf",
+        "malgunbd.ttf",
+        "malgun.ttf",
     };
     static constexpr const char* kCjkBodyFonts[] = {
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\simsun.ttc",
+        "msyh.ttc",
+        "msyh.ttf",
+        "simhei.ttf",
+        "simsun.ttc",
     };
     static constexpr const char* kCjkBoldFonts[] = {
-        "C:\\Windows\\Fonts\\msyhbd.ttc",
-        "C:\\Windows\\Fonts\\msyhbd.ttf",
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\simhei.ttf",
+        "msyhbd.ttc",
+        "msyhbd.ttf",
+        "msyh.ttc",
+        "simhei.ttf",
     };
 
     // Build exact fallback glyph range for codepoints not already covered by the primary

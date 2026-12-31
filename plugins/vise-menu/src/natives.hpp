@@ -344,6 +344,11 @@ inline constexpr uint64_t SET_VEHICLE_REDUCE_GRIP            = 0x119635536CC86D8
 inline constexpr uint64_t SET_VEHICLE_BRAKE                  = 0xA1F1DEE0AEDBD5CFULL; // (Vehicle, f32 brakeAmount) -> void (3 -> 0)
 inline constexpr uint64_t GET_VEHICLE_ESTIMATED_MAX_SPEED    = 0x6EAD60F401AD0CBBULL; // (Vehicle) -> f32 m/s (2 -> 1)
 inline constexpr uint64_t TRY_GET_VEHICLE_CONTROL_INPUT_VALUE = 0x2FB102F52A8CC950ULL; // (Vehicle, u64 key, f32* out) -> b (4 -> 1)
+inline constexpr uint64_t GET_VEHICLE_DOOR_ANGLE_RATIO       = 0x098A5D55219FEBD4ULL;
+inline constexpr uint64_t IS_VEHICLE_WINDOW_INTACT           = 0xC1FA4ED3F186EF59ULL;
+inline constexpr uint64_t ROLL_UP_WINDOW                     = 0xDA11EA31D6B94BA3ULL;
+inline constexpr uint64_t ROLL_DOWN_WINDOW                   = 0x295C2A6C00FD3840ULL;
+inline constexpr uint64_t SMASH_VEHICLE_WINDOW               = 0x6E20D1C36CF323AEULL;
 inline constexpr uint64_t SET_VEHICLE_DOOR_OPEN              = 0x5B98DBEDAAF31C6DULL; // (Vehicle, i32 0..5, b, b) -> void (5 -> 0)
 inline constexpr uint64_t SET_VEHICLE_DOORS_SHUT             = 0xA4EE0DA55B00329BULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t GET_NUMBER_OF_VEHICLE_DOORS        = 0x187C68171888220CULL; // (Vehicle) -> i32 (2 -> 1)
@@ -1077,12 +1082,12 @@ inline void delete_ped_safe(const Invoker& inv, vise::NativeHandle ped_handle) n
 }
 
 // VEHICLE::DELETE_VEHICLE (1 cell, zeroes 16 bytes via vmovups — always pass alignas(16) AlignedHandle*).
-inline void delete_vehicle_safe(const Invoker& inv, vise::NativeHandle vehicle_handle) noexcept {
-    if (!vehicle_handle.valid()) {
-        return;
-    }
+inline bool delete_vehicle_safe(const Invoker& inv, vise::NativeHandle vehicle_handle) noexcept {
+    if (!vehicle_handle.valid()) return false;
     AlignedHandle aligned(vehicle_handle);
-    inv.call<void>(hash::DELETE_VEHICLE, &aligned);
+    vise::NativeCall call{};
+    Invoker::push_arg(call, &aligned);
+    return inv.call_raw(hash::DELETE_VEHICLE, call);
 }
 
 // ENTITY::DELETE_ENTITY (1 cell, zeroes 16 bytes via vmovups — always pass alignas(16) AlignedHandle*).

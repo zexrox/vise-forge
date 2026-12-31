@@ -36,11 +36,11 @@ from typing import Any
 import capstone
 import pefile
 
-DEFAULT_EXE = r"F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe"
+DEFAULT_EXE = r"GameData\game_scarlett_master.exe"
 DEFAULT_PROFILES = "profiles/natives.1.0.2.1.json"
-DEFAULT_HANDLERS = r"F:\temp\gta6_re\handlers.tsv"
-DEFAULT_VI_NATIVES = r"F:\temp\gta6_re\vi-natives.json"
-DEFAULT_SHARDS_DIR = r"F:\temp\gta6_re\shards"
+DEFAULT_HANDLERS = r"research\handlers.tsv"
+DEFAULT_VI_NATIVES = r"research\vi-natives.json"
+DEFAULT_SHARDS_DIR = r"research\shards"
 DEFAULT_OUT_JSON = "docs/re-deep/discovered-unnamed-natives.json"
 DEFAULT_OUT_MD = "docs/re-deep/discovered-unnamed-natives.md"
 

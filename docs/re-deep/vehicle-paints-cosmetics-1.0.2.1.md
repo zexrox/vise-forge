@@ -1,6 +1,6 @@
 # GTA VI Xbox Series `1.0.2.1` — Vehicle Paints (`g_PaintCatalog`), Liveries, License Plates, Wheels/Tyres, Lights/Neon & Window Tints (`VEHICLE::`) Deep Static RE
 
-Direct static reverse-engineering reference verified against `game_scarlett_master.exe` (Xbox Series `1.0.2.1`, PE64 `ImageBase=0x140000000`, `SizeOfImage=0x0B06D000`, `TimeDateStamp=0x6AF783D4`) and [`profiles/natives.1.0.2.1.json`](../../profiles/natives.1.0.2.1.json).
+Direct static reverse-engineering reference verified against `game_scarlett_master.exe` (Xbox Series `1.0.2.1`, PE64 `ImageBase=0x140000000`, `SizeOfImage=0x0B06D000`, `TimeDateStamp=0x6AF783D4`) and [`profiles/natives.1.0.2.1.json`](https://github.com/zexrox/vise-forge/blob/331c34c436040ece900668ce9da5e3d89cd6210f/profiles/natives.1.0.2.1.json).
 
 Machine-readable companion catalog: [vehicle-paints-cosmetics-1.0.2.1.json](vehicle-paints-cosmetics-1.0.2.1.json).
 

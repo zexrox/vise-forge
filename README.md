@@ -1,8 +1,8 @@
 # Vise Forge
 
-![Vise Forge](https://raw.githubusercontent.com/zexrox/vise-forge/b8b22c12710a698cc28fae539cdcd3eb29322183/assets/branding/banner.svg)
+![Vise Forge](assets/branding/banner.svg)
 
-**Vise Forge 0.9.10-forge.1 · Windows x64 · [MIT](LICENSE)**
+**Vise Forge 0.9.10-forge.19 · Windows x64 · [Fork license](LICENSE) · [Component terms](THIRD_PARTY_NOTICES.md)**
 
 [Build](docs/BUILD.md) · [Startup contract](docs/FORGE_ARCHITECTURE.md) · [Integration](docs/GETTING_STARTED.md) · [Contribute](CONTRIBUTING.md)
 
@@ -10,14 +10,40 @@
 
 [Integration notes](docs/FORGE_RUNTIME.md) · [Upstream architecture](docs/architecture.md)
 
-Vehicle Forge prepares a private catalogue for the verified original Windows x64 builds of VODKA 0.9.0 and LARP More Better 0.8.1. On title 1.0.2.1 the Forge VFS reads the stock changeset through the game's device, applies the supplemental declarations and mounts the resulting document for that session. These profiles use ABI 0 and need no exported XML. The [adapter contract](docs/FORGE_ARCHITECTURE.md) remains available for earlier paired hosts.
+Vise Forge is an independent fork of [VISE v0.9.10](https://github.com/letilav0/VISE/tree/331c34c436040ece900668ce9da5e3d89cd6210f) for [Vehicle Forge Studio](https://github.com/zexrox/vehicle-forge). It loads a prepared vehicle catalogue, streams add-on resources and exposes an in-game F4 menu. Use the **Vehicle Forge Windows ZIP** for normal installation. Studio checks the runtime identity and places the matching files together.
 
-Use the matching [Vehicle Forge](https://github.com/zexrox/vehicle-forge) setup to acquire and verify the six components together. The original VISE 0.9.10 bundle cannot replace this fork for direct reads. The verified VISE 0.9.7 fallback uses a separate configuration.
+The [runtime archive](https://github.com/zexrox/vise-forge/releases/download/v0.9.10-forge.19/Vise-Forge-0.9.10-forge.19-windows-x64.zip) contains five Windows modules and two build profiles. A session uses **one** entry point.
+
+| Part | Purpose |
+| --- | --- |
+| VehicleForge.dll | Native mods loader on supported installations |
+| xinput1_4.dll | Alternate managed player entry point |
+| vise_core.dll | Host setup and lifecycle |
+| vise-menu.asi | Spawning, vehicle controls and optional engine audio |
+| vise-vfs.asi | Catalogue mounting, changeset handling and stream registration |
+| Two JSON profiles | Title and native bindings for 1.0.2.1 |
+
+## Install and recover
+
+1. Close the game. Select the runner in Studio. Review its identity, title build, requested permissions and selected installation method.
+2. Install a vehicle and let Studio finish writing its session receipt. It retains original catalogue entries and adds separate model and handling records. A matching loader can consume the catalogue directly without duplicating packs.rpf.
+3. Launch through Studio for the first check. Open **F4 → Vehicle Spawner** after entering the world. Check the index, registration and actual spawn separately.
+4. To change versions, stop the game and use Studio to repair or remove the owned integration. Restore a complete previous profile if needed. Avoid mixing plugins between versions. Menu preferences belong to the selected profile.
+
+The managed startup archive and legacy paired hosts remain available for other contracts. Original-runner device reads do not need an XML export, a separately compiled runner or Startup ABI 1. Some older VISE profiles require prepared metadata.
 
 ![Vise Forge menu rendered by the offline C++ preview fixture](assets/branding/menu.png)
 
 
 For a source build, prepare the [five local native inputs](docs/EXTERNAL_NATIVE_INPUTS.md) before running CMake. They are absent from this source tree. The integrated upstream Git history includes the original inputs.
+
+## Add-on windows
+
+Choose **Vehicle Menu > Add-on Windows** while seated in a Vehicle Forge vehicle.
+The menu requires a complete matching session inventory. Lower or raise a supported
+side pane, inspect the six main slots or break one for a damage test. Repair the
+vehicle to restore broken glass. A zero in the inspection may also mean a lowered
+or absent pane. The vehicle layout determines which controls work.
 
 ## Vehicle lighting preview
 
@@ -53,9 +79,7 @@ Report reproducible issues with the [diagnostic checklist](CONTRIBUTING.md). Kee
 
 ## Game Data & Resources
 
-For integrated use, select the original runner folder in Vehicle Forge and follow [GameData setup](https://github.com/zexrox/vehicle-forge/blob/main/docs/RESOURCES.md). Studio uses the integrated SixNG reader for local preparation. Launch the matching profile through Studio. A stock launcher outside that profile does not select its add-ons. Keep original data, saves and settings in place.
-
-The player archive includes the two matching build and native profiles. For standalone development, [prepare authorized profiles](tools/Prepare-Profiles.ps1) separately. See [local setup and storage](docs/RESOURCES.md).
+Use [GameData setup](https://github.com/zexrox/vehicle-forge/blob/main/docs/RESOURCES.md) for authorized local resources. A direct mods loader must actually load the adapter and provide the required title layout and session. A managed profile needs its own launch path. Never infer standalone play from a successful file copy.
 
 ## Runner compatibility
 
@@ -64,9 +88,13 @@ The player archive includes the two matching build and native profiles. For stan
 | Original VODKA 0.9.0 | Six add-ons confirmed playable, ABI 0, direct device read |
 | Original LARP More Better 0.8.1 | Same six confirmed playable, ABI 0, direct device read |
 | Adapted VODKA 0.7.2 | Earlier Kestrel test with the separate Startup ABI 1 adapter |
-| Other builds, including LARP City and PascalVODKA | Outside this validation scope |
+| VODKA 0.9.2 (discontinued) | Earlier mount and stream registration only |
+| LMB 0.9.1 | Managed direct player staged, in-game behavior unconfirmed |
+| Darner | Earlier native startup, build-specific |
+| VODKA Continued | Experimental. See [registration report #24](https://github.com/zexrox/vise-forge/issues/24) |
+| Suspect, PascalVODKA, Tequila and other forks | No blanket gameplay qualification |
 
-See [release notes](docs/RELEASE.md) for the exact scope. A matching version string alone does not establish compatibility.
+The six-car results above are from forge.1. For the new runtime, verify each actual installation. See [release notes](docs/RELEASE.md) for the exact scope. A matching version string alone does not establish compatibility.
 
 ## From source asset to native session
 
@@ -78,7 +106,7 @@ See [release notes](docs/RELEASE.md) for the exact scope. A matching version str
 
 [Developer quick start](docs/DEVELOPER.md) · [Interfaces](docs/API.md) · [Windows build](docs/BUILD.md) · [Roadmap](ROADMAP.md) · [Security](SECURITY.md) · [Release notes](docs/RELEASE.md)
 
-![Vise Forge](https://raw.githubusercontent.com/zexrox/vise-forge/b8b22c12710a698cc28fae539cdcd3eb29322183/assets/branding/contributors.svg)
+![Vise Forge](assets/branding/contributors.svg)
 
 ## Why this fork exists
 

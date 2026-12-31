@@ -1,4 +1,4 @@
-Vise Forge 0.9.10-forge.1 for Windows x64
+Vise Forge 0.9.10-forge.19 for Windows x64
 ----------------------------------------
 
 VISE v0.9.10 by letilav0 and contributors

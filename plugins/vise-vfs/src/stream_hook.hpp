@@ -159,7 +159,8 @@ public:
                                                   StreamIndex* index,
                                                   StreamLogFn log_fn = nullptr,
                                                   void* log_user = nullptr,
-                                                  std::string* out_detail = nullptr) noexcept;
+                                                  std::string* out_detail = nullptr,
+                                                  const char* catalogue_path = nullptr) noexcept;
 
     // Must be called on the game main/title thread (e.g. from VISE tick).
     // Binds any newly scanned Pending entries to RawStreamer, registers brand-new

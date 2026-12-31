@@ -36,6 +36,7 @@ if(WIN32)
     )
 
     target_link_libraries(vise_vfs_asi PRIVATE
+        bcrypt
         vise::sdk
     )
 
@@ -53,6 +54,18 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    if(WIN32)
+        add_executable(forge_catalogue_tests tests/vehicle_catalogue_tests.cpp)
+        target_include_directories(forge_catalogue_tests PRIVATE src)
+        target_compile_features(forge_catalogue_tests PRIVATE cxx_std_20)
+        target_compile_definitions(forge_catalogue_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(forge_catalogue_tests PRIVATE bcrypt)
+        if(MSVC)
+            target_compile_options(forge_catalogue_tests PRIVATE /W4 /WX /permissive- /utf-8)
+        endif()
+        add_test(NAME forge.vfs.vehicle_catalogue COMMAND forge_catalogue_tests)
+    endif()
+
     add_executable(forge_document_tests tests/stock_document_tests.cpp)
     target_include_directories(forge_document_tests PRIVATE src include)
     target_compile_features(forge_document_tests PRIVATE cxx_std_20)

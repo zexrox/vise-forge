@@ -2,7 +2,7 @@
 
 Static reverse engineering of `game_scarlett_master.exe` (Xbox Series Scarlett, `ImageBase` `0x140000000`, `SizeOfImage` `0x0B06D000`). Sibling stubs are catalogued in `docs/re-shards/vehicles-customization-1.0.2.1.md`. This note disassembles the setter, the getter, and `_SET_VEHICLE_PARAMETER_TO_DEFAULT`.
 
-`joaat_dict.json` (`D:\Temp\gta6-decoded-xmls\joaat_dict.json`, 294094 `exact` entries) was checked against every 32-bit immediate in the parameter-block registrars and against seat / steering field names. Seat-position and steering-wheel parameter IDs are not integer enums in `.text`.
+`joaat_dict.json` (`decoded-xmls\joaat_dict.json`, 294094 `exact` entries) was checked against every 32-bit immediate in the parameter-block registrars and against seat / steering field names. Seat-position and steering-wheel parameter IDs are not integer enums in `.text`.
 
 ## Natives
 

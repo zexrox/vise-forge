@@ -8,7 +8,7 @@ Full x64 binary disassembly verification of all **1,066** remaining unaudited na
 - **Combined 8-namespace completion:** **1,619 / 1,619 (100.0%)** across all 8 namespaces
 - **PR-ready discrepancies vs `ragetools/vi-natives`:** **127** concrete ABI/stub discrepancies across **117** unique natives (**35** top discrepancies independently verified via `dumpbin /disasm /range:...`)
 - **Identical-implementation alias groups:** **2** (`0x1420A0680` in `ITEMDATABASE`, `0x143330540` in `STATS`)
-- **Companion structured shard:** `F:\temp\gta6_re\shards\re_sweep_veh_obj_sys.json`
+- **Companion structured shard:** `research\shards\re_sweep_veh_obj_sys.json`
 
 ## 100.0% Namespace Completion Matrix
 

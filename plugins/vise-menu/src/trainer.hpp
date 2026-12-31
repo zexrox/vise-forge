@@ -584,6 +584,8 @@ public:
     void cycle_row_key_binding_condition(const std::string& row_id);
     void clear_all_row_key_bindings();
     [[nodiscard]] bool is_game_foreground() const noexcept;
+    // Script thread only. Local audio rechecks existence and model on every sample.
+    [[nodiscard]] vise::NativeHandle last_spawned_vehicle_for_audio() const noexcept { return last_spawned_veh_; }
 
     // Thread-safe overlay UI input state (used to suppress Freecam hotkeys during menu search).
     void set_menu_input_state(bool menu_open, bool search_active) noexcept;
@@ -898,7 +900,7 @@ private:
         bool wheels_can_break = true;     // SET_VEHICLE_WHEELS_CAN_BREAK
         std::string last_paint_preset_name;
         float engine_health = 1.0f;       // Normalized [0.0f..1.0f] (GlobalECS_G15: damage = 1.0f - health)
-        int lights_mode = 2;              // Verified 1.0.2.1 SET_VEHICLE_LIGHTS: 1=Off, 2=On
+        int lights_mode = 0;              // 0=Auto, 1=Off, 2=On (fullbeam selects high)
         float boost_speed = 70.0f;
         float top_speed_mult = 1.0f;
         VehicleHandlingTuning handling{};
@@ -1068,6 +1070,7 @@ private:
 
     struct AsyncVehicleSpawn {
         std::optional<bool> addon_seat;
+        size_t placement_try = 0;
         SpawnPhase phase = SpawnPhase::Idle;
         std::string model_name;
         std::string display_name;
@@ -1349,6 +1352,8 @@ private:
     void run_criminal_profile_plan(uint32_t key, float current_value, const criminal_profile::ApplyPlan& plan);
     [[nodiscard]] bool apply_paint_preset(vise::NativeHandle vehicle, const scarlett::VehiclePaintPreset& preset);
     void apply_vehicle_tick(vise::NativeHandle ped, double dt);
+    void add_headlight_rows(MenuPage& page, const char* label, const VehicleState& state);
+    void set_turn_signal(bool left, bool on);
     void set_hazard_lights(bool on);
     void apply_weapon_tick(vise::NativeHandle ped, double dt);
     void apply_carry_tick(vise::NativeHandle ped, double dt);
@@ -1387,6 +1392,7 @@ private:
     void prune_invalid_bodyguards();
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
+    scarlett::corona::Admission admit_addon_lights(vise::NativeHandle vehicle, std::optional<uint64_t> expected = std::nullopt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
     void advance_tracker_strip_jobs(double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
@@ -1489,6 +1495,7 @@ private:
     MenuPage build_wanted_page();
     MenuPage build_wanted_record_page();
     MenuPage build_vehicle_page();
+    MenuPage build_addon_windows_page();
     MenuPage build_vehicle_mods_page();
     MenuPage build_vehicle_extras_page();
     MenuPage build_vehicle_handling_page();

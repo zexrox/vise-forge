@@ -8,7 +8,7 @@ commit. The package serves trusted modules in VISE's cooperating offline host.
   the C exports and structure layout compatible with the advertised ABI
   major and minor. Verify rejected init and orderly shutdown release callbacks.
 - [ ] Verify native Debug and Release in the
-  [Windows offline workflow](../.github/workflows/offline-smoke.yml).
+  [Windows offline workflow](https://github.com/zexrox/vise-forge/blob/331c34c436040ece900668ce9da5e3d89cd6210f/.github/workflows/offline-smoke.yml).
   Review registration, dispatch, stale handles, ABI layout, Luau limits,
   `WAIT`, and last-good reload coverage on the candidate commit.
 - [ ] Build the Release ZIP and run the scripts in the

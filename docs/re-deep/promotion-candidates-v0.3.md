@@ -1,6 +1,6 @@
 # VISE v0.3 — Unified `vi-natives` Promotion Triage Bundle (1.0.2.1)
 
-Reproducible upstream promotion triage bundle merging all binary-proven unnamed (`_0x...`) GTA VI Xbox Series `1.0.2.1` (`game_scarlett_master.exe`) native discoveries across **Pass 1 + Pass 2 + Pass 3**, cross-checked against [`profiles/natives.1.0.2.1.json`](../../profiles/natives.1.0.2.1.json) and [`docs/ragetools-pr-patches.json`](../ragetools-pr-patches.json).
+Reproducible upstream promotion triage bundle merging all binary-proven unnamed (`_0x...`) GTA VI Xbox Series `1.0.2.1` (`game_scarlett_master.exe`) native discoveries across **Pass 1 + Pass 2 + Pass 3**, cross-checked against [`profiles/natives.1.0.2.1.json`](https://github.com/zexrox/vise-forge/blob/331c34c436040ece900668ce9da5e3d89cd6210f/profiles/natives.1.0.2.1.json) and [`docs/ragetools-pr-patches.json`](../ragetools-pr-patches.json).
 
 > **Reproducibility:** Generated deterministically by [`scripts/promote-discovered-natives.py`](../../scripts/promote-discovered-natives.py) (verify with `python scripts/promote-discovered-natives.py --check`). Zero hash duplicates asserted across all three passes.
 

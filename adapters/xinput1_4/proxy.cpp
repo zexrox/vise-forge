@@ -236,7 +236,7 @@ void refuse_vise_orig() noexcept
     g_chain_state.store(vise::xinput::kChainRefusedVise, std::memory_order_release);
     OutputDebugStringA(
         "VISE xinput: refusing to chain xinput1_4_orig.dll because it is a VISE proxy "
-        "(or this module). Using C:\\Windows\\System32\\xinput1_4.dll.\n");
+        "(or this module). Using the Windows system xinput1_4.dll.\n");
 }
 
 struct HeapBuffer {
@@ -293,7 +293,7 @@ bool same_file_identity(const wchar_t* left, const wchar_t* right) noexcept
         ia.nFileIndexLow == ib.nFileIndexLow;
 }
 
-// Sibling of this DLL. A drive root keeps its slash (C:\xinput1_4_orig.dll).
+// Sibling of this DLL. A drive root keeps its slash (system disk).
 bool build_sibling_orig_path(const wchar_t* self_path, wchar_t* out, std::size_t out_chars) noexcept
 {
     if (self_path == nullptr || out == nullptr || out_chars < 20u) {
@@ -457,7 +457,7 @@ BOOL CALLBACK init_real_xinput(PINIT_ONCE, PVOID, PVOID*) noexcept
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (module == nullptr) {
         OutputDebugStringA(
-            "VISE xinput: xinput1_4_orig.dll failed to load. Using C:\\Windows\\System32\\xinput1_4.dll.\n");
+            "VISE xinput: xinput1_4_orig.dll failed to load. Using the Windows system xinput1_4.dll.\n");
         load_system32_xinput();
         return TRUE;
     }

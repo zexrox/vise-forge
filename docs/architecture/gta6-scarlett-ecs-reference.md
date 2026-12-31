@@ -3,7 +3,7 @@
 **Target Binary:** `game_scarlett_master.exe` (Xbox Series `1.0.2.1`, PE64)  
 **PE Fingerprint:** `ImageBase = 0x140000000` · `SizeOfImage = 0x0B06D000` (`184,995,840` bytes) · `TimeDateStamp = 0x6AF783D4`  
 **SHA-256:** `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`  
-**Verification Standard:** 100% direct static x64 binary analysis (read-only) cross-referenced against all `6,829` native handlers in [`profiles/natives.1.0.2.1.json`](../../profiles/natives.1.0.2.1.json).
+**Verification Standard:** 100% direct static x64 binary analysis (read-only) cross-referenced against all `6,829` native handlers in [`profiles/natives.1.0.2.1.json`](https://github.com/zexrox/vise-forge/blob/331c34c436040ece900668ce9da5e3d89cd6210f/profiles/natives.1.0.2.1.json).
 
 > **Companion Machine-Readable Artifacts:**
 > - Reproducible ECS extractor: [`scripts/dump-ecs-components.py`](../../scripts/dump-ecs-components.py)

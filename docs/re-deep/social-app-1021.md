@@ -1,6 +1,6 @@
 # Social app, 1.0.2.1
 
-Static pass on `game_scarlett_master.exe` (Xbox Series, build `1.0.2.1`). The file on disk is `F:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe`, 120,181,760 bytes. Image base `0x140000000`, `SizeOfImage` `0x0B06D000`, COFF timestamp `0x6AF783D4`, SHA-256 `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`. RVAs below were converted through the section table and the listed prologue bytes were read from the file. No phone-app vtable or post struct was recovered. Nothing in this note was checked by calling the natives in a running game.
+Static pass on `game_scarlett_master.exe` (Xbox Series, build `1.0.2.1`). The file on disk is `GameData\game_scarlett_master.exe`, 120,181,760 bytes. Image base `0x140000000`, `SizeOfImage` `0x0B06D000`, COFF timestamp `0x6AF783D4`, SHA-256 `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`. RVAs below were converted through the section table and the listed prologue bytes were read from the file. No phone-app vtable or post struct was recovered. Nothing in this note was checked by calling the natives in a running game.
 
 ## Phone feed is not in this image
 

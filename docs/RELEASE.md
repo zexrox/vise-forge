@@ -1,4 +1,58 @@
-# Vise Forge v0.9.10-forge.1
+# Vise Forge release history
+
+
+
+## Current Windows package
+
+Use [the seven-file runtime](../README.md) with the matching Vehicle Forge alpha. See [the changes since forge.1](../CHANGELOG.md) and [the build recipe](FORGE_RUNTIME.md). Older entries below describe their original tests and distribution layouts.
+
+## Archive · v0.9.10-forge.6
+
+Local inspection candidate. The existing per-vehicle lamp check follows
+changes to the active light list after startup, including beam switches.
+It checks the registered owner before each pass. Stock vehicles are excluded
+from changes. The test profile can sample light and sprite parameters, compare
+the previous sampling schedule and use repeatable vehicle-relative views.
+The comparison commands require the local road inspection option.
+
+## Vise Forge v0.9.10-forge.5
+
+Local candidate. Installed add-ons check streamed ground, vehicle dimensions
+and nearby vehicles before creation. When all five positions are unavailable,
+move to a clear, level area and retry. Existing vehicles stay where they are.
+Stock spawns and garage restoration keep their original placement.
+
+Remove last add-on uses the vehicle-specific removal request after the
+existing identity, script ownership and empty-seat checks. The status
+reports handle release. Local seating inspection can also compare the most
+recent menu-spawned stock vehicle.
+
+## Vise Forge v0.9.10-forge.4
+
+Local candidate. On original runners, verified spawns, entries and menu
+lighting changes now start a short series of lamp checks. The work stops
+after three retries. Each pass still verifies the vehicle and its light
+owner. The previous adapted-host path is unchanged.
+
+Removal messages distinguish the request and loss of the original handle
+from visible disappearance of the vehicle.
+
+## Vise Forge v0.9.10-forge.3
+
+Local candidate for original runners. A confirmed add-on spawn or entry
+registers only its vehicle slot. The existing guarded light filter rechecks
+ownership before suppressing displaced front and rear donor sprites. Stock
+vehicles, projected beams, turn signals and imported lens geometry are excluded
+from that change. No periodic vehicle search runs on this path.
+
+## Vise Forge v0.9.10-forge.2
+
+The local candidate adds window controls for confirmed add-ons, recovers
+interrupted VFS operations and limits legacy lighting work. No changes to
+the original runner or the two game profiles are required. The 163 native
+tests passed. The previous observations below apply to forge.1 only.
+
+## Vise Forge v0.9.10-forge.1
 
 Use `Vise-Forge-0.9.10-forge.1-windows-x64.zip` with the matching Vehicle Forge source update. Studio checks the archive length, SHA-256, source revision, individual component hashes and notices. A GitHub source archive is for development. Keep the four runtime files and two profiles together. No runner, diagnostic plugin, original game files or vehicle models are included.
 

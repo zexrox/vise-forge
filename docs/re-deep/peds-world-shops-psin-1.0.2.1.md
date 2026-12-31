@@ -1,6 +1,6 @@
 # Peds, world, and shop schemas (`1.0.2.1`)
 
-Static catalog of three `data.rpf` PSIN structs, four PSIN enums, and thirteen `common.rpf` XML roots. PSIN source is `D:\Temp\gta6-decoded-xmls\data_rpf_all_schemas.json` (2106 blobs, 4074 structs, 15039 members, 858 enums). Archive recorded there: `F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\data.rpf`. XML rows are taken from `docs/re-deep/common-xml-schemas-1.0.2.1.json` (`common.rpf`). Binary is `game_scarlett_master.exe`. Companion: [peds-world-shops-psin-1.0.2.1.json](peds-world-shops-psin-1.0.2.1.json).
+Static catalog of three `data.rpf` PSIN structs, four PSIN enums, and thirteen `common.rpf` XML roots. PSIN source is `decoded-xmls\data_rpf_all_schemas.json` (2106 blobs, 4074 structs, 15039 members, 858 enums). Archive recorded there: `GameData\data.rpf`. XML rows are taken from `docs/re-deep/common-xml-schemas-1.0.2.1.json` (`common.rpf`). Binary is `game_scarlett_master.exe`. Companion: [peds-world-shops-psin-1.0.2.1.json](peds-world-shops-psin-1.0.2.1.json).
 
 Struct and enum names are the catalog strings. A hash with no catalog string is stored as `_0x...`. Member rows that repeat the same offset, hash, name, type, runtime, and extra are stored once. Enum rows that repeat the same value, hash, and name are stored once and sorted by value.
 

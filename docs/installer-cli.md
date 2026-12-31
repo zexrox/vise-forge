@@ -17,13 +17,13 @@
 
 ```powershell
 # Preview installation without modifying any files
-.\scripts\vise-manage.ps1 install --target "F:\gta6\ReVIctory-v0.5.0" --bundle .\VISE-Runner-Bundle-0.1.0-windows-x64.zip --dry-run
+.\scripts\vise-manage.ps1 install --target "Runner\ReVIctory-v0.5.0" --bundle .\VISE-Runner-Bundle-0.1.0-windows-x64.zip --dry-run
 
 # Install or update VISE runtime, profiles, plugins, and default vise.ini
-.\scripts\vise-manage.ps1 install --target "F:\gta6\ReVIctory-v0.5.0" --bundle .\VISE-Runner-Bundle-0.1.0-windows-x64.zip
+.\scripts\vise-manage.ps1 install --target "Runner\ReVIctory-v0.5.0" --bundle .\VISE-Runner-Bundle-0.1.0-windows-x64.zip
 
 # Run read-only health & vise.log diagnostics
-.\scripts\vise-manage.ps1 doctor --target "F:\gta6\ReVIctory-v0.5.0"
+.\scripts\vise-manage.ps1 doctor --target "Runner\ReVIctory-v0.5.0"
 ```
 
 ### Linux (`PengVIn` / `xmem` / Linux Vesper)
@@ -154,13 +154,13 @@ Exits `0` when healthy (or warnings-only) and `1` if any error is detected.
 
 ```powershell
 # List enabled and disabled plugins (with binary format & ABI export check)
-.\scripts\vise-manage.ps1 plugins list --target "F:\gta6\ReVIctory-v0.5.0"
+.\scripts\vise-manage.ps1 plugins list --target "Runner\ReVIctory-v0.5.0"
 
 # Disable a plugin (moves plugins/hello.asi -> plugins/.disabled/hello.asi)
-.\scripts\vise-manage.ps1 plugins disable hello --target "F:\gta6\ReVIctory-v0.5.0"
+.\scripts\vise-manage.ps1 plugins disable hello --target "Runner\ReVIctory-v0.5.0"
 
 # Re-enable a plugin (moves plugins/.disabled/hello.asi -> plugins/hello.asi)
-.\scripts\vise-manage.ps1 plugins enable hello.asi --target "F:\gta6\ReVIctory-v0.5.0"
+.\scripts\vise-manage.ps1 plugins enable hello.asi --target "Runner\ReVIctory-v0.5.0"
 ```
 
 ### 4. `scripts` — Manage Luau Scripts (`.luau`)
@@ -245,9 +245,9 @@ Exits `0` on pass, `1` on validation errors (or warnings under `--strict`), and 
 Pass `--json` to `doctor`, `plugins list`, `scripts list`, `install`, `lookup`, or `validate` for stable machine-readable output:
 
 ```powershell
-.\scripts\vise-manage.ps1 doctor --target "F:\gta6\ReVIctory-v0.5.0" --json
-.\scripts\vise-manage.ps1 plugins list --target "F:\gta6\ReVIctory-v0.5.0" --json
-.\scripts\vise-manage.ps1 scripts list --target "F:\gta6\ReVIctory-v0.5.0" --json
+.\scripts\vise-manage.ps1 doctor --target "Runner\ReVIctory-v0.5.0" --json
+.\scripts\vise-manage.ps1 plugins list --target "Runner\ReVIctory-v0.5.0" --json
+.\scripts\vise-manage.ps1 scripts list --target "Runner\ReVIctory-v0.5.0" --json
 .\scripts\vise-manage.ps1 lookup rocket --kind explosion --json
 .\scripts\vise-manage.ps1 validate scripts/ --strict --json
 ```
