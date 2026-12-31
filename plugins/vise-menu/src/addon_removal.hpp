@@ -47,7 +47,7 @@ struct TrackedAddon {
         if (!*owned) return Result::NotOwned;
 
         // The native can clear its input before destruction. Pass a copy.
-        if (!natives::delete_entity_safe(inv, handle)) return Result::Unavailable;
+        if (!natives::delete_vehicle_safe(inv, handle)) return Result::Unavailable;
         deadline = now + 5.0;
         timed_out = false;
         return Result::Requested;

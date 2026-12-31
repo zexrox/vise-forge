@@ -69,12 +69,12 @@ fixture also verifies detection of loaded plain ViceHook plugins.
 
 ## Verification
 
-Build directory: `D:\Temp\wt091-b-compat`, Release x64, MSVC `/W4 /WX /EHsc`.
+Build directory: `build`, Release x64, MSVC `/W4 /WX /EHsc`.
 The full build completed without warnings; all 35 selected tests passed.
 The required CTest selection is:
 
 ```powershell
-ctest --test-dir D:\Temp\wt091-b-compat -C Release `
+ctest --test-dir build -C Release `
   -R "vicehook|compat|textures|xinput|frame_gen|item_catalog|dx12" --output-on-failure
 ```
 

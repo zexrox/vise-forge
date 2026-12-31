@@ -15,6 +15,7 @@
 #  include <Windows.h>
 #  include <vise/call_hook.hpp>
 #  include "hook_memory.hpp"
+#  include "vehicle_catalogue.hpp"
 #else
 #  define VISE_VFS_STREAM_WIN64 0
 #endif
@@ -163,6 +164,8 @@ struct StreamHookState {
     SetResourceFlagFn fn_set_resource_flag = nullptr;
 
     StreamIndex* index = nullptr;
+    // Owned by VfsRuntime for the entire lifetime of this hook.
+    const char* catalogue_path = nullptr;
     StreamLogFn log_fn = nullptr;
     void* log_user = nullptr;
     StreamHook* owner = nullptr;
@@ -441,7 +444,7 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
                                 uint32_t handle,
                                 StreamAssetMeta* out_meta,
                                 bool read_resource_version = false,
-                                void** out_collection = nullptr) noexcept {
+                                void** out_collection = nullptr, uint32_t* sizes = nullptr) noexcept {
     *out_meta = StreamAssetMeta{};
     if (out_collection != nullptr) {
         *out_collection = nullptr;
@@ -495,6 +498,7 @@ bool seh_query_collection_asset(GetCollectionFn fn_get_collection,
             if (fn_is_resource(col, handle) != 0u) {
                 uint32_t info[2]{};
                 fn_resource_info(col, info, handle);
+                if (sizes) { sizes[0] = info[0]; sizes[1] = info[1]; }
                 // RegisterStreamingFile takes the high and low version nibbles
                 // from the virtual and physical size words respectively.
                 out_meta->is_resource = (info[0] & 0x7FFFFFF0u) != 0u;
@@ -611,7 +615,7 @@ bool seh_register_addon(RegisterStreamingFileFn fn_original_register,
         uint32_t str_idx = kInvalidStrIndex;
         (void)fn_original_register(&str_idx, raw_handle);
         *out_str_index = str_idx;
-        return true;
+        return str_idx != kInvalidStrIndex;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out_str_index = kInvalidStrIndex;
@@ -795,6 +799,45 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
 StreamSyncSummary sync_stream_entries(StreamIndex& index, RegisterStreamingFileFn original,
                                       EarlyAddonRetry* early_retry) noexcept;
 
+// Keep the native catalogue identity and its original dependencies. Never
+// add a second global table, change a loaded object or redirect an archive.
+const char* attach_catalogue(uint32_t handle, const uint32_t* assigned,
+                             const StreamAssetMeta& identity) noexcept {
+    auto& hook = g_stream_hook;
+    uint32_t idx = kInvalidStrIndex;
+    uint32_t slot = kInvalidLocalSlot;
+    uint32_t found = kInvalidStrIndex;
+    if (!assigned || !safe_read_u32(reinterpret_cast<uintptr_t>(assigned), idx) ||
+        idx == kInvalidStrIndex ||
+        !seh_find_existing_slot(hook.fn_get_module, hook.fn_make_str_index, identity.file_type_id,
+                                identity.hash32, identity.hash64, &slot, &found) ||
+        slot == kInvalidLocalSlot || found != idx) return "catalogue registration not confirmed";
+    StreamAssetMeta native{}, loose{};
+    uint32_t sizes[2]{};
+    if (!seh_query_collection_asset(hook.fn_get_collection, hook.game_base, handle, &native,
+                                   true, nullptr, sizes) ||
+        !native.is_resource || !VehicleCatalogue::resource(sizes[0],sizes[1]))
+        return "unexpected stock catalogue shape";
+    void* raw = nullptr;
+    uintptr_t table = 0;
+    uint16_t entry = kInvalidRawEntryIndex;
+    if (!read_verified_raw_streamer(hook.game_base,raw,table) ||
+        !seh_bind_raw_file(raw,table,hook.catalogue_path,&entry,&loose) ||
+        entry == kInvalidRawEntryIndex || !loose.is_resource ||
+        loose.file_type_id != native.file_type_id) return "could not bind private catalogue";
+    sizes[0] = sizes[1] = 0;
+    if (!seh_query_collection_asset(hook.fn_get_collection, hook.game_base, entry, &loose,
+                                   true, nullptr, sizes) ||
+        !loose.is_resource || !VehicleCatalogue::resource(sizes[0],sizes[1]))
+        return "unexpected private catalogue shape";
+    bool loaded = true;
+    if (!seh_check_is_loaded(hook.fn_is_loaded,idx,&loaded) || loaded)
+        return "catalogue already in use";
+    if (!seh_replace_object_handle(hook.fn_set_object_handle,hook.fn_set_resource_flag,idx,entry,1u))
+        return "catalogue resource assignment failed";
+    return nullptr;
+}
+
 uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handle) {
     const StreamCall call;
     const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
@@ -851,6 +894,15 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
             try {
                 StreamAssetMeta meta{};
                 if (seh_query_collection_asset(fn_get_collection, game_base, handle, &meta)) {
+                    if (g_stream_hook.catalogue_path &&
+                        VehicleCatalogue::target_asset(meta.file_type_id,meta.hash32,meta.hash64)) {
+                        auto* registered = original(out_str_index,handle);
+                        const char* error = attach_catalogue(handle,out_str_index ? out_str_index : registered,meta);
+                        emit_stream_log(log_fn,log_user,
+                            error ? StreamEventKind::SyncError : StreamEventKind::InterceptedAtMount,
+                            "vehicle_metadata.zmt",error ? error : "verified vehicle catalogue bound at native mount");
+                        return registered;
+                    }
                     if (index->lookup_override(
                             meta.file_type_id,
                             meta.hash32,
@@ -866,11 +918,11 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                                                         &stock_collection) &&
                              seh_query_collection_asset(fn_get_collection, game_base, matched_raw_idx, &loose, true) &&
                              matches_map_override(stock, loose))) {
-                            effective_handle = matched_raw_idx;
-                            matched_type_id = meta.file_type_id;
-                            intercepted = true;
-                            index->mark_entry_state_if_generation(
-                                matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
+                            if (index->begin_mount(matched_gen, matched_entry_idx, matched_raw_idx)) {
+                                effective_handle = matched_raw_idx;
+                                matched_type_id = meta.file_type_id;
+                                intercepted = true;
+                            }
                         } else {
                             index->mark_entry_state_if_generation(
                                 matched_gen, matched_entry_idx, StreamEntryState::Failed);
@@ -899,11 +951,9 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                 !safe_read_u32(reinterpret_cast<uintptr_t>(idx_ptr), assigned_str_idx)) {
                 assigned_str_idx = kInvalidStrIndex;
             }
-            if (!valid_stream_index(assigned_str_idx)) {
-                index->mark_entry_state_if_generation(
-                    matched_gen, matched_entry_idx, StreamEntryState::Failed);
+            if (!index->finish_mount(matched_gen, matched_entry_idx, assigned_str_idx)) {
                 emit_stream_log(log_fn, log_user, StreamEventKind::SyncError,
-                                matched_path.c_str(), "mount override returned an invalid streaming index");
+                                matched_path.c_str(), "mount registration failed or mapping changed");
                 return result;
             }
             if (matched_type_id == kDrawableType && stock_collection != nullptr &&
@@ -912,9 +962,6 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                 g_stock_handles[matched_raw_idx].store(saved, std::memory_order_release);
                 seh_register_stock_dependencies(game_base, assigned_str_idx, handle, stock_collection);
             }
-            index->mark_entry_state_if_generation(
-                matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
-            index->record_mount_intercept();
 
             char detail[160];
             std::snprintf(detail, sizeof(detail),
@@ -1028,8 +1075,10 @@ StreamHookInstallResult StreamHook::install(uintptr_t base,
                                             StreamIndex* index,
                                             StreamLogFn log_fn,
                                             void* log_user,
-                                            std::string* out_detail) noexcept {
+                                            std::string* out_detail,
+                                            const char* catalogue_path) noexcept {
 #if !VISE_VFS_STREAM_WIN64
+    (void)catalogue_path;
     (void)base;
     (void)index;
     (void)log_fn;
@@ -1147,6 +1196,7 @@ StreamHookInstallResult StreamHook::install(uintptr_t base,
     g_stream_hook.fn_set_object_handle  = addr_to_fn<SetObjectHandleFn>(base + kRvaSetObjectHandle);
     g_stream_hook.fn_set_resource_flag  = addr_to_fn<SetResourceFlagFn>(base + kRvaSetResourceFlag);
     g_stream_hook.index = index;
+    g_stream_hook.catalogue_path = catalogue_path;
     g_stream_hook.log_fn = log_fn;
     g_stream_hook.log_user = log_user;
     g_stream_hook.owner = this;

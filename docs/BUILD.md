@@ -1,5 +1,7 @@
 # Windows build
 
+For the Windows runtime with the engine module, follow [the complete release configuration](FORGE_RUNTIME.md#reproduce-the-local-windows-build). The standalone commands below also cover development hosts.
+
 Use CMake and CTest 3.24 or later, Visual Studio with MSVC C++20 and the Windows SDK on x64. Run from the repository root.
 
 ## Check the inputs first

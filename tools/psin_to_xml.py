@@ -912,8 +912,8 @@ def _pick_dict(explicit):
     if explicit:
         return explicit
     for candidate in (
-        Path(r"D:\Temp\gta6-decoded-xmls\joaat_dict.json"),
-        Path(r"D:\Temp\gta6-decoded-xmls\joaat_massive_dict.json"),
+        Path(r"decoded-xmls\joaat_dict.json"),
+        Path(r"decoded-xmls\joaat_massive_dict.json"),
     ):
         if candidate.is_file():
             return str(candidate)

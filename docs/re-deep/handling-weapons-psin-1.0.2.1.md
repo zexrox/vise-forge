@@ -1,6 +1,6 @@
 # Handling and weapon PSIN schemas (`1.0.2.1`)
 
-Queried `data_rpf_all_schemas.json` (2,106 `data.rpf` PSIN blobs, 4,074 structs, 15,039 members, 858 enums). Source archive recorded in that file: `F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\data.rpf`. Binary is `game_scarlett_master.exe`. Companion: [handling-weapons-psin-1.0.2.1.json](handling-weapons-psin-1.0.2.1.json).
+Queried `data_rpf_all_schemas.json` (2,106 `data.rpf` PSIN blobs, 4,074 structs, 15,039 members, 858 enums). Source archive recorded in that file: `GameData\data.rpf`. Binary is `game_scarlett_master.exe`. Companion: [handling-weapons-psin-1.0.2.1.json](handling-weapons-psin-1.0.2.1.json).
 
 Names are case-sensitive JOAAT (`joaat_exact` / `atLiteralStringHash`). A published name is a catalog string whose hash equals that JOAAT. A hash with no catalog string is shown as `_0x...`. Byte size is the `LSCH` struct size. Runtime is the member type byte. Extra `0x00000000` means the member carries no struct or enum hash. No member hash in these tables is below `0x1000` (those rows are schema markers, not fields).
 

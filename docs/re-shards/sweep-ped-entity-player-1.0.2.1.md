@@ -235,7 +235,7 @@ Every top discrepancy (all 6 `param_type_mismatch`, 7 key `noop_stub`, all 3 non
 
 ## Complete Disassembly-Verified Catalog (`1,455` Net-New Natives)
 
-Full structured evidence (including `embedded_hash_va`, per-slot `[arg+off]` decode, and `impl_va`) is persisted in `F:\temp\gta6_re\shards\re_sweep_ped_entity_player.json`.
+Full structured evidence (including `embedded_hash_va`, per-slot `[arg+off]` decode, and `impl_va`) is persisted in `research\shards\re_sweep_ped_entity_player.json`.
 
 ### `PED` (772 Net-New Verified Natives)
 

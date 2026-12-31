@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <limits>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -101,6 +102,7 @@ struct ScanStats {
     std::size_t skipped_case_collisions = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
+    bool scan_failed = false;
     bool hit_file_limit = false;
     std::vector<std::string> mounts;
     // "key kept 'winner' skipped 'loser'" — first sorted path wins.
@@ -139,7 +141,7 @@ struct VfsCounters {
 }
 
 // Normalizes a RAGE virtual path (e.g. "COMMON:\\data\\handling.meta",
-// "common:/data//handling.meta", "g:\\common.rpf") into a canonical lowercase
+// "common:/data//handling.meta", "common.rpf") into a canonical lowercase
 // lookup key of the form "<mount>:/<subpath>".
 //
 // Returns false if the path is empty, lacks a valid "<mount>:" prefix,
@@ -150,7 +152,7 @@ inline bool normalize_vfs_path(std::string_view raw, std::string& out_key) {
         return false;
     }
 
-    // Locate the mount delimiter ':' (e.g. "common:/...", "platform:/...", "g:/...")
+    // Locate the mount delimiter ':' (e.g. "common:/...", "platform:/...", "pack:/...")
     const std::size_t colon = raw.find(':');
     if (colon == std::string_view::npos || colon == 0u || colon > 64u) {
         return false;
@@ -233,7 +235,7 @@ inline bool normalize_vfs_path(std::string_view raw, std::string& out_key) {
 // Maps a relative filesystem path inside `mods/` into its canonical VFS key:
 //   mods/common/data/handling.meta   ->  common:/data/handling.meta
 //   mods/platform/levels/a/b.ymap    ->  platform:/levels/a/b.ymap
-//   mods/g/common.rpf                ->  g:/common.rpf
+//   mods/g/common.rpf                ->  <mount>:/common.rpf
 //
 // Files placed directly in `mods/` without a mount subfolder (e.g. mods/README.txt)
 // return false and are safely ignored.
@@ -389,10 +391,7 @@ public:
         }
         stats.root_exists = true;
 
-        std::filesystem::recursive_directory_iterator it(
-            scan_root,
-            std::filesystem::directory_options::skip_permission_denied,
-            ec);
+        std::filesystem::recursive_directory_iterator it(scan_root, ec);
         const std::filesystem::recursive_directory_iterator end{};
 
         while (!ec && it != end) {
@@ -491,10 +490,15 @@ public:
             }
 
             it.increment(ec);
-            if (ec) {
-                ec.clear();
-                break;
-            }
+        }
+
+        // A traversal error is not EOF. Never publish the arbitrary prefix
+        // collected before the failure, or keep stale paths from a prior scan.
+        if (ec) {
+            candidates.clear();
+            mount_set.clear();
+            stats.total_bytes = 0;
+            stats.scan_failed = true;
         }
 
         // Deterministic ordering when case-sensitive filesystems contain colliding keys.
@@ -602,10 +606,13 @@ public:
                has_overrides_.load(std::memory_order_relaxed);
     }
 
-    // Fast path checked inside hooked fiDevice::GetDevice(filename, readOnly).
-    // Returns true if `vfs_path` has a registered loose override and VFS is enabled.
+    enum class Check { indexed, readable };
+
+    // Probe only matched read requests. Writes must not fall through to stock
+    // just because their indexed destination is temporarily unavailable.
     [[nodiscard]] bool has_override(std::string_view vfs_path,
-                                    bool count_lookup = true) const {
+                                    bool count_lookup = true,
+                                    Check check = Check::indexed) const {
         if (!enabled_.load(std::memory_order_acquire) ||
             !has_overrides_.load(std::memory_order_acquire)) {
             return false;
@@ -618,14 +625,29 @@ public:
             return false;
         }
         std::shared_lock lock(mutex_);
-        if (overrides_.empty()) {
-            return false;
+        const auto it = overrides_.find(scratch_key);
+        if (it == overrides_.end()) return false;
+        if (check == Check::readable) {
+            // Snapshot the mapping, then release the lock before disk I/O.
+            const auto local = it->second;
+            const auto root = mods_root_;
+            lock.unlock();
+            const std::filesystem::path file(std::u8string_view(
+                reinterpret_cast<const char8_t*>(local.data()), local.size()));
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(file, ec)) ||
+                ec || !vfs_detail::is_path_within_root(file, root) ||
+                !std::ifstream(file, std::ios::binary)) return false;
+
+            // A rescan or disable may have won while the file was being checked.
+            lock.lock();
+            const auto current = overrides_.find(scratch_key);
+            if (!enabled() || current == overrides_.end() || current->second != local) return false;
         }
-        const bool found = (overrides_.find(scratch_key) != overrides_.end());
-        if (found && count_lookup) {
+        if (count_lookup) {
             redirect_hits_.fetch_add(1u, std::memory_order_relaxed);
         }
-        return found;
+        return true;
     }
 
     // Resolves `vfs_path` into `out_local_path`. Returns true if redirected.

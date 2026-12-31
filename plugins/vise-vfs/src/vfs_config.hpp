@@ -136,7 +136,7 @@ inline std::size_t parse_size(std::string_view raw, std::size_t fallback,
 } // namespace detail
 
 // True for normalized or raw RAGE virtual paths the tuning tracer should keep:
-// suffixes .meta .xml .ymt .zmt .pso .dat .json .rbf .bin, or a /data/ or /tune/ segment.
+// suffixes .meta .xml .ymt .zmt .pso .dat .json .rbf .bin .rel .dat581, or a /data/ or /tune/ segment.
 // Texture and audio paths (.ytd, .awc, ...) do not match unless they sit under those segments.
 inline bool is_meta_trace_path(std::string_view raw) noexcept {
     if (raw.empty() || raw.size() > 1024u) {
@@ -148,7 +148,7 @@ inline bool is_meta_trace_path(std::string_view raw) noexcept {
     auto is_slash = [](char ch) noexcept { return ch == '/' || ch == '\\'; };
 
     constexpr std::string_view kExts[] = {
-        ".meta", ".xml", ".ymt", ".zmt", ".pso", ".dat", ".json", ".rbf", ".bin"
+        ".meta", ".xml", ".ymt", ".zmt", ".pso", ".dat", ".json", ".rbf", ".bin", ".rel", ".dat581"
     };
     std::size_t name_begin = 0u;
     for (std::size_t i = 0u; i < raw.size(); ++i) {

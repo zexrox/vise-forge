@@ -17,13 +17,13 @@ This guide walks you from a clean runner directory to running **VISE** (*VI Scri
 
 ```powershell
 # 1. Preview what will be written (no disk modifications)
-.\scripts\vise-manage.ps1 install --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-windows-x64.zip --dry-run
+.\scripts\vise-manage.ps1 install --target "Runner\ReVIctory" --bundle .\VISE-Runner-Bundle-windows-x64.zip --dry-run
 
 # 2. Install VISE runtime, 1.0.2.1 native catalog, vise-menu.asi, vise-luau.asi, and scripts
-.\scripts\vise-manage.ps1 install --target "F:\gta6\ReVIctory" --bundle .\VISE-Runner-Bundle-windows-x64.zip
+.\scripts\vise-manage.ps1 install --target "Runner\ReVIctory" --bundle .\VISE-Runner-Bundle-windows-x64.zip
 
 # 3. Verify binaries, vise.ini, profiles, plugin exports, and scripts
-.\scripts\vise-manage.ps1 doctor --target "F:\gta6\ReVIctory"
+.\scripts\vise-manage.ps1 doctor --target "Runner\ReVIctory"
 ```
 
 #### Linux x64 (`xmem` / Linux Vesper via `LD_PRELOAD`)
@@ -75,7 +75,7 @@ If you prefer manual extraction or reversible staging from a local build:
 - **Reversible Staging from Source (Windows):**
   ```powershell
   powershell -ExecutionPolicy Bypass -File ./scripts/stage-victory-test.ps1 `
-    -StageDir "F:\gta6\ReVIctory" -BuildDir build -Config Release -IncludeLuau -IncludeMenu
+    -StageDir "Runner\ReVIctory" -BuildDir build -Config Release -IncludeLuau -IncludeMenu
   ```
 - **Linux Runner Details:** See the [Linux Compatibility Runner Guide](linux-runner-guide.md) for `libvise_core.so`, `libvise-luau.so`, environment variables, and `.so` plugin flags.
 
@@ -125,9 +125,9 @@ VISE ships **84** strict-validated `.luau` scripts (shared stdlib modules in [`s
    - Copy `.luau` files into `<runner_dir>/scripts/` (up to **32** active scripts by default per watched directory, `256 KiB` max each), **or**
    - Toggle via CLI:
      ```powershell
-     .\scripts\vise-manage.ps1 scripts list --target "F:\gta6\ReVIctory"
-     .\scripts\vise-manage.ps1 scripts enable leonida_tour --target "F:\gta6\ReVIctory"
-     .\scripts\vise-manage.ps1 scripts disable storm_director --target "F:\gta6\ReVIctory"
+     .\scripts\vise-manage.ps1 scripts list --target "Runner\ReVIctory"
+     .\scripts\vise-manage.ps1 scripts enable leonida_tour --target "Runner\ReVIctory"
+     .\scripts\vise-manage.ps1 scripts disable storm_director --target "Runner\ReVIctory"
      ```
 2. **Hot-reload live**: Edit and save any `.luau` file in `scripts/` — `vise-luau.asi` / `libvise-luau.so` reloads it on the next `250 ms` debounced tick. Broken syntax or init errors are rejected cleanly while the last working VM continues running.
 3. **Validate statically before launching**:
@@ -183,7 +183,7 @@ Build and study VISE's two standalone C++20 example mods using header-only [`<vi
 Run `vise-manage doctor` against your runner folder whenever something doesn't load as expected:
 
 ```powershell
-.\scripts\vise-manage.ps1 doctor --target "F:\gta6\ReVIctory"
+.\scripts\vise-manage.ps1 doctor --target "Runner\ReVIctory"
 ```
 
 `doctor` inspects core binaries, `vise.ini`, `profiles/1.0.2.1.json` + `natives.1.0.2.1.json`, PE64/ELF64 `vise_plugin_init` exports, Luau script limits, and `vise.log` warnings/errors — including any plugin crash telemetry logged by VISE's cross-platform Windows SEH / Linux POSIX fault guard (module basename + RVA + access-violation address).

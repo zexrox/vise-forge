@@ -45,6 +45,10 @@ bool is_cosmetic_light(uint32_t group) {
 void Trainer::load_vehicle_and_prop_stores() {
     auto directory = settings_file_path().parent_path();
     if (directory.empty()) directory = config_dir();
+    if (directory.empty()) {
+        log(VISE_LOG_WARN, "Garage and prop storage unavailable in this session");
+        return;
+    }
     bool garage_ok;
     bool props_ok;
     {

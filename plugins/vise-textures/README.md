@@ -27,8 +27,8 @@ Lines are prefixed with `[vise-textures]`:
 
 ```text
 vise-textures 0.1.0 loaded (GTA VI 1.0.2.1 / VISE)
-game folder: C:\Vidya\game
-textures folder: C:\Vidya\vodka\mods\textures (1 .dgtex file(s))
+game folder: Example\game
+textures folder: Example\vodka\mods\textures (1 .dgtex file(s))
 data\ttdb\props\ttdb_props_1_3.ttpf:
   adding FFFAAF03D8994415 (texture 10843) from my_basecolor.dgtex: 45056 bytes at address 0x...
   pool ready: 0 replaced, 1 added, 45056 bytes of new data, chunk table 12 -> 15 words

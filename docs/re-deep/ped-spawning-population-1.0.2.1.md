@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # GTA VI Xbox Series `1.0.2.1` — Ped Spawning (`CREATE_PED`), Bodyguards / Companion Groups, Relationship Groups & World Population Density
 
-Direct static reverse-engineering reference verified against `game_scarlett_master.exe` (Xbox Series / Scarlett `1.0.2.1`, PE64 `ImageBase=0x140000000`, `SizeOfImage=0x0B06D000`, `TimeDateStamp=0x6AF783D4`) and [`profiles/natives.1.0.2.1.json`](../../profiles/natives.1.0.2.1.json).
+Direct static reverse-engineering reference verified against `game_scarlett_master.exe` (Xbox Series / Scarlett `1.0.2.1`, PE64 `ImageBase=0x140000000`, `SizeOfImage=0x0B06D000`, `TimeDateStamp=0x6AF783D4`) and [`profiles/natives.1.0.2.1.json`](https://github.com/zexrox/vise-forge/blob/331c34c436040ece900668ce9da5e3d89cd6210f/profiles/natives.1.0.2.1.json).
 
 Machine-readable companion catalog: [ped-spawning-population-1.0.2.1.json](ped-spawning-population-1.0.2.1.json).
 

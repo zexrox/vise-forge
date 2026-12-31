@@ -45,7 +45,7 @@ struct RemovalHost {
             ++self.unexpected;
             return VISE_ERR_INVALID_ARG;
         };
-        if (hash == natives::hash::DELETE_ENTITY) {
+        if (hash == natives::hash::DELETE_VEHICLE) {
             ++self.deletes;
             if (call->arg_count != 1 || !call->args[0] || call->args[0] % 16) return reject();
             auto* target = reinterpret_cast<natives::AlignedHandle*>(call->args[0]);

@@ -19,7 +19,7 @@ The image does not keep plaintext copies of those documents in `common.rpf` or `
 
 Both trees are read. `<mod_name>` is the folder name. Patch files are not loose overrides: `vise-vfs` does not publish them as `patches:/…` or `<mod_name>:/patches/…`.
 
-Generated files go to `mods/.vise_cache/<hash>.meta`. Leave that folder alone. It is rebuilt on rescan. Paths longer than **250 bytes** are skipped, same rule as Layer 1. Keep the runner path short (`D:\GTA6\Larp\bin\` is plenty).
+Generated files go to `mods/.vise_cache/<hash>.meta`. Leave that folder alone. It is rebuilt on rescan. Paths longer than **250 bytes** are skipped, same rule as Layer 1. Keep the runner path short (`Runner\bin\` is plenty).
 
 Turn a mod off by moving its folder to `mods/patches/.disabled/<mod_name>/`, or by setting `"enabled": false` in the file. Then rescan.
 

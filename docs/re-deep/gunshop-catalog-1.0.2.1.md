@@ -1,6 +1,6 @@
 # GTA VI Xbox Series `1.0.2.1` - Gun-Shop & ItemDatabase Catalog Architecture
 
-Static reverse engineering of the GTA VI `1.0.2.1` (`game_scarlett_master.exe`, image base `0x140000000`) gun-shop and `ITEMDATABASE` catalog pipeline. All RVAs below are title-image RVAs (`VA = 0x140000000 + RVA`), verified by disassembly of the on-disk executable. No `SHOP::` namespace exists in [natives.1.0.2.1.json](../../profiles/natives.1.0.2.1.json); catalog listing, pricing, unlock checks, and UI collection filtering all route through `ITEMDATABASE`.
+Static reverse engineering of the GTA VI `1.0.2.1` (`game_scarlett_master.exe`, image base `0x140000000`) gun-shop and `ITEMDATABASE` catalog pipeline. All RVAs below are title-image RVAs (`VA = 0x140000000 + RVA`), verified by disassembly of the on-disk executable. No `SHOP::` namespace exists in [natives.1.0.2.1.json](https://github.com/zexrox/vise-forge/blob/331c34c436040ece900668ce9da5e3d89cd6210f/profiles/natives.1.0.2.1.json); catalog listing, pricing, unlock checks, and UI collection filtering all route through `ITEMDATABASE`.
 
 This reference underpins VISE's gun-shop catalog injection module (`core/include/vise/shop_catalog.hpp` / `core/src/shop_catalog.cpp`) and complements [inventory-weapons-combat-1.0.2.1.md](inventory-weapons-combat-1.0.2.1.md).
 

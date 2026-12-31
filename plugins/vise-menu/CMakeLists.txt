@@ -2,6 +2,17 @@ set(vise_menu_saved_entities_sources src/garage_store.cpp src/prop_sets.cpp)
 set(vise_menu_saved_entities_menu_sources src/garage_menu.cpp src/prop_sets_menu.cpp)
 
 if(VISE_BUILD_HOSTS OR BUILD_TESTING)
+    add_executable(vise_menu_spawn_tests tests/vehicle_spawn_tests.cpp)
+    target_include_directories(vise_menu_spawn_tests PRIVATE src)
+    target_link_libraries(vise_menu_spawn_tests PRIVATE vise::sdk)
+    target_compile_features(vise_menu_spawn_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_spawn_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_spawn_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME vise.offline.menu_spawn_acquisition COMMAND vise_menu_spawn_tests)
+
     add_executable(vise_menu_saved_entities_tests
         tests/saved_entities_tests.cpp
         ${vise_menu_saved_entities_sources}
@@ -17,6 +28,28 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
     foreach(feature IN ITEMS garage prop_sets weapon_catalog)
         add_test(NAME vise.offline.menu_${feature}_unit COMMAND vise_menu_saved_entities_tests ${feature})
     endforeach()
+
+    if(WIN32 AND TARGET vise_offline_core)
+        add_executable(vise_forge_preferences_tests tests/forge_preferences_tests.cpp
+            ${vise_menu_saved_entities_sources})
+        target_include_directories(vise_forge_preferences_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(vise_forge_preferences_tests PRIVATE vise::offline_core bcrypt)
+        target_compile_features(vise_forge_preferences_tests PRIVATE cxx_std_20)
+        if(MSVC)
+            target_compile_options(vise_forge_preferences_tests PRIVATE /W4 /permissive- /utf-8)
+        endif()
+        add_test(NAME vise.offline.forge_preferences COMMAND vise_forge_preferences_tests)
+    endif()
+
+    add_executable(vise_menu_corona_tests tests/corona_scan_tests.cpp)
+    target_include_directories(vise_menu_corona_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(vise_menu_corona_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_corona_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_corona_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME vise.offline.menu_corona_scan COMMAND vise_menu_corona_tests)
 
     add_executable(vise_menu_portable_tests
         tests/portable_logic_tests.cpp
@@ -257,6 +290,17 @@ target_compile_definitions(vise_menu_asi PRIVATE
     NOMINMAX
 )
 
+# Local test fixture. Opt in on this configure only. A normal build has
+# neither the schedule nor the associated test-camera lifetime.
+if(BUILD_TESTING)
+    add_executable(vise_inspection_schedule_tests tests/inspection_schedule_tests.cpp)
+    target_compile_features(vise_inspection_schedule_tests PRIVATE cxx_std_20)
+    add_test(NAME vise.offline.inspection_schedule COMMAND vise_inspection_schedule_tests)
+    if("$ENV{VISE_FORGE_BUILD_LOCAL_SCENES}" STREQUAL "1")
+        target_compile_definitions(vise_menu_asi PRIVATE VISE_FORGE_TEST_CUES=1)
+    endif()
+endif()
+
 target_link_libraries(vise_menu_asi PRIVATE
     vise_menu_pictures
     vise::sdk
@@ -269,10 +313,50 @@ target_link_libraries(vise_menu_asi PRIVATE
     user32
     gdi32
     d3dcompiler
+    bcrypt
 )
 
 target_compile_features(vise_menu_asi PRIVATE cxx_std_20)
 target_include_directories(vise_menu_asi PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
+
+# Explicit local opt-in. The normal Vise Forge build does not depend on
+# Vehicle Forge. Private combined builds compile Qurt23's original GPL-3.0-only
+# DSP from source. There is no extra DLL, player, plugin or Studio process.
+set(VISE_FORGE_ENGINE_SOURCE "" CACHE FILEPATH "Optional path to Vehicle Forge engine_sound/native/enginesynth.cpp")
+if(VISE_FORGE_ENGINE_SOURCE)
+    get_filename_component(vf_native "${VISE_FORGE_ENGINE_SOURCE}" DIRECTORY)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(vf_limits "${CMAKE_CURRENT_BINARY_DIR}/vf_engine_ranges.inc")
+    set(vf_defaults "${CMAKE_CURRENT_BINARY_DIR}/vf_engine_defaults.inc")
+    add_custom_command(OUTPUT "${vf_limits}" "${vf_defaults}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${vf_native}/emit_limits.py" "${vf_limits}" "${vf_defaults}"
+        DEPENDS "${vf_native}/emit_limits.py" "${vf_native}/../parameters.py"
+        VERBATIM)
+    add_library(vise_forge_engine STATIC "${VISE_FORGE_ENGINE_SOURCE}" "${vf_limits}" "${vf_defaults}"
+        src/forge_audio.cpp)
+    target_compile_features(vise_forge_engine PUBLIC cxx_std_20)
+    target_compile_definitions(vise_forge_engine PRIVATE VF_EMBEDDED_SOUND NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(vise_forge_engine PRIVATE "${vf_native}" "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(vise_forge_engine PRIVATE vise::sdk winmm bcrypt)
+    target_compile_definitions(vise_menu_asi PRIVATE VISE_FORGE_SOUND=1)
+    target_link_libraries(vise_menu_asi PRIVATE vise_forge_engine)
+    if(MSVC)
+        target_compile_options(vise_forge_engine PRIVATE /permissive- /utf-8 /fp:precise)
+        target_link_options(vise_menu_asi PRIVATE /DELAYLOAD:winmm.dll /DELAYLOAD:bcrypt.dll)
+    endif()
+    if(VISE_BUILD_HOSTS OR BUILD_TESTING)
+        add_executable(vise_menu_audio_tests tests/forge_audio_tests.cpp)
+        target_link_libraries(vise_menu_audio_tests PRIVATE vise_forge_engine vise::sdk winmm bcrypt)
+        target_include_directories(vise_menu_audio_tests PRIVATE "${vf_native}" "${CMAKE_CURRENT_BINARY_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_compile_definitions(vise_menu_audio_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        if(MSVC)
+            target_compile_options(vise_menu_audio_tests PRIVATE /W4 /permissive- /utf-8)
+        endif()
+        add_test(NAME vise.offline.engine_audio COMMAND vise_menu_audio_tests)
+    endif()
+endif()
+
 
 if(MSVC)
     target_compile_options(vise_menu_asi PRIVATE /W4 /permissive- /utf-8 /bigobj)
@@ -350,6 +434,17 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         NAME vise.offline.menu_ui_unit
         COMMAND vise_menu_ui_tests
     )
+    add_test(
+        NAME vise.offline.addon_light_routes
+        COMMAND vise_menu_ui_tests --addon-light-routes
+    )
+
+    # Do not import player-created add-on labels into localization fixtures.
+    set(ui_fixture_home "${CMAKE_CURRENT_BINARY_DIR}/menu-fixtures")
+    file(MAKE_DIRECTORY "${ui_fixture_home}")
+    set_tests_properties(vise.offline.menu_ui_unit vise.offline.addon_light_routes
+        PROPERTIES ENVIRONMENT "LOCALAPPDATA=${ui_fixture_home};APPDATA=${ui_fixture_home}"
+        ENVIRONMENT_MODIFICATION "VISE_FORGE_PROFILE_ROOT=unset:")
 
     add_executable(vise_menu_overlay_tests
         tests/overlay_tests.cpp

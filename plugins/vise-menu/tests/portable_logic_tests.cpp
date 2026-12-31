@@ -1,6 +1,7 @@
 #include "../../scarlett_image.hpp"
 #include "addon_session.hpp"
 #include "addon_removal.hpp"
+#include "addon_spawn.hpp"
 #include "addon_removal_fixture.hpp"
 #include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
@@ -4773,6 +4774,46 @@ void test_row_key_bindings_portable() {
     }
 }
 
+void test_addon_spots() {
+    using namespace vise_menu;
+    using namespace addon_spawn;
+    const auto box = footprint({-1.f, -2.5f, -0.75f}, {1.f, 2.5f, 1.1f});
+    CHECK(box.has_value());
+    if (!box) return;
+    CHECK(!footprint({}, {}));
+    CHECK(!footprint({100.f, -3.f, -1.f}, {102.f, 3.f, 1.f}));
+    CHECK(!footprint({0.f, 0.f, -1.f}, {1.f, 3.f, NAN}));
+    const vise::Vec3 p{20.f, 10.f, 6.f};
+    auto level = [](vise::Vec3) { return std::optional<float>(4.f); };
+    auto free_spot = [](vise::Vec3, float) { return true; };
+    const auto first = sample(p, 0.f, *box, 0, level, free_spot);
+    CHECK(first && first->x == p.x && first->y == p.y && std::abs(first->z - 4.87f) < 0.001f);
+    auto blocked = [p](vise::Vec3 q, float radius) {
+        return std::hypot(q.x - p.x, q.y - p.y) >= radius;
+    };
+    CHECK(!sample(p, 0.f, *box, 0, level, blocked));
+    const auto right = sample(p, 0.f, *box, 1, level, blocked);
+    const auto rotated = sample(p, 1.57079633f, *box, 2, level, blocked);
+    CHECK(right && right->x > p.x + 3.f && right->y == p.y);
+    CHECK(rotated && rotated->y < p.y - 3.f && std::abs(rotated->x - p.x) < 0.001f);
+    CHECK(!sample(p, 0.f, *box, lanes.size(), level, free_spot));
+    CHECK(!sample(p, NAN, *box, 0, level, free_spot));
+    for (float height : {-40.f, 12.f, NAN}) {
+        CHECK(!sample(p, 0.f, *box, 0, [height](vise::Vec3) { return std::optional<float>(height); }, free_spot));
+    }
+    CHECK(!sample(p, 0.f, *box, 0, [](vise::Vec3) { return std::optional<float>(); }, free_spot));
+    CHECK(!sample(p, 0.f, *box, 0, [](vise::Vec3 q) {
+        return std::optional<float>(q.y < 9.f ? 2.f : 4.f);
+    }, free_spot));
+    const auto ramp = sample(p, 0.f, *box, 0, [](vise::Vec3 q) {
+        return std::optional<float>(q.y * .1f + 3.f);
+    }, free_spot);
+    CHECK(ramp && std::abs(ramp->z - 5.07f) < .001f);
+    natives::Invoker offline{};
+    CHECK(!landing(offline, 1, p, 0.f, 0));
+    CHECK(!natives::delete_vehicle_safe(offline, {}));
+}
+
 void test_vehicle_spawn_timing() {
     vise_menu::VehicleSpawnTiming t{};
     for (int spawn = 0; spawn < 2; ++spawn) {
@@ -5025,7 +5066,7 @@ void test_addon_removal() {
     host.short_reply = 0;
     CHECK(tracked() && !addon.pending() && host.deletes == 0 && host.unexpected == 0);
 
-    host.fail_call = natives::hash::DELETE_ENTITY;
+    host.fail_call = natives::hash::DELETE_VEHICLE;
     CHECK(addon.request(host.inv, 1, false) == Result::Unavailable);
     CHECK(tracked() && !addon.pending() && host.deletes == 1);
     host.fail_call = 0;
@@ -6623,6 +6664,7 @@ int main() {
     test_forge_addon_index();
     test_addon_index();
     test_addon_removal();
+    test_addon_spots();
     test_vehicle_spawn_timing();
     test_vehicle_spawn_task_arguments();
     test_vehicle_hazard_reassert_timer();

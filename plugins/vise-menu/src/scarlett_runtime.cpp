@@ -7,6 +7,7 @@
 #include "title_tls_decode.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
+#include "corona_scan.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -996,6 +997,11 @@ bool seh_set_vehicle_plate_text(uintptr_t base,
 #endif
 }
 
+bool valid_vehicle_layout(const RawVehiclePool& out) noexcept {
+    return out.storage != 0u && out.slots != 0u && out.stride == 0x100u &&
+           out.capacity > 0u && out.capacity <= 16384u && out.mask == 0x1FFFFu;
+}
+
 bool read_raw_vehicle_pool(uintptr_t base, RawVehiclePool& out) noexcept {
     uintptr_t pool_ptr = 0u;
     if (!safe_read(base + kRvaVehiclePoolPtr, pool_ptr) || pool_ptr == 0u) {
@@ -1004,8 +1010,7 @@ bool read_raw_vehicle_pool(uintptr_t base, RawVehiclePool& out) noexcept {
     if (!safe_read(pool_ptr, out)) {
         return false;
     }
-    return out.storage != 0u && out.slots != 0u && out.stride == 0x100u &&
-           out.capacity > 0u && out.capacity <= 16384u && out.mask == 0x1FFFFu;
+    return valid_vehicle_layout(out);
 }
 
 bool read_raw_ped_pool(uintptr_t base, RawVehiclePool& out) noexcept {
@@ -1359,75 +1364,100 @@ void clear_host_target_image() noexcept {
     g_image.set_host(0u, 0u, 0u);
 }
 
-void suppress_addon_coronas(const std::vector<uint64_t>& models) noexcept {
-    if (models.empty()) return;
+bool track_addon_lights(corona::ActiveSlots& active, vise::NativeHandle vehicle, uint64_t expected) noexcept {
+    const auto base = game_image_base();
+    RawVehiclePool pool{};
+    if (!vehicle.valid() || !base || !is_exec_rva(kRvaEntityGuidLookup) ||
+        !read_raw_vehicle_pool(base, pool)) return false;
+    const auto entity = seh_resolve_entity(base, kRvaEntityGuidLookup, vehicle);
+    corona::SweepReader<ReadableRegionCache, decltype(safe_read_bytes_cached)> read(safe_read_bytes_cached);
+    return active.track(pool, entity, read, [&]() noexcept {
+        return seh_resolve_entity(base, kRvaEntityGuidLookup, vehicle) == entity;
+    }, expected);
+}
+
+bool read_light_pools(uintptr_t base, RawVehiclePool& vehicles, RawVehiclePool& lights,
+                      uintptr_t& indices, uintptr_t& owners, auto& read) noexcept {
+    uintptr_t pool{}, components{}, stride{};
+    uint32_t width{};
+    return base && read(base + kRvaVehiclePoolPtr, pool) && pool && read(pool, vehicles) &&
+        valid_vehicle_layout(vehicles) &&
+        read(base + 0x9fd66a8, pool) && pool && read(pool, lights) &&
+        lights.storage && lights.slots && lights.stride == 0x130 &&
+        lights.mask == 0x1ffff && lights.capacity && lights.capacity <= lights.mask &&
+        read(base + 0xabbdfe4, width) && width == corona::index_width &&
+        read(base + 0xabbdff0, indices) && indices &&
+        read(base + 0xabbe000, components) && components &&
+        read(components + 0x1c0, owners) && owners &&
+        read(components + 0x1c8, stride) && stride == corona::owner_stride;
+}
+
+using LightReader = corona::SweepReader<ReadableRegionCache, decltype(safe_read_bytes_cached)>;
+
+void suppress_addon_coronas(const std::vector<uint64_t>& models, corona::ActiveSlots* active) noexcept {
+    if (models.empty() || (active && active->watches.empty())) return;
     const auto base = game_image_base();
     RawVehiclePool vehicles{}, lights{};
-    uintptr_t pool{}, indices{}, components{}, owners{}, stride{};
-    uint32_t width{};
-    if (!base || !read_raw_vehicle_pool(base, vehicles) ||
-        !safe_read(base + 0x9fd66a8, pool) || !safe_read(pool, lights) ||
-        !lights.storage || !lights.slots || lights.stride != 0x130 ||
-        lights.mask != 0x1ffff || !lights.capacity || lights.capacity > lights.mask ||
-        !safe_read(base + 0xabbdfe4, width) || width != 51 ||
-        !safe_read(base + 0xabbdff0, indices) || !indices ||
-        !safe_read(base + 0xabbe000, components) || !components ||
-        !safe_read(components + 0x1c0, owners) || !owners ||
-        !safe_read(components + 0x1c8, stride) || stride != 0xf0) return;
-
-    std::array<uint32_t, 16384> slots;
-    if (!safe_read_bytes(vehicles.slots, slots.data(), vehicles.capacity * 4)) return;
-    // A script tick can run many times in one frame. Reuse checked ranges
-    // within this sweep only. The SEH guard still covers each individual read.
-    std::array<ReadableRegionCache, 64> regions{};
-    size_t ranges = 0;
-    auto read = [&](uintptr_t address, auto& value) {
-        for (size_t r = 0; r < ranges; ++r) {
-            auto& range = regions[r];
-            if (address >= range.base && address < range.end)
-                return safe_read_bytes_cached(address, &value, sizeof(value), range);
+    uintptr_t indices{}, owners{};
+    if (active) {
+        // VirtualQuery of a large committed game region may take several
+        // milliseconds. Amortise *range checks* on this thread only. No
+        // object address, model, occupancy or owner is reused, and writes
+        // still check current page protection before the first write.
+#if defined(_MSC_VER)
+        thread_local LightReader read(safe_read_bytes_cached);
+        thread_local uintptr_t last_base{};
+        thread_local ULONGLONG last{}, refresh{};
+        const auto now = GetTickCount64();
+        if (base != last_base || now - last > 512 || !active->follow) {
+            read.reset();
+            last_base = base;
+            refresh = now;
+        } else if (now - refresh >= 250) {
+            read.retire_range();
+            refresh = now;
         }
-        if (ranges == regions.size()) return safe_read(address, value);
-        return safe_read_bytes_cached(address, &value, sizeof(value), regions[ranges++]);
-    };
-    for (size_t i = 0; i < vehicles.capacity; ++i) {
-        if ((slots[i] & vehicles.mask) != vehicles.mask) continue;
-        const uintptr_t entity = vehicles.storage + i * vehicles.stride;
-        uintptr_t model{};
-        uint64_t hash{};
-        uint32_t ecs{};
-        if (!read(entity + 0x20, model) ||
-            !read(model + 0x60, hash) ||
-            std::find(models.begin(), models.end(), hash) == models.end() ||
-            !read(entity + 0x9c, ecs) || (ecs & 0x3e0000) != 0x40000 ||
-            (ecs & vehicles.mask) != i) continue;
-        uint16_t slot{};
-        if (!read(indices + 2 * (width * i + 0x1c), slot) || slot == 0xffff) continue;
-        const auto owner = owners + slot * stride;
-        uintptr_t vt{}, tagged{}, list{};
-        uint32_t count{}, cap{};
-        if (!read(owner, vt) || vt != base + 0x6544bb0 ||
-            !read(owner + 8, tagged) || (tagged & ~uintptr_t(15)) != entity ||
-            !read(owner + 0x78, cap) || !read(owner + 0x7c, count) ||
-            count > cap || cap > 256 || !read(owner + 0x80, list) || !list) continue;
-        for (uint32_t k = 0; k < count; ++k) {
-            uintptr_t light{}, current{};
-            if (!read(list + k * 8, light) || light < lights.storage) continue;
-            const auto delta = light - lights.storage;
-            const auto j = delta / lights.stride;
-            uint32_t state{}, key{}, check{};
-            float size{};
-            if (delta % lights.stride || j >= lights.capacity ||
-                !read(lights.slots + j * 4, state) || (state & lights.mask) != lights.mask ||
-                !read(light + 0xa0, key) || ((key >> 22) & 7) > 1 ||
-                !read(light + 0xa8, size) || !(size > 0.f) ||
-                !read(entity + 0x9c, check) || check != ecs ||
-                !read(owner + 0x80, current) || current != list ||
-                !read(list + k * 8, current) || current != light ||
-                !read(lights.slots + j * 4, check) || check != state) continue;
-            safe_write(light + 0xa8, 0.f);
+        last = now;
+#else
+        LightReader read(safe_read_bytes_cached);
+#endif
+        if (!read_light_pools(base, vehicles, lights, indices, owners, read)) {
+            read.reset();
+            return;
         }
+        WritableRegionCache permissions{};
+        auto write = [&](uintptr_t at, float value) noexcept {
+            safe_write_cached(at, value, permissions);
+        };
+        corona::suppress(models, vehicles, lights, {}, indices, owners,
+                         base + 0x6544bb0, read, write, active);
+        return;
     }
+    LightReader read(safe_read_bytes_cached);
+    if (!read_light_pools(base, vehicles, lights, indices, owners, read)) return;
+    std::array<uint32_t, corona::ActiveSlots::limit> slots;
+    if (!safe_read_bytes(vehicles.slots, slots.data(), vehicles.capacity * 4)) return;
+    corona::suppress(models, vehicles, lights, {slots.data(), vehicles.capacity},
+                     indices, owners, base + 0x6544bb0, read, safe_write<float>);
+}
+
+bool inspect_vehicle_lights(vise::NativeHandle vehicle, uint64_t expected, corona::Inspection& result) noexcept {
+    result = {};
+    if (!vehicle.valid() || !expected || !is_exec_rva(kRvaEntityGuidLookup)) return false;
+    const auto base = game_image_base();
+    RawVehiclePool vehicles{}, lights{};
+    uintptr_t indices{}, owners{};
+    LightReader read(safe_read_bytes_cached);
+    if (!read_light_pools(base, vehicles, lights, indices, owners, read)) return false;
+    corona::ActiveSlots target{};
+    const auto entity = seh_resolve_entity(base, kRvaEntityGuidLookup, vehicle);
+    target.track(vehicles, entity, read, [&]() noexcept {
+        return seh_resolve_entity(base, kRvaEntityGuidLookup, vehicle) == entity;
+    });
+    if (target.watches.size() != 1) return false;
+    corona::suppress({&expected, 1}, vehicles, lights, {}, indices, owners, base + 0x6544bb0,
+                     read, [](uintptr_t, float) noexcept {}, &target, &result);
+    return result.acquired && !result.overflow;
 }
 
 uintptr_t game_image_base() noexcept {
@@ -1813,7 +1843,7 @@ static bool pool_entity_guid_ready_for_exists(uintptr_t base,
 
 bool vehicle_spawner_ready() noexcept {
     const uintptr_t base = game_image_base();
-    return base != 0u && is_exec_rva(kRvaVehicleCreateSubmit) && is_exec_rva(kRvaEntityToGuid);
+    return base != 0u && is_exec_rva(kRvaVehicleCreateSubmit) && is_exec_rva(kRvaVehicleResolve);
 }
 
 bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
@@ -1829,9 +1859,16 @@ bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
     out.capacity = raw.capacity;
     out.slots = raw.slots;
     out.mask = raw.mask;
-    out.states.resize(raw.capacity);
-    return safe_read_bytes(raw.slots, out.states.data(),
-                           out.states.size() * sizeof(uint32_t));
+    try {
+        out.states.resize(raw.capacity);
+        out.phases.resize(raw.capacity);
+    } catch (...) {
+        out = {};
+        return false;
+    }
+    RawVehiclePool current{};
+    return safe_read_bytes(raw.slots, out.states.data(), out.states.size() * sizeof(uint32_t)) &&
+           read_raw_vehicle_pool(base, current) && spawn::same_pool(out, current);
 }
 
 bool submit_vehicle_create(uint64_t model_hash,
@@ -1863,88 +1900,30 @@ bool submit_vehicle_create(uint64_t model_hash,
 }
 
 int find_spawned_vehicle(const natives::Invoker& inv,
-                         const VehiclePoolSnapshot& before,
+                         VehiclePoolSnapshot& before,
                          uint64_t model_hash,
                          vise::Vec3 target_pos,
-                         vise::NativeHandle& out_vehicle) noexcept {
+                         vise::NativeHandle& out_vehicle,
+                         bool addon_area_clear) noexcept {
     note_vehicle_pool_scan();
     out_vehicle = {};
     const uintptr_t base = game_image_base();
-    RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !is_exec_rva(kRvaEntityGuidLookup) ||
-        !read_raw_vehicle_pool(base, raw)) {
+    auto pool_stable = [&] {
+        RawVehiclePool pool{};
+        return read_raw_vehicle_pool(base, pool) && spawn::same_pool(before, pool);
+    };
+    if (!base || !is_exec_rva(kRvaVehicleResolve) || !pool_stable()) return -1;
+    std::vector<uint32_t> after;
+    try {
+        after.resize(before.capacity);
+    } catch (...) {
         return -1;
     }
-    if (raw.storage != before.storage || raw.slots != before.slots ||
-        raw.capacity != before.capacity || before.states.size() != raw.capacity) {
-        return -1;
-    }
-
-    std::vector<uint32_t> after(raw.capacity);
-    if (!safe_read_bytes(raw.slots, after.data(), after.size() * sizeof(uint32_t))) {
-        return -1;
-    }
-
-    int matches = 0;
-    for (size_t i = 0; i < after.size(); ++i) {
-        if (after[i] == before.states[i] || (after[i] & raw.mask) == raw.mask) {
-            continue;
-        }
-        const uintptr_t entity_addr = raw.storage + i * raw.stride;
-        uint8_t ent_type = 0u;
-        uintptr_t archetype = 0u;
-        uint64_t ent_model = 0u;
-        if (!safe_read(entity_addr + 0x30u, ent_type) || ent_type != 2u ||
-            !safe_read(entity_addr + 0x20u, archetype) || archetype == 0u ||
-            !safe_read(archetype + 0x60u, ent_model) || ent_model != model_hash) {
-            continue;
-        }
-
-        const auto guid = seh_entity_to_guid(base, entity_addr);
-        // Reject unsettled all-ones guid lanes before calling DOES_ENTITY_EXIST
-        // (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501 on half-built pool slots).
-        const bool guid_sane = guid.valid() &&
-            guid.lo != ~0ull && guid.hi != ~0ull &&
-            static_cast<uint32_t>(guid.lo) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.lo >> 32u) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi) != 0xFFFFFFFFu &&
-            static_cast<uint32_t>(guid.hi >> 32u) != 0xFFFFFFFFu;
-        if (!guid_sane || seh_resolve_entity(base, kRvaEntityGuidLookup, guid) != entity_addr) {
-            continue;
-        }
-
-        // A newly allocated slot can already have a GUID and model while the
-        // virtual method that DOES_ENTITY_EXIST dispatches to is still unset.
-        // Poll again once the GUID, slot generation, and dispatch target agree.
-        uintptr_t vtable = 0u;
-        uintptr_t exists_method = 0u;
-        uint32_t current_state = 0u;
-        if (!safe_read(entity_addr, vtable) || vtable < base ||
-            !game_image().contains(vtable - base, 2u * sizeof(uintptr_t)) ||
-            !safe_read(vtable + sizeof(uintptr_t), exists_method) || exists_method < base ||
-            !is_exec_rva(exists_method - base) ||
-            !safe_read(raw.slots + i * sizeof(uint32_t), current_state) || current_state != after[i] ||
-            !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
-            continue;
-        }
-
-        const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, guid, true);
-        if (!finite_vec3(pos)) {
-            continue;
-        }
-        const float dist = std::hypot(pos.x - target_pos.x,
-                                      pos.y - target_pos.y,
-                                      pos.z - target_pos.z);
-        if (dist > 25.0f) {
-            continue;
-        }
-
-        out_vehicle = guid;
-        if (++matches > 1) {
-            return 2;
-        }
-    }
-    return matches;
+    if (!safe_read_bytes(before.slots, after.data(), after.size() * sizeof(uint32_t))) return -1;
+    return spawn::acquire(inv, before, after, model_hash, target_pos, addon_area_clear, out_vehicle,
+        [](uintptr_t address, auto& value) { return safe_read(address, value); },
+        [base](vise::NativeHandle h) { return seh_resolve_entity(base, kRvaVehicleResolve, h); },
+        pool_stable);
 }
 
 bool find_nearest_empty_vehicle(const natives::Invoker& inv,

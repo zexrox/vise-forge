@@ -1,6 +1,7 @@
 #pragma once
 
 #include "natives.hpp"
+#include "vehicle_spawn.hpp"
 #include "object_ped_catalog.hpp"
 
 #include <algorithm>
@@ -11,7 +12,10 @@
 #include <vector>
 
 namespace vise_menu::scarlett {
-void suppress_addon_coronas(const std::vector<uint64_t>& models) noexcept;
+namespace corona { struct ActiveSlots; struct Admission; struct Inspection; }
+bool inspect_vehicle_lights(vise::NativeHandle vehicle, uint64_t expected, corona::Inspection& result) noexcept;
+bool track_addon_lights(corona::ActiveSlots& active, vise::NativeHandle vehicle, uint64_t expected) noexcept;
+void suppress_addon_coronas(const std::vector<uint64_t>& models, corona::ActiveSlots* active = nullptr) noexcept;
 
 // Prefer Core's matched 1.0.2.1 image. Without a host base, search once per
 // session for an executable PE64 mapping with the expected timestamp and RVAs.
@@ -128,15 +132,6 @@ enum class BankCreditStatus : int {
 // ---------------------------------------------------------------------------
 // Vehicle Spawner & Pool Inspection (GTA VI 1.0.2.1 async Scarlett spawner)
 // ---------------------------------------------------------------------------
-struct VehiclePoolSnapshot {
-    uintptr_t storage = 0;
-    uint32_t stride = 0;
-    uint32_t capacity = 0;
-    uintptr_t slots = 0;
-    uint32_t mask = 0;
-    std::vector<uint32_t> states;
-};
-
 // Counts raw vehicle-pool walks (snapshot, spawned-vehicle diff, nearby scan).
 // Vehicle Cannon must not touch this. Tests reset it to catch a regression.
 [[nodiscard]] inline std::uint64_t& vehicle_pool_scan_count() noexcept {
@@ -162,10 +157,11 @@ inline void note_vehicle_pool_scan() noexcept {
 // Compares current vehicle pool against `before` and returns:
 //   -1 if pool moved/invalid, 0 if still pending, 1 if unique match found, 2 if ambiguous.
 [[nodiscard]] int find_spawned_vehicle(const natives::Invoker& inv,
-                                       const VehiclePoolSnapshot& before,
+                                       VehiclePoolSnapshot& before,
                                        uint64_t model_hash,
                                        vise::Vec3 target_pos,
-                                       vise::NativeHandle& out_vehicle) noexcept;
+                                       vise::NativeHandle& out_vehicle,
+                                       bool addon_area_clear = false) noexcept;
 
 // Finds the closest empty vehicle within max_distance meters of player_pos.
 // The raw pool can omit a Vehicle Forge add-on, so `tracked` (the last add-on

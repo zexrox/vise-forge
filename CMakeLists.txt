@@ -5,7 +5,7 @@ set(VISE_PROFILE_INPUT "${PROJECT_SOURCE_DIR}/profiles" CACHE PATH "Local author
 
 # Embedded in the runtime and compared with GitHub releases/latest.
 # Release builds pass -DVISE_RELEASE_VERSION=<tag without a leading v>.
-set(VISE_RELEASE_VERSION "0.9.10-forge.1" CACHE STRING
+set(VISE_RELEASE_VERSION "0.9.10-forge.19" CACHE STRING
     "Release version embedded in VISE and compared with GitHub releases/latest")
 if(NOT VISE_RELEASE_VERSION MATCHES "^[0-9A-Za-z.+-]+$")
     message(FATAL_ERROR "VISE_RELEASE_VERSION must be a semver-like token without spaces")
@@ -99,4 +99,13 @@ if(VISE_BUILD_LUAU_PLUGIN)
         set(CPACK_SYSTEM_NAME "windows-x64")
     endif()
     include(CPack)
+endif()
+
+# This mod owns no fallback proxy. Its immutable bindings need both linked
+# plugins and the authorized local profiles, which may be absent in a normal
+# source checkout. Keep all existing adapter targets available independently.
+if(WIN32 AND TARGET vise_core_dll AND TARGET vise_vfs_asi AND TARGET vise_menu_asi
+        AND EXISTS "${VISE_PROFILE_INPUT}/1.0.2.1.json"
+        AND EXISTS "${VISE_PROFILE_INPUT}/natives.1.0.2.1.json")
+    add_subdirectory(adapters/vehicle_forge)
 endif()

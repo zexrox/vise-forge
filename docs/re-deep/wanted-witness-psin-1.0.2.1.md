@@ -1,6 +1,6 @@
 # Wanted / witness PSIN schemas (`1.0.2.1`)
 
-Queried `data_rpf_all_schemas.json` (2,106 `data.rpf` PSIN blobs, 4,074 structs, 15,039 members, 858 enums, 220 bitset rows) and `joaat_dict.json`. Source archive recorded in the schema file: `F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\data.rpf`. Binary is `game_scarlett_master.exe`. Names are joaat hits. A hash with no dictionary string stays `_0x...`.
+Queried `data_rpf_all_schemas.json` (2,106 `data.rpf` PSIN blobs, 4,074 structs, 15,039 members, 858 enums, 220 bitset rows) and `joaat_dict.json`. Source archive recorded in the schema file: `GameData\data.rpf`. Binary is `game_scarlett_master.exe`. Names are joaat hits. A hash with no dictionary string stays `_0x...`.
 
 `WitnessInformation` (`0x2DD328F8`) is a member name, type `struct`. It is not its own structure hash. Two layouts are stored under that member. `0x1F112A50` is value 3 of enum `0xABAF2708`, the bitset `Flags` points at on the 28-byte record.
 

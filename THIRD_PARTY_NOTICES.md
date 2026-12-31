@@ -9,7 +9,7 @@ Keep the [VISE MIT license](LICENSE.upstream), [example license](examples/cpp-te
 The fork adds file access, session and menu changes and player packaging.
 Its MIT grant applies only to rights held by the respective licensors.
 
-The [six-file player packager](tools/Package-Forge.py) includes the four x64
+The [seven-file player packager](tools/Package-Forge.py) includes the five x64
 programs, two profiles, a manifest and `licenses/`. Keep the whole directory
 with the components. The checked-out branch omits the profiles and the
 [five pinned headers](tools/native-headers.json). Git history includes the
@@ -79,3 +79,7 @@ SDK must be assessed even when inputs are absent from a source snapshot.
   and [Visual Studio list](https://learn.microsoft.com/en-us/visualstudio/releases/vs18/redistribution)
   for the applicable build. The package supplies only linked release output.
   No toolchain or separate runtime package is included.
+
+## Windows archive with engine synthesis
+
+The combined menu plugin includes the GPL-3.0-only Vehicle Forge engine model by Qurt23 and Vehicle Forge contributors. Keep the GPL text in licenses/VehicleForge.txt and the component notices alongside the runtime. The fork's MIT terms continue to cover its MIT sources. The corresponding [build sources](https://github.com/zexrox/vise-forge/releases/download/v0.9.10-forge.19/Vise-Forge-0.9.10-forge.19-source.zip) include the matching engine inputs and instructions. See [pinned upstream inputs](docs/EXTERNAL_NATIVE_INPUTS.md) and the [runtime notice](docs/licenses/Runtime.txt).

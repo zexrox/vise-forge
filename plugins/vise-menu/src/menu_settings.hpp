@@ -33,6 +33,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include "../../forge_preferences.hpp"
 #else
 #include <unistd.h>
 
@@ -710,6 +711,9 @@ inline void probe_menu_toggle_kerosene_asi() noexcept {
 namespace menu_settings_detail {
 
 [[nodiscard]] inline bool is_safe_settings_path(const std::filesystem::path& path) noexcept {
+#ifdef _WIN32
+    if (forge_preferences::active()) return forge_preferences::safe_file(path);
+#endif
     if (path.empty()) {
         return false;
     }
@@ -749,6 +753,9 @@ namespace menu_settings_detail {
 // Ensures game crashes mid-write never corrupt saved settings or bookmarks.
 [[nodiscard]] inline bool atomic_write_text_file(const std::filesystem::path& target,
                                                  std::string_view content) {
+#ifdef _WIN32
+    if (forge_preferences::active()) return forge_preferences::write_text(target, content);
+#endif
     if (!is_safe_settings_path(target)) {
         return false;
     }
@@ -970,11 +977,16 @@ inline void retarget_settings_filename_case(std::filesystem::path& file_path) {
 
 } // namespace menu_settings_detail
 
-// Resolves `vise-menu-settings.json` next to `vise-menu.asi` (module_file_path),
+// The mods adapter inventories every file alongside the plugin at startup.
+// Other integrations resolve `vise-menu-settings.json` next to `vise-menu.asi`,
 // falling back to `<fallback_dir>/vise-menu-settings.json`.
 [[nodiscard]] inline std::filesystem::path resolve_settings_path_from_paths(
     const std::filesystem::path& module_file_path,
     const std::filesystem::path& fallback_dir) {
+#ifdef _WIN32
+    if (const auto base = forge_preferences::directory(module_file_path.parent_path().parent_path()))
+        return forge_preferences::child(*base, kSettingsFileName);
+#endif
     if (!module_file_path.empty()) {
         const auto mod_dir = module_file_path.parent_path();
         if (!mod_dir.empty()) {

@@ -67,6 +67,8 @@
 #include <vise_luau.h>
 #include <vise_startup_vfs.h>
 #include "../../plugins/vise-vfs/src/provider_session.hpp"
+#include "../../plugins/forge_preferences.hpp"
+#include "../../plugins/vise-menu/src/forge_vise_ini.hpp"
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include "pause_input.hpp"
@@ -7140,7 +7142,8 @@ public:
     CoreRuntime(const CoreRuntime&) = delete;
     CoreRuntime& operator=(const CoreRuntime&) = delete;
 
-    int bootstrap(const wchar_t* root_dir)
+    int bootstrap(const wchar_t* root_dir, uint32_t original_size=0, uint32_t direct_size=0,
+                  uint32_t direct_stamp=0)
     {
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
         if (active_)
@@ -7213,7 +7216,15 @@ public:
         }
 
         TraceConfig trace_config;
-        const auto config_result = load_runtime_config(root_path / L"vise.ini", trace_config);
+        auto config_result = load_runtime_config(root_path / L"vise.ini", trace_config);
+        const auto private_ini = forge_preferences::ini(root_path);
+        if (private_ini) {
+            std::string text;
+            if (forge_preferences::read_ini(*private_ini, text))
+                forge_preferences::apply_menu_overrides(config_result.config, text);
+            else
+                log(VISE_LOG_WARN, "vise settings: private preferences unavailable, keeping startup settings");
+        }
         vise::core::CoreConfig config{};
         if (config_result.ok) {
             config = config_result.config;
@@ -7237,6 +7248,29 @@ public:
                              std::memory_order_relaxed);
 
         auto loaded = load_profiles_and_maps(root_path / utf8_to_path(config.profiles_dir));
+        if (direct_size) {
+            // The native adapter checked both exact files and their common layout.
+            // Specialize a private profile copy for the main image only. Never pass
+            // this profile to the classic process search or startup coordinator.
+            std::vector<vise::core::Profile> direct;
+            for (const auto& source : loaded.profiles) {
+                if (source.pe_image_size != original_size || source.coff_timestamp != direct_stamp ||
+                    !source.script_tick || source.script_tick->prologue.empty() || !source.identity_verified)
+                    continue;
+                auto converted=source;
+                converted.pe_image_size=direct_size;
+                converted.integration_verified=false;
+                if (vise::core::match_mapped_pe_for_profile(GetModuleHandleW(nullptr),direct_size,converted))
+                    direct.push_back(std::move(converted));
+            }
+            if (direct.size()!=1) {
+                log(VISE_LOG_ERROR,"Native Setup title did not match exactly one verified source profile");
+                close_log();
+                return 0;
+            }
+            loaded.profiles=std::move(direct);
+            log(VISE_LOG_INFO,"Native Setup direct image matched verified source layout");
+        }
 
         g_loaded_plugins.store(0u, std::memory_order_relaxed);
         g_failed_plugins.store(0u, std::memory_order_relaxed);
@@ -7265,8 +7299,9 @@ public:
                                   root_path,
                                   config,
                                   trace_config,
+                                  private_ini,
                                   std::move(loaded.profiles),
-                                  std::move(loaded.native_maps));
+                                  std::move(loaded.native_maps), direct_size);
         } catch (...) {
             log(VISE_LOG_ERROR, "failed to spawn vise_core worker thread");
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
@@ -7546,8 +7581,10 @@ private:
     void worker_main(std::filesystem::path root_path,
                      vise::core::CoreConfig config,
                      TraceConfig trace_config,
+                     std::optional<std::filesystem::path> private_ini,
                      std::vector<vise::core::Profile> profiles,
-                     std::vector<vise::core::NativeMapParseResult> native_maps)
+                     std::vector<vise::core::NativeMapParseResult> native_maps,
+                     uint32_t direct_size)
     {
         std::optional<vise::core::QolWorker> qol_worker;
         if (config.hide_cursor || config.auto_skip_intro) {
@@ -7765,6 +7802,16 @@ private:
             bool warned_unmatched = false;
 
             while (true) {
+                if (direct_size) {
+                    matched_profile=&profiles.front();
+                    match=vise::core::match_mapped_pe_for_profile(GetModuleHandleW(nullptr),direct_size,*matched_profile);
+                    if (!match) {
+                        log(VISE_LOG_ERROR,"Direct title profile changed before initialization");
+                        g_state.store(VISE_CORE_FAILED, std::memory_order_release);
+                        return;
+                    }
+                    break;
+                }
                 const void* hint_base = nullptr;
                 uint64_t hint_size = 0;
                 {
@@ -8039,6 +8086,11 @@ private:
                 }
             }
 
+            if (direct_size && (!named_natives || unverified_natives)) {
+                log(VISE_LOG_ERROR,"Direct title native catalogue is incomplete. Plugins not started.");
+                g_state.store(VISE_CORE_FAILED, std::memory_order_release);
+                return;
+            }
             const auto pdata_discovered =
                 discover_pdata_native_handlers(matched_base, match->identity.image_size);
             for (const auto& item : pdata_discovered) {
@@ -9796,6 +9848,7 @@ private:
                 vise::offline::Core& core_ref;
                 CoreRuntime* runtime_ptr;
                 std::filesystem::path ini_path;
+                bool private_settings;
                 std::optional<vise::core::QolWorker>& qol_ref;
                 std::mutex mu;
                 vise::offline::Core::ViseSettingsValues cached{};
@@ -9950,11 +10003,13 @@ private:
                 ViseSettingsBridgeGuard(vise::offline::Core& core_in,
                                         CoreRuntime* runtime_in,
                                         std::filesystem::path ini_in,
+                                        const std::optional<std::filesystem::path>& private_path,
                                         const vise::core::CoreConfig& cfg,
                                         std::optional<vise::core::QolWorker>& qol_in)
                     : core_ref(core_in)
                     , runtime_ptr(runtime_in)
-                    , ini_path(std::move(ini_in))
+                    , ini_path(private_path.value_or(std::move(ini_in)))
+                    , private_settings(private_path.has_value())
                     , qol_ref(qol_in)
                 {
                     cached.hide_cursor = cfg.hide_cursor;
@@ -9983,29 +10038,37 @@ private:
                             std::scoped_lock lk(self.mu);
                             const auto prev = self.cached;
                             std::string content;
-                            std::error_code ec;
-                            const bool existed = std::filesystem::exists(self.ini_path, ec);
-                            if (ec) {
-                                if (self.runtime_ptr)
-                                    self.runtime_ptr->log(VISE_LOG_WARN,
-                                                          "vise settings: could not stat vise.ini; skipping save");
-                                return false;
-                            }
-                            if (existed) {
-                                std::ifstream in(self.ini_path, std::ios::binary);
-                                if (!in.is_open()) {
+                            if (self.private_settings) {
+                                if (!forge_preferences::read_ini(self.ini_path, content)) {
                                     if (self.runtime_ptr)
-                                        self.runtime_ptr->log(VISE_LOG_WARN,
-                                                              "vise settings: could not open vise.ini for reading; skipping save");
+                                        self.runtime_ptr->log(VISE_LOG_WARN, "vise settings: private read failed");
                                     return false;
                                 }
-                                content.assign(std::istreambuf_iterator<char>(in),
-                                               std::istreambuf_iterator<char>());
-                                if (in.bad()) {
+                            } else {
+                                std::error_code ec;
+                                const bool existed = std::filesystem::exists(self.ini_path, ec);
+                                if (ec) {
                                     if (self.runtime_ptr)
                                         self.runtime_ptr->log(VISE_LOG_WARN,
-                                                              "vise settings: read error on vise.ini; skipping save");
+                                                              "vise settings: could not stat vise.ini; skipping save");
                                     return false;
+                                }
+                                if (existed) {
+                                    std::ifstream in(self.ini_path, std::ios::binary);
+                                    if (!in.is_open()) {
+                                        if (self.runtime_ptr)
+                                            self.runtime_ptr->log(VISE_LOG_WARN,
+                                                                  "vise settings: could not open vise.ini for reading; skipping save");
+                                        return false;
+                                    }
+                                    content.assign(std::istreambuf_iterator<char>(in),
+                                                   std::istreambuf_iterator<char>());
+                                    if (in.bad()) {
+                                        if (self.runtime_ptr)
+                                            self.runtime_ptr->log(VISE_LOG_WARN,
+                                                                  "vise settings: read error on vise.ini; skipping save");
+                                        return false;
+                                    }
                                 }
                             }
                             const auto bstr = [](bool b) -> std::string_view { return b ? "true" : "false"; };
@@ -10039,26 +10102,34 @@ private:
                             if (v.game_ui_text != prev.game_ui_text)
                                 content = rewrite_ini_key(content, "game_ui_text", bstr(v.game_ui_text));
 
-                            std::filesystem::path tmp_path = self.ini_path;
-                            tmp_path += L".tmp";
-                            bool write_ok = false;
-                            {
-                                std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-                                if (out.is_open()) {
-                                    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-                                    out.flush();
-                                    write_ok = out.good();
+                            if (self.private_settings) {
+                                if (!forge_preferences::write_ini(self.ini_path, content)) {
+                                    if (self.runtime_ptr)
+                                        self.runtime_ptr->log(VISE_LOG_WARN, "vise settings: private save failed");
+                                    return false;
                                 }
-                            }
-                            if (!write_ok ||
-                                !MoveFileExW(tmp_path.c_str(), self.ini_path.c_str(),
-                                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                                std::error_code rm_ec;
-                                std::filesystem::remove(tmp_path, rm_ec);
-                                if (self.runtime_ptr)
-                                    self.runtime_ptr->log(VISE_LOG_WARN,
-                                                          "vise settings: failed to save vise.ini atomically");
-                                return false;
+                            } else {
+                                std::filesystem::path tmp_path = self.ini_path;
+                                tmp_path += L".tmp";
+                                bool write_ok = false;
+                                {
+                                    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+                                    if (out.is_open()) {
+                                        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+                                        out.flush();
+                                        write_ok = out.good();
+                                    }
+                                }
+                                if (!write_ok ||
+                                    !MoveFileExW(tmp_path.c_str(), self.ini_path.c_str(),
+                                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                                    std::error_code rm_ec;
+                                    std::filesystem::remove(tmp_path, rm_ec);
+                                    if (self.runtime_ptr)
+                                        self.runtime_ptr->log(VISE_LOG_WARN,
+                                                              "vise settings: failed to save vise.ini atomically");
+                                    return false;
+                                }
                             }
                             self.cached = v;
                             if (v.update_reminder != prev.update_reminder) {
@@ -10101,7 +10172,7 @@ private:
                 {
                     core_ref.set_vise_settings_backend(nullptr);
                 }
-            } vise_settings_bridge_guard(core, this, root_path / L"vise.ini", config, qol_worker);
+            } vise_settings_bridge_guard(core, this, root_path / L"vise.ini", private_ini, config, qol_worker);
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,
@@ -10513,7 +10584,7 @@ private:
 
             const auto report = manager.load_directory(plugins_dir, package_exclusions);
             StartupRetirement startup_retirement;
-            const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
+            const bool coordinator_1021 = !direct_size && matched_profile->build == "1.0.2.1" &&
                                           match->identity.image_size == 184995840u &&
                                           match->identity.coff_timestamp == 0x6AF783D4u;
             startup_participation.prepare(
@@ -11470,6 +11541,20 @@ VISE_CORE_API void VISE_CALL vise_core_note_game_input_fallback_suppressed(void)
 {
     if (g_vise_note_game_input_fallback != nullptr)
         g_vise_note_game_input_fallback();
+}
+
+// Internal contract of the verified native mod. No caller-supplied module
+// address, no changes to classic profile matching or to the game executable.
+VISE_CORE_API int VISE_CALL vise_core_bootstrap_direct(const wchar_t* root_dir, uint32_t original_size,
+                                                       uint32_t generated_size, uint32_t timestamp)
+{
+    if (!root_dir || !*root_dir || !original_size || generated_size<=original_size ||
+        generated_size-original_size>128u*1024u*1024u || !timestamp) return 0;
+    try {
+        return runtime().bootstrap(root_dir,original_size,generated_size,timestamp);
+    } catch (...) {
+        return 0;
+    }
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

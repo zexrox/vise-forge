@@ -3,6 +3,10 @@
 #include "menu_overlay.hpp"
 #include "plugin_menu_registry.hpp"
 #include "trainer.hpp"
+#if defined(VISE_FORGE_SOUND)
+#include "forge_audio.hpp"
+#include <exception>
+#endif
 
 #include <vise.hpp>
 
@@ -18,6 +22,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
+#ifdef VISE_FORGE_TEST_CUES
+#include "../tests/inspection_schedule.hpp"
 #endif
 
 namespace {
@@ -48,7 +55,13 @@ struct PluginRuntime {
     bool overlay_started = false;
 
     vise_menu::Trainer trainer;
+#if defined(VISE_FORGE_SOUND)
+    std::unique_ptr<vise_menu::sound::Runtime> engines;
+#endif
     vise_menu::MenuUi ui;
+#ifdef VISE_FORGE_TEST_CUES
+    vise_menu::test_cues::Schedule test_run;
+#endif
 
     // Cross-thread bridge: script thread queues toasts/settings; overlay thread drains
     // them inside the hud_provider callback right before MenuUi::render().
@@ -165,6 +178,16 @@ void VISE_CALL on_script_tick(void* user, double dt_seconds) {
     }
     try {
         rt->trainer.on_script_tick(dt_seconds);
+#if defined(VISE_FORGE_SOUND)
+        if (rt->engines) {
+            const bool active = rt->trainer.is_game_foreground() && !rt->trainer.game_paused();
+            if (const auto* note = rt->engines->tick(active,rt->trainer.last_spawned_vehicle_for_audio())) {
+                std::lock_guard lock(rt->ui_bridge_mutex);
+                if (rt->pending_toasts.size() >= 8) rt->pending_toasts.pop_front();
+                rt->pending_toasts.emplace_back(note);
+            }
+        }
+#endif
     } catch (...) {
     }
 }
@@ -215,6 +238,16 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             raw->pending_settings = s;
         });
 
+#if defined(VISE_FORGE_SOUND)
+        if (api.has_natives()) {
+            try {
+                rt->engines = vise_menu::sound::Runtime::create(host);
+            } catch (const std::exception& e) {
+                api.log(VISE_LOG_WARN,std::string("[forge-audio] disabled: ")+e.what());
+                rt->pending_toasts.emplace_back("Engine sound unavailable. Rebuild startup or select native sound.");
+            }
+        }
+#endif
         const auto tick_status = api.register_tick(&on_script_tick, rt.get(), &rt->tick_handle);
         if (tick_status != VISE_OK) {
             rt->trainer.set_toast_sink({});
@@ -259,6 +292,19 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 vise_menu::HudState hud = raw->trainer.hud_snapshot();
 #ifdef _WIN32
                 fire_row_key_bindings(*raw, hud);
+#ifdef VISE_FORGE_TEST_CUES
+                // One private, predeclared integration test. No input and no
+                // HTTP handling on this path. Stop if the user opens a menu.
+                raw->test_run.tick(
+                    hud.natives_ready && hud.script_tick_status == vise_menu::ScriptTickStatus::Live,
+                    raw->ui.is_open() || raw->ui.is_filter_active(),
+                    [raw](const std::string& id) {
+                        return raw->ui.run_row_by_id(id).status == vise_menu::RowRunOutcome::Status::Ran;
+                    },
+                    [raw](const std::string& note) {
+                        vise::Host(raw->host).log(VISE_LOG_INFO, std::string("[vise-menu] QA cue ") + note);
+                    });
+#endif
 #endif
                 return hud;
             };
@@ -335,6 +381,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
 
         rt->trainer.set_toast_sink({});
         rt->trainer.set_settings_sink({});
+#if defined(VISE_FORGE_SOUND)
+        rt->engines.reset();
+#endif
         rt->trainer.shutdown_restore();
         rt->trainer.detach_host();
 
@@ -346,6 +395,12 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
 }
 
 extern "C" {
+
+#if defined(VISE_FORGE_SOUND)
+VISE_PLUGIN_EXPORT std::uint32_t VISE_CALL ViseForgeEngineAudio1() noexcept {
+    return 1;
+}
+#endif
 
 VISE_PLUGIN_EXPORT bool VISE_CALL vise_menu_dx12_install_pending() noexcept {
     return g_runtime && g_runtime->overlay.dx12_install_pending();

@@ -39,7 +39,7 @@ from typing import Any
 import capstone
 import pefile
 
-DEFAULT_EXE = r"F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe"
+DEFAULT_EXE = r"GameData\game_scarlett_master.exe"
 DEFAULT_PROFILES = "profiles/natives.1.0.2.1.json"
 DEFAULT_DISCOVERED = "docs/re-deep/discovered-unnamed-natives.json"
 DEFAULT_OUT_JSON = "docs/re-deep/ecs-components-1.0.2.1.json"

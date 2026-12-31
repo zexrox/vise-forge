@@ -173,7 +173,7 @@ max_files = 65536
 - **`mods/stream/` is excluded from Layer 1:** The top-level `mods/stream/` folder is reserved exclusively for Layer 2 (`StreamIndex`) and is skipped during Layer 1 mount scanning so it is never registered as a `stream:/` mount.
 - **Symlinks are rejected:** Both scanners detect symbolic links (`is_symlink`), skip them without recursing into symlinked folders, and log a warning in `vise.log`.
 - **`..` path traversal & control characters are rejected:** Any path containing `..` segments, ASCII control characters (`< 0x20` or `0x7F`), or invalid colons is rejected.
-- **250-byte UTF-8 local path cap:** GTA VI `1.0.2.1`'s `fiDeviceLocal::FixName` copies local paths into a 256-byte stack buffer (255 characters + NUL). Any resolved file path longer than **250 bytes** is skipped with a warning in `vise.log` instead of silently truncating. Keep your runner folder short (for example `D:\GTA6\Larp\bin\`) if you install deeply nested mod packs.
+- **250-byte UTF-8 local path cap:** GTA VI `1.0.2.1`'s `fiDeviceLocal::FixName` copies local paths into a 256-byte stack buffer (255 characters + NUL). Any resolved file path longer than **250 bytes** is skipped with a warning in `vise.log` instead of silently truncating. Keep your runner folder short (for example `Runner\bin\`) if you install deeply nested mod packs.
 - **Clean hook restoration:** Both inline hooks (`0x00968480` and `0x0258E220`) verify exact 1.0.2.1 prologues before patching in memory and restore their original bytes on shutdown.
 
 ---
@@ -193,9 +193,9 @@ After launching the game, open `vise.log` in your runner folder and look for `[v
 When the game loads your modded files, you will see hit confirmations:
 
 ```text
-[vise-vfs] redirect common:/data/handling.meta -> D:\GTA6\Larp\bin\mods\common\data\handling.meta
-[vise-vfs] [stream:intercepted_at_mount] D:\GTA6\Larp\bin\mods\stream\my_pack\cheetah.zft (...)
-[vise-vfs] [stream:registered_addon] D:\GTA6\Larp\bin\mods\stream\my_pack\custom_prop.zdr (...)
+[vise-vfs] redirect common:/data/handling.meta -> Runner\bin\mods\common\data\handling.meta
+[vise-vfs] [stream:intercepted_at_mount] Runner\bin\mods\stream\my_pack\cheetah.zft (...)
+[vise-vfs] [stream:registered_addon] Runner\bin\mods\stream\my_pack\custom_prop.zdr (...)
 ```
 
 If a hook reports `deferring fiDevice hook` or `deferring stream hook` on init, that is normal — `vise-vfs` automatically retries every 30 ticks until `game_scarlett_master.exe` (`1.0.2.1`) finishes initializing `fiDeviceLocal` and `RawStreamer`.
